@@ -4,9 +4,10 @@ import queue
 import threading
 import time
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 
 from binance_bot.config import (
+    ALLOWED_STRATEGIES,
     ALLOWED_TIMEFRAMES,
     MAX_WATCHLIST_SIZE,
     BotConfig,
@@ -22,10 +23,19 @@ from binance_bot.config import (
     validate_config,
     validate_watchlist,
 )
-from binance_bot.core.backtest import simulate_ema_backtest
-from binance_bot.core.risk import check_buy_risk, check_sell_risk
-from binance_bot.core.strategy import SignalResult, calc_ema, evaluate_signal, step_ema
-from binance_bot.infra.exchange import BinanceSpotClient
+from binance_bot.core.backtest import simulate_s1_backtest, simulate_s2_backtest
+from binance_bot.core.risk import check_entry_risk, evaluate_drawdown_guards
+from binance_bot.core.strategy import (
+    S1_COOLDOWN_MS,
+    S2B_COOLDOWN_MS,
+    compute_chart_indicators,
+    evaluate_position_exit,
+    evaluate_s1_entry,
+    evaluate_s1_trailing_sl,
+    evaluate_s2a_entry,
+    evaluate_s2b_entry,
+)
+from binance_bot.infra.exchange import BinanceFuturesClient
 from binance_bot.infra.logger import get_logger
 from binance_bot.infra.storage import Storage
 from binance_bot.infra.ws_stream import BinanceMarketStream
@@ -34,7 +44,7 @@ CHART_CANDLE_LIMIT = 300
 
 
 class TradingEngine:
-    """自动交易核心引擎：管理 WS 实时行情、币种列表、策略风控下单与 SSE 广播。"""
+    """双策略自动交易核心引擎：管理 WS 实时流、多币池扫描、以损定仓风控与 SSE 广播。"""
 
     def __init__(
         self,
@@ -44,7 +54,14 @@ class TradingEngine:
     ) -> None:
         self.storage = storage
         self.config = config or load_config()
-        self.exchange = self._create_exchange(self.config)
+        self.exchange = BinanceFuturesClient(
+            mode=self.config.mode,
+            storage=self.storage,
+            paper_initial_usdt=self.config.paper_initial_usdt,
+            fee_rate=self.config.fee_rate,
+            slippage_rate=self.config.slippage_rate,
+            market=self.config.market,
+        )
         self._logger = get_logger("engine")
 
         self._state_lock = threading.Lock()
@@ -56,20 +73,19 @@ class TradingEngine:
         self._sse_lock = threading.Lock()
         self._sse_subscribers: set[queue.Queue] = set()
         self._last_tick_emit: dict[str, float] = {}
+        self._last_mark_emit: float = 0.0
 
         self.running = False
         self.last_tick_at: str | None = None
         self.last_error: str | None = None
-        self.last_signal: dict | None = None
-        self.last_handled_candle_ts: int | None = None
         self.last_snapshot_at: float = 0.0
 
         self.cached_candles: list[dict] = []
-        self.cached_fast_ema: list[float | None] = []
-        self.cached_slow_ema: list[float | None] = []
+        self.cached_indicators: dict[str, list[float | None]] = {}
         self.cached_ticker: dict = {}
         self.cached_account: dict = {}
         self.watchlist_quotes: dict[str, dict] = {}
+        self.mark_prices: dict[str, dict] = {}
         self._raw_symbol_map: dict[tuple[str, str], str] = {}
         self.ws_status: dict = {
             "spot": "idle",
@@ -78,6 +94,20 @@ class TradingEngine:
             "all_connected": False,
             "error": None,
         }
+
+        self._last_s1_hour_key: int = -1
+        self._last_s2_quarter_key: int = -1
+        self._s2_pool_cache: list[str] = []
+        self._s2_pool_updated_at: float = 0.0
+        self.last_scan_summary: dict = {
+            "last_scan_at": None,
+            "s1_pool_count": len(self.config.s1_pool),
+            "s2_pool_count": 0,
+            "note": "尚未扫描",
+        }
+
+        self.risk_state: dict = self._load_risk_state()
+        self.cooldowns: dict[str, int] = self._load_cooldowns()
         self._rebuild_symbol_map(self.config)
 
         self.ws_stream: BinanceMarketStream | None = None
@@ -87,6 +117,7 @@ class TradingEngine:
                 on_ticker=self._on_ws_ticker,
                 on_kline=self._on_ws_kline,
                 on_status=self._on_ws_status,
+                on_mark_prices=self._on_ws_mark_prices,
             )
             self.ws_stream.start(
                 watchlist=self.config.watchlist,
@@ -97,12 +128,16 @@ class TradingEngine:
 
         self._log(
             "INFO",
-            f"交易引擎初始化完成，当前模式: {self.config.mode}，标的: {format_display_symbol(self.config.symbol, self.config.market)} ({self.config.market})",
+            f"双策略交易引擎初始化完成（模拟盘 {self.config.paper_initial_usdt:.0f}U / {self.config.leverage}x 逐仓）",
         )
 
     @staticmethod
     def _now_ms_str() -> str:
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+    @staticmethod
+    def _utc_date_str() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     @staticmethod
     def _to_finite_float(value, name: str) -> float:
@@ -114,27 +149,48 @@ class TradingEngine:
             raise ValueError(f"{name} 数值无效")
         return num
 
-    def _update_tail_ema(self, cfg: BotConfig, price: float, appended: bool) -> None:
-        candles = self.cached_candles
-        n = len(candles)
-        if not n:
-            self.cached_fast_ema = []
-            self.cached_slow_ema = []
-            return
+    def _load_risk_state(self) -> dict:
+        saved = self.storage.get_state("risk_state")
+        base = {
+            "peak_equity": self.config.paper_initial_usdt,
+            "daily_start_equity": self.config.paper_initial_usdt,
+            "daily_utc_date": self._utc_date_str(),
+            "daily_loss_pct": 0.0,
+            "drawdown_pct": 0.0,
+            "daily_breaker_active": False,
+            "system_halted": False,
+            "halt_reason": "",
+            "kill_switch_triggered": False,
+        }
+        if isinstance(saved, dict):
+            base.update(saved)
+        return base
 
-        def _update_one(series: list[float | None], period: int) -> list[float | None]:
-            if not appended:
-                if len(series) == n and n > period and series[-2] is not None:
-                    series[-1] = step_ema(series[-2], price, period)
-                    return series
-                return calc_ema([float(c["close"]) for c in candles], period)
-            if len(series) == n - 1 and n > period and series[-1] is not None:
-                series.append(step_ema(series[-1], price, period))
-                return series
-            return calc_ema([float(c["close"]) for c in candles], period)
+    def _save_risk_state(self, state: dict) -> None:
+        self.storage.set_state("risk_state", state)
 
-        self.cached_fast_ema = _update_one(self.cached_fast_ema, cfg.fast_period)
-        self.cached_slow_ema = _update_one(self.cached_slow_ema, cfg.slow_period)
+    def _load_cooldowns(self) -> dict[str, int]:
+        saved = self.storage.get_state("cooldowns")
+        if not isinstance(saved, dict):
+            return {}
+        now_ms = int(time.time() * 1000)
+        return {str(k): int(v) for k, v in saved.items() if int(v) > now_ms}
+
+    def _save_cooldowns(self, cooldowns: dict[str, int]) -> None:
+        now_ms = int(time.time() * 1000)
+        cleaned = {k: int(v) for k, v in cooldowns.items() if int(v) > now_ms}
+        self.cooldowns = cleaned
+        self.storage.set_state("cooldowns", cleaned)
+
+    def _log(self, level: str, message: str) -> None:
+        lvl = level.upper()
+        self.storage.add_log(lvl, message)
+        if lvl == "ERROR":
+            self._logger.error(message)
+        elif lvl == "WARN":
+            self._logger.warning(message)
+        else:
+            self._logger.info(message)
 
     def shutdown(self) -> None:
         """优雅停止交易线程、WS 行情流、SSE 订阅与数据库连接。"""
@@ -158,25 +214,6 @@ class TradingEngine:
                     pass
         self.storage.close()
 
-    def _log(self, level: str, message: str) -> None:
-        lvl = level.upper()
-        self.storage.add_log(lvl, message)
-        if lvl == "ERROR":
-            self._logger.error(message)
-        elif lvl == "WARN":
-            self._logger.warning(message)
-        else:
-            self._logger.info(message)
-
-    def _create_exchange(self, cfg: BotConfig) -> BinanceSpotClient:
-        return BinanceSpotClient(
-            mode=cfg.mode,
-            storage=self.storage,
-            paper_initial_usdt=cfg.paper_initial_usdt,
-            fee_rate=cfg.fee_rate,
-            market=cfg.market,
-        )
-
     def _rebuild_symbol_map(self, cfg: BotConfig) -> None:
         mapping: dict[tuple[str, str], str] = {}
         for item in cfg.watchlist:
@@ -197,28 +234,39 @@ class TradingEngine:
                 timeframe=cfg.timeframe,
             )
 
-    @staticmethod
-    def _recalc_live_account(account: dict, current_price: float) -> dict:
-        updated = dict(account)
-        usdt_free = float(updated.get("usdt_free") or 0.0)
-        base_free = float(updated.get("base_free") or 0.0)
-        cost_usdt = float(updated.get("cost_usdt") or 0.0)
-        position_value = base_free * current_price
-        unrealized_pnl = (
-            position_value - cost_usdt
-            if base_free > 0 and cost_usdt > 0 and position_value >= 1.0
-            else 0.0
-        )
-        unrealized_pnl_pct = (
-            unrealized_pnl / cost_usdt * 100.0
-            if cost_usdt > 0 and position_value >= 1.0
-            else 0.0
-        )
-        updated["position_value"] = position_value
-        updated["unrealized_pnl"] = unrealized_pnl
-        updated["unrealized_pnl_pct"] = unrealized_pnl_pct
-        updated["total_equity"] = usdt_free + position_value
-        return updated
+    def _build_price_map(self, extra_prices: dict[str, float] | None = None) -> dict[str, float]:
+        price_map: dict[str, float] = {}
+        with self._state_lock:
+            for raw_sym, info in self.mark_prices.items():
+                mp = float(info.get("mark_price") or 0.0)
+                if mp > 0:
+                    price_map[raw_sym] = mp
+            for item in self.config.watchlist:
+                if item["market"] != "futures":
+                    continue
+                key = symbol_key(item["symbol"], "futures")
+                p = float((self.watchlist_quotes.get(key) or {}).get("price") or 0.0)
+                if p > 0:
+                    price_map[to_binance_symbol(item["symbol"])] = p
+            if self.config.market == "futures":
+                active_last = float(self.cached_ticker.get("last") or 0.0)
+                if active_last > 0:
+                    price_map[to_binance_symbol(self.config.symbol)] = active_last
+        if extra_prices:
+            for k, v in extra_prices.items():
+                if v and v > 0:
+                    price_map[str(k).upper()] = float(v)
+        return price_map
+
+    def _indicator_tail(self, idx: int) -> dict[str, float | None]:
+        ind = self.cached_indicators
+        if not ind:
+            return {}
+        out: dict[str, float | None] = {}
+        for key in ("ema200", "dc20_high", "dc20_low", "dc10_high", "dc10_low", "atr14", "adx14"):
+            series = ind.get(key)
+            out[key] = series[idx] if series and -len(series) <= idx < len(series) else None
+        return out
 
     def _build_watchlist_payload(
         self, cfg: BotConfig, quotes: dict[str, dict]
@@ -285,7 +333,6 @@ class TradingEngine:
 
     def _on_ws_trade(self, market: str, raw_symbol: str, price: float, event_ts: int) -> None:
         emit_payload = None
-        should_wakeup = False
         with self._state_lock:
             cfg = self.config
             symbol = self._raw_symbol_map.get((market, raw_symbol))
@@ -299,7 +346,6 @@ class TradingEngine:
 
             is_active = (market == cfg.market and symbol == cfg.symbol)
             active_candle = None
-            active_account = None
             tick_time_str = None
 
             if is_active:
@@ -307,7 +353,6 @@ class TradingEngine:
                 self.cached_ticker["event_ms"] = event_ts
                 tick_time_str = self._now_ms_str()
                 self.last_tick_at = tick_time_str
-
                 if self.cached_candles:
                     last_bar = self.cached_candles[-1]
                     new_last = {
@@ -317,29 +362,8 @@ class TradingEngine:
                         "low": price if price < last_bar["low"] else last_bar["low"],
                     }
                     self.cached_candles[-1] = new_last
-                    self._update_tail_ema(cfg, price, appended=False)
-                    active_candle = {
-                        **new_last,
-                        "fast_ema": self.cached_fast_ema[-1],
-                        "slow_ema": self.cached_slow_ema[-1],
-                    }
+                    active_candle = {**new_last, **self._indicator_tail(-1)}
 
-                if self.cached_account:
-                    self.cached_account = self._recalc_live_account(self.cached_account, price)
-                    active_account = dict(self.cached_account)
-                    if (
-                        self.running
-                        and active_account["position_value"] >= 5.0
-                        and active_account["avg_entry_price"] > 0
-                    ):
-                        entry = active_account["avg_entry_price"]
-                        pnl_pct = (price - entry) / entry * 100.0
-                        if (cfg.stop_loss_pct > 0 and pnl_pct <= -cfg.stop_loss_pct) or (
-                            cfg.take_profit_pct > 0 and pnl_pct >= cfg.take_profit_pct
-                        ):
-                            should_wakeup = True
-
-            # 后端内存与止损止盈检测零延迟生效，对前端按 50ms 合并广播
             now_mono = time.monotonic()
             last_emit = self._last_tick_emit.get(key, 0.0)
             if now_mono - last_emit >= 0.05:
@@ -357,11 +381,7 @@ class TradingEngine:
                     emit_payload["last_tick_at"] = tick_time_str
                     if active_candle is not None:
                         emit_payload["candle"] = active_candle
-                    if active_account is not None:
-                        emit_payload["account"] = active_account
 
-        if should_wakeup:
-            self._trade_wakeup.set()
         if emit_payload is not None:
             self._publish_event("tick", emit_payload)
 
@@ -422,13 +442,11 @@ class TradingEngine:
         is_closed: bool,
         event_ts: int,
     ) -> None:
-        should_wakeup = False
         with self._state_lock:
             cfg = self.config
             symbol = self._raw_symbol_map.get((market, raw_symbol))
             if not symbol or market != cfg.market or symbol != cfg.symbol or interval != cfg.timeframe:
                 return
-            # 历史 K 线尚未完成首次 REST 初始化时忽略单根推送，防止覆盖完整序列
             if len(self.cached_candles) < 2:
                 return
 
@@ -440,56 +458,86 @@ class TradingEngine:
             elif bar_ts > last_ts:
                 self.cached_candles.append(candle)
                 appended = True
+                if len(self.cached_candles) > CHART_CANDLE_LIMIT:
+                    self.cached_candles = self.cached_candles[-CHART_CANDLE_LIMIT:]
             else:
                 return
 
-            self._update_tail_ema(cfg, float(candle["close"]), appended=appended)
-            if len(self.cached_candles) > CHART_CANDLE_LIMIT:
-                self.cached_candles = self.cached_candles[-CHART_CANDLE_LIMIT:]
-                self.cached_fast_ema = self.cached_fast_ema[-CHART_CANDLE_LIMIT:]
-                self.cached_slow_ema = self.cached_slow_ema[-CHART_CANDLE_LIMIT:]
+            if appended or is_closed:
+                self.cached_indicators = compute_chart_indicators(self.cached_candles)
 
-            merged_bar = {
-                **self.cached_candles[-1],
-                "fast_ema": self.cached_fast_ema[-1],
-                "slow_ema": self.cached_slow_ema[-1],
-            }
+            merged_bar = {**self.cached_candles[-1], **self._indicator_tail(-1)}
             tick_time_str = self._now_ms_str()
             self.last_tick_at = tick_time_str
-
-            ticker_price = self.cached_ticker.get("last") or candle["close"]
-            has_pos = (self.cached_account.get("position_value") or 0.0) >= 5.0
-            sig = evaluate_signal(
-                candles=self.cached_candles,
-                fast_period=cfg.fast_period,
-                slow_period=cfg.slow_period,
-                has_position=has_pos,
-                entry_price=self.cached_account.get("avg_entry_price", 0.0),
-                stop_loss_pct=cfg.stop_loss_pct,
-                take_profit_pct=cfg.take_profit_pct,
-                current_price=ticker_price,
-                fast_series=self.cached_fast_ema,
-                slow_series=self.cached_slow_ema,
-            )
-            sig_dict = asdict(sig)
-            self.last_signal = sig_dict
-            should_wakeup = bool(is_closed and self.running)
-
             payload = {
                 "key": symbol_key(symbol, market),
                 "symbol": symbol,
                 "market": market,
                 "timeframe": interval,
                 "candle": merged_bar,
-                "last_signal": sig_dict,
                 "is_closed": is_closed,
                 "last_tick_at": tick_time_str,
                 "event_ms": event_ts,
             }
 
+        self._publish_event("kline", payload)
+
+    def _on_ws_mark_prices(self, items: list[dict]) -> None:
+        should_wakeup = False
+        emit_mark = None
+        now_ms = int(time.time() * 1000)
+
+        with self._state_lock:
+            for item in items:
+                raw_sym = item["symbol"]
+                mp = float(item.get("mark_price") or 0.0)
+                if mp > 0:
+                    self.mark_prices[raw_sym] = {
+                        "mark_price": mp,
+                        "funding_rate": float(item.get("funding_rate") or 0.0),
+                        "next_funding_ms": int(item.get("next_funding_ms") or 0),
+                        "updated_ms": int(item.get("event_ms") or now_ms),
+                    }
+
+            cfg = self.config
+            positions = self.cached_account.get("positions") or []
+            if positions:
+                wallet_bal = float(self.cached_account.get("wallet_balance") or 0.0)
+                total_upnl = 0.0
+                for pos in positions:
+                    sym = pos["symbol"]
+                    mp_info = self.mark_prices.get(sym)
+                    mark = float(mp_info["mark_price"]) if mp_info else float(pos.get("mark_price") or pos["entry_price"])
+                    entry = float(pos["entry_price"])
+                    qty = float(pos["qty"])
+                    side = pos["side"]
+                    upnl = (mark - entry) * qty if side == "LONG" else (entry - mark) * qty
+                    total_upnl += upnl
+                    if self.running:
+                        dec = evaluate_position_exit(pos, mark, now_ms)
+                        if dec.action in ("CLOSE_ALL", "PARTIAL_CLOSE_50"):
+                            should_wakeup = True
+                if self.running:
+                    total_eq = wallet_bal + total_upnl
+                    peak = float(self.risk_state.get("peak_equity") or total_eq)
+                    if peak > 0 and (peak - total_eq) / peak * 100.0 >= cfg.max_drawdown_pct:
+                        should_wakeup = True
+
+            now_mono = time.monotonic()
+            if now_mono - self._last_mark_emit >= 1.0:
+                self._last_mark_emit = now_mono
+                active_raw = to_binance_symbol(cfg.symbol)
+                active_funding = self.mark_prices.get(active_raw) if cfg.market == "futures" else None
+                emit_mark = {
+                    "active_symbol": cfg.symbol,
+                    "active_market": cfg.market,
+                    "active_funding": dict(active_funding) if active_funding else None,
+                }
+
         if should_wakeup:
             self._trade_wakeup.set()
-        self._publish_event("kline", payload)
+        if emit_mark is not None:
+            self._publish_event("mark", emit_mark)
 
     def _on_ws_status(self, status: dict) -> None:
         with self._state_lock:
@@ -500,12 +548,8 @@ class TradingEngine:
         with self._state_lock:
             if self.running and self._thread and self._thread.is_alive():
                 return {"running": True, "message": "机器人已在运行中"}
-
-            if self.config.mode in ("demo", "live"):
-                if self.config.market == "futures":
-                    raise ValueError("永续合约品种当前仅支持本地模拟盘与历史回测，暂不支持 Demo/实盘下单")
-                if not load_env_credentials()["configured"]:
-                    raise ValueError("当前模式需要先在 .env 中配置 BINANCE_API_KEY 和 BINANCE_API_SECRET")
+            if self.risk_state.get("system_halted"):
+                raise ValueError("系统处于 Kill Switch 熔断停机状态，请先人工解除后再启动")
 
             self._stop_event.clear()
             self._trade_wakeup.clear()
@@ -515,7 +559,7 @@ class TradingEngine:
 
         self._log(
             "INFO",
-            f"启动自动交易 [{self.config.mode}] {format_display_symbol(self.config.symbol, self.config.market)} ({self.config.market}/{self.config.timeframe})",
+            f"启动双策略引擎 (S1={self.config.enable_s1_donchian}, 2A={self.config.enable_s2a_squeeze_long}, 2B={self.config.enable_s2b_exhaustion_short})",
         )
         self._broadcast_full_state()
         return {"running": True}
@@ -532,14 +576,14 @@ class TradingEngine:
             thread.join(timeout=3.0)
 
         if was_running:
-            self._log("INFO", "已停止自动交易循环")
+            self._log("INFO", "已停止双策略自动交易循环")
             self._broadcast_full_state()
         return {"running": False}
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                self.run_once(force_rest=False)
+                self.run_once(force_scan=False)
             except Exception as exc:
                 msg = f"后台循环异常: {exc}"
                 with self._state_lock:
@@ -598,30 +642,44 @@ class TradingEngine:
             cfg.symbol, cfg.timeframe, limit=CHART_CANDLE_LIMIT, market=cfg.market
         )
         ticker = self.exchange.fetch_ticker(cfg.symbol, market=cfg.market)
-        current_price = ticker.get("last") or (candles[-1]["close"] if candles else 0.0)
 
-        account_error = None
-        try:
-            account = self.exchange.get_account_summary(cfg.symbol, current_price)
-        except Exception as exc:
-            account_error = f"账户同步失败: {exc}"
-            account = self._empty_account(cfg.symbol)
+        if cfg.market == "futures":
+            raw_sym = to_binance_symbol(cfg.symbol)
+            if raw_sym not in self.mark_prices:
+                try:
+                    pm = self.exchange.fetch_premium_index(raw_sym)
+                    if pm:
+                        with self._state_lock:
+                            self.mark_prices[raw_sym] = {
+                                "mark_price": pm[0]["mark_price"],
+                                "funding_rate": pm[0]["funding_rate"],
+                                "next_funding_ms": pm[0]["next_funding_ms"],
+                                "updated_ms": int(time.time() * 1000),
+                            }
+                except Exception as exc:
+                    self._logger.warning("拉取 %s 资金费率失败: %s", raw_sym, exc)
+
+        price_map = self._build_price_map()
+        account = self.exchange.get_futures_account_summary(price_map)
+        new_risk = evaluate_drawdown_guards(
+            cfg, self.risk_state, account["total_equity"], self._utc_date_str()
+        )
+        self._save_risk_state(new_risk)
 
         now_ts = datetime.now().timestamp()
-        if account_error is None and now_ts - self.last_snapshot_at >= 60.0:
+        if now_ts - self.last_snapshot_at >= 60.0:
             self.storage.add_equity_snapshot(
-                mode=cfg.mode,
-                symbol=order_symbol_label(cfg.symbol, cfg.market),
-                usdt_balance=account["usdt_free"],
-                base_balance=account["base_free"],
-                price=current_price,
+                mode="paper",
+                symbol="PORTFOLIO",
+                usdt_balance=account["available_margin"],
+                base_balance=len(account["positions"]),
+                price=float(ticker.get("last") or 0.0),
                 total_equity=account["total_equity"],
             )
             self.last_snapshot_at = now_ts
 
         active_key = symbol_key(cfg.symbol, cfg.market)
         with self._state_lock:
-            # 防止请求期间已切换标的或周期时被旧响应覆盖
             if (
                 self.config.symbol != cfg.symbol
                 or self.config.market != cfg.market
@@ -642,10 +700,8 @@ class TradingEngine:
                     if len(merged_candles) > CHART_CANDLE_LIMIT:
                         merged_candles = merged_candles[-CHART_CANDLE_LIMIT:]
 
-            closes = [float(c["close"]) for c in merged_candles]
             self.cached_candles = merged_candles
-            self.cached_fast_ema = calc_ema(closes, cfg.fast_period)
-            self.cached_slow_ema = calc_ema(closes, cfg.slow_period)
+            self.cached_indicators = compute_chart_indicators(merged_candles)
 
             prev_event_ms = self.cached_ticker.get("event_ms") or 0
             if (
@@ -653,15 +709,12 @@ class TradingEngine:
                 and prev_event_ms
                 and self.cached_ticker.get("last")
             ):
-                # WS 实时流在线时保留请求期间已推送的最新成交价
                 ticker["last"] = self.cached_ticker["last"]
                 ticker["event_ms"] = prev_event_ms
-                current_price = ticker["last"]
-                if account_error is None:
-                    account = self._recalc_live_account(account, current_price)
 
             self.cached_ticker = ticker
             self.cached_account = account
+            self.risk_state = new_risk
             self.watchlist_quotes[active_key] = {
                 "price": ticker.get("last"),
                 "change_pct": ticker.get("change_pct"),
@@ -671,22 +724,7 @@ class TradingEngine:
                 "updated_ms": prev_event_ms or int(time.time() * 1000),
             }
             self.last_tick_at = self._now_ms_str()
-            self.last_error = account_error
-            if self.cached_candles:
-                has_pos = (account.get("position_value") or 0.0) >= 5.0
-                sig = evaluate_signal(
-                    candles=self.cached_candles,
-                    fast_period=cfg.fast_period,
-                    slow_period=cfg.slow_period,
-                    has_position=has_pos,
-                    entry_price=account.get("avg_entry_price", 0.0),
-                    stop_loss_pct=cfg.stop_loss_pct,
-                    take_profit_pct=cfg.take_profit_pct,
-                    current_price=current_price,
-                    fast_series=self.cached_fast_ema,
-                    slow_series=self.cached_slow_ema,
-                )
-                self.last_signal = asdict(sig)
+            self.last_error = None
 
         threading.Thread(
             target=self._seed_other_watchlist_quotes,
@@ -695,402 +733,652 @@ class TradingEngine:
             daemon=True,
         ).start()
 
-    @staticmethod
-    def _empty_account(symbol: str) -> dict:
-        base, quote = symbol.split("/")
-        return {
-            "base": base,
-            "quote": quote,
-            "usdt_free": 0.0,
-            "base_free": 0.0,
-            "avg_entry_price": 0.0,
-            "cost_usdt": 0.0,
-            "position_value": 0.0,
-            "unrealized_pnl": 0.0,
-            "unrealized_pnl_pct": 0.0,
-            "total_equity": 0.0,
-        }
+    def _get_symbol_price(self, raw_sym: str, fallback: float = 0.0) -> float:
+        with self._state_lock:
+            mp = self.mark_prices.get(raw_sym)
+            if mp and float(mp.get("mark_price") or 0.0) > 0:
+                return float(mp["mark_price"])
+        try:
+            ticker = self.exchange.fetch_ticker(raw_sym, market="futures")
+            return float(ticker.get("last") or fallback)
+        except Exception:
+            return fallback
 
-    def run_once(self, force_rest: bool = True) -> dict:
-        """执行一次完整检查：使用 WS 实时行情或刷新 REST -> 策略信号 -> 风控校验 -> 下单。"""
+    def _record_cooldown(self, strategy_group: str, raw_sym: str, side: str, duration_ms: int) -> None:
+        expire_ms = int(time.time() * 1000) + duration_ms
+        key = f"{strategy_group}:{raw_sym}:{side.upper()}"
+        self.cooldowns[key] = expire_ms
+        self._save_cooldowns(self.cooldowns)
+
+    def _monitor_open_positions(self, cfg: BotConfig) -> bool:
+        changed = False
+        now_ms = int(time.time() * 1000)
+        price_map = self._build_price_map()
+        account = self.exchange.get_futures_account_summary(price_map)
+
+        risk_state = evaluate_drawdown_guards(
+            cfg, self.risk_state, account["total_equity"], self._utc_date_str()
+        )
+        if risk_state["kill_switch_triggered"]:
+            halt_reason = (
+                f"峰值回撤 {risk_state['drawdown_pct']:.2f}% 达 Kill Switch 阈值 {cfg.max_drawdown_pct:.1f}%"
+            )
+            self._log("ERROR", f"触发紧急熔断：{halt_reason}，正在全平所有持仓")
+            for pos in list(account["positions"]):
+                sym = pos["symbol"]
+                mark = self._get_symbol_price(sym, float(pos["mark_price"]))
+                try:
+                    self.exchange.close_paper_position(sym, mark, "Kill Switch 熔断全平", 1.0)
+                except Exception as exc:
+                    self._log("ERROR", f"熔断平仓 {sym} 失败: {exc}")
+            risk_state["system_halted"] = True
+            risk_state["halt_reason"] = halt_reason
+            risk_state["kill_switch_triggered"] = False
+            self._save_risk_state(risk_state)
+            with self._state_lock:
+                self.risk_state = risk_state
+                self.running = False
+                self._stop_event.set()
+                self.cached_account = self.exchange.get_futures_account_summary(price_map)
+            return True
+
+        self._save_risk_state(risk_state)
+        with self._state_lock:
+            self.risk_state = risk_state
+
+        for pos in list(account["positions"]):
+            sym = pos["symbol"]
+            mark = float(pos["mark_price"])
+            if mark <= 0:
+                continue
+
+            updates: dict = {}
+            peak_p = max(float(pos.get("peak_price") or pos["entry_price"]), mark)
+            trough_p = min(float(pos.get("trough_price") or pos["entry_price"]), mark)
+            if peak_p != float(pos.get("peak_price") or 0.0):
+                updates["peak_price"] = peak_p
+                pos["peak_price"] = peak_p
+            if trough_p != float(pos.get("trough_price") or 0.0):
+                updates["trough_price"] = trough_p
+                pos["trough_price"] = trough_p
+
+            act = float(pos.get("trailing_activation") or 0.0)
+            if not pos.get("trailing_activated") and act > 0:
+                if (pos["side"] == "LONG" and peak_p >= act) or (
+                    pos["side"] == "SHORT" and trough_p <= act
+                ):
+                    updates["trailing_activated"] = True
+                    pos["trailing_activated"] = True
+
+            dec = evaluate_position_exit(pos, mark, now_ms)
+            if dec.action == "CLOSE_ALL":
+                order = self.exchange.close_paper_position(sym, mark, dec.reason, 1.0)
+                pnl_val = float(order.get("pnl") or 0.0)
+                self._log("TRADE", f"平仓 {sym} {pos['side']} @ {order['price']:.4f} 净盈亏 {pnl_val:+.2f}U ({dec.reason})")
+                if dec.is_stop_loss:
+                    if pos["strategy"] == "s1_donchian":
+                        self._record_cooldown("s1", sym, pos["side"], S1_COOLDOWN_MS)
+                    elif pos["strategy"] == "s2b_exhaustion_short":
+                        self._record_cooldown("s2b", sym, "SHORT", S2B_COOLDOWN_MS)
+                changed = True
+            elif dec.action == "PARTIAL_CLOSE_50":
+                order = self.exchange.close_paper_position(sym, mark, dec.reason, 0.5)
+                if dec.new_sl is not None:
+                    updates["stop_loss"] = dec.new_sl
+                if updates:
+                    self.exchange.update_paper_position(sym, updates)
+                pnl_val = float(order.get("pnl") or 0.0)
+                self._log("TRADE", f"分批止盈50% {sym} @ {order['price']:.4f} 净盈亏 {pnl_val:+.2f}U ({dec.reason})")
+                changed = True
+            elif updates:
+                self.exchange.update_paper_position(sym, updates)
+
+        account = self.exchange.get_futures_account_summary(self._build_price_map())
+        now_ts = datetime.now().timestamp()
+        if now_ts - self.last_snapshot_at >= 60.0:
+            self.storage.add_equity_snapshot(
+                mode="paper",
+                symbol="PORTFOLIO",
+                usdt_balance=account["available_margin"],
+                base_balance=len(account["positions"]),
+                price=0.0,
+                total_equity=account["total_equity"],
+            )
+            self.last_snapshot_at = now_ts
+
+        with self._state_lock:
+            self.cached_account = account
+            self.last_tick_at = self._now_ms_str()
+        return changed
+
+    def _build_s1_candidates(self, cfg: BotConfig, ticker_map: dict[str, dict]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for raw in cfg.s1_pool:
+            sym = to_binance_symbol(raw)
+            info = ticker_map.get(sym)
+            if info is not None and float(info.get("quote_volume") or 0.0) < cfg.s1_min_quote_volume:
+                continue
+            if sym not in seen:
+                seen.add(sym)
+                result.append(sym)
+        if cfg.include_watchlist_in_scan:
+            for item in cfg.watchlist:
+                if item["market"] != "futures":
+                    continue
+                sym = to_binance_symbol(item["symbol"])
+                if sym not in seen:
+                    seen.add(sym)
+                    result.append(sym)
+        return result
+
+    def _build_s2_candidates(self, cfg: BotConfig, all_tickers: list[dict]) -> list[str]:
+        now_sec = time.monotonic()
+        if self._s2_pool_cache and (now_sec - self._s2_pool_updated_at) < 300.0:
+            pool = list(self._s2_pool_cache)
+        else:
+            eligible = [
+                t
+                for t in all_tickers
+                if float(t.get("quote_volume") or 0.0) >= cfg.s2_min_quote_volume
+            ]
+            eligible.sort(key=lambda t: abs(float(t.get("change_pct") or 0.0)), reverse=True)
+            pool = [t["symbol"] for t in eligible[:30]]
+            self._s2_pool_cache = list(pool)
+            self._s2_pool_updated_at = now_sec
+
+        if cfg.include_watchlist_in_scan:
+            seen = set(pool)
+            for item in cfg.watchlist:
+                if item["market"] != "futures":
+                    continue
+                sym = to_binance_symbol(item["symbol"])
+                if sym not in seen:
+                    seen.add(sym)
+                    pool.append(sym)
+        return pool
+
+    def _scan_s1_pool(self, cfg: BotConfig, ticker_map: dict[str, dict], force: bool) -> tuple[bool, int]:
+        if not cfg.enable_s1_donchian:
+            return False, 0
+        hour_key = int(time.time() // 3600)
+        if not force and hour_key == self._last_s1_hour_key:
+            return False, self.last_scan_summary.get("s1_pool_count", 0)
+        self._last_s1_hour_key = hour_key
+
+        candidates = self._build_s1_candidates(cfg, ticker_map)
+        account = self.exchange.get_futures_account_summary(self._build_price_map())
+        pos_map = account["position_map"]
+        scan_syms = list(dict.fromkeys(candidates + [s for s, p in pos_map.items() if p.get("strategy") == "s1_donchian"]))
+
+        changed = False
+        now_ms = int(time.time() * 1000)
+
+        for sym in scan_syms:
+            if not force and self._stop_event.is_set():
+                break
+            try:
+                candles = self.exchange.fetch_ohlcv(sym, "1h", limit=250, market="futures")
+                if len(candles) < 205:
+                    continue
+                pos = pos_map.get(sym)
+                if pos is not None and pos.get("strategy") == "s1_donchian":
+                    bar = candles[-2]
+                    peak_p = max(float(pos.get("peak_price") or pos["entry_price"]), float(bar["high"]))
+                    trough_p = min(float(pos.get("trough_price") or pos["entry_price"]), float(bar["low"]))
+                    pos["peak_price"] = peak_p
+                    pos["trough_price"] = trough_p
+                    dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=-2)
+                    updates = {"peak_price": peak_p, "trough_price": trough_p}
+                    if dec.action == "UPDATE_SL" and dec.new_sl is not None:
+                        updates["stop_loss"] = dec.new_sl
+                        self._log("INFO", f"[S1] {sym} 止损移至 {dec.new_sl:.4f} ({dec.reason})")
+                        changed = True
+                    self.exchange.update_paper_position(sym, updates)
+                    continue
+
+                if pos is not None or len(pos_map) >= cfg.max_concurrent_positions:
+                    continue
+                if self.risk_state.get("system_halted") or self.risk_state.get("daily_breaker_active"):
+                    continue
+
+                sig = evaluate_s1_entry(sym, candles, enable_short=cfg.s1_enable_short, bar_idx=-2)
+                if sig.action not in ("OPEN_LONG", "OPEN_SHORT"):
+                    continue
+
+                side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
+                mp_info = self.mark_prices.get(sym) or {}
+                ok, notional, _, msg = check_entry_risk(
+                    cfg=cfg,
+                    risk_state=self.risk_state,
+                    positions=pos_map,
+                    symbol=sym,
+                    side=side,
+                    entry_price=sig.entry_price,
+                    stop_loss_price=sig.stop_loss,
+                    total_equity=account["total_equity"],
+                    available_margin=account["available_margin"],
+                    now_ms=now_ms,
+                    strategy_group="s1",
+                    cooldowns=self.cooldowns,
+                    funding_rate=mp_info.get("funding_rate"),
+                    next_funding_ms=mp_info.get("next_funding_ms"),
+                )
+                if not ok:
+                    self._log("WARN", f"[S1] {sym} {side} 被风控拦截: {msg}")
+                    changed = True
+                    continue
+
+                order = self.exchange.open_paper_position(
+                    symbol=sym,
+                    side=side,
+                    notional_usdt=notional,
+                    current_price=sig.entry_price,
+                    leverage=cfg.leverage,
+                    stop_loss=sig.stop_loss,
+                    strategy="s1_donchian",
+                    reason=sig.reason,
+                    meta=sig.meta,
+                )
+                self._log(
+                    "TRADE",
+                    f"[S1] 开{('多' if side == 'LONG' else '空')} {sym} 名义 {notional:.1f}U @ {order['price']:.4f} 止损 {sig.stop_loss:.4f}",
+                )
+                account = self.exchange.get_futures_account_summary(self._build_price_map())
+                pos_map = account["position_map"]
+                changed = True
+            except Exception as exc:
+                self._logger.warning("[S1] 扫描 %s 失败: %s", sym, exc)
+            time.sleep(0.06)
+
+        return changed, len(candidates)
+
+    def _scan_s2_pool(
+        self,
+        cfg: BotConfig,
+        all_tickers: list[dict],
+        ticker_map: dict[str, dict],
+        force: bool,
+    ) -> tuple[bool, int]:
+        if not (cfg.enable_s2a_squeeze_long or cfg.enable_s2b_exhaustion_short):
+            return False, 0
+        quarter_key = int(time.time() // 900)
+        if not force and quarter_key == self._last_s2_quarter_key:
+            return False, self.last_scan_summary.get("s2_pool_count", 0)
+        self._last_s2_quarter_key = quarter_key
+
+        candidates = self._build_s2_candidates(cfg, all_tickers)
+        account = self.exchange.get_futures_account_summary(self._build_price_map())
+        pos_map = account["position_map"]
+        scan_syms = list(
+            dict.fromkeys(candidates + [s for s, p in pos_map.items() if str(p.get("strategy", "")).startswith("s2")])
+        )
+
+        changed = False
+        now_ms = int(time.time() * 1000)
+
+        for sym in scan_syms:
+            if not force and self._stop_event.is_set():
+                break
+            try:
+                pos = pos_map.get(sym)
+                if pos is not None and pos.get("strategy") == "s2a_squeeze_long":
+                    oi_rows = self.exchange.fetch_open_interest_hist(sym, period="5m", limit=12)
+                    if oi_rows:
+                        latest_oi = float(oi_rows[-1]["value"])
+                        peak_oi = max(float(pos.get("peak_oi") or 0.0), latest_oi)
+                        pos["peak_oi"] = peak_oi
+                        mark = self._get_symbol_price(sym, float(pos["entry_price"]))
+                        dec = evaluate_position_exit(pos, mark, now_ms, current_oi=latest_oi)
+                        if dec.action == "CLOSE_ALL":
+                            order = self.exchange.close_paper_position(sym, mark, dec.reason, 1.0)
+                            pnl_val = float(order.get("pnl") or 0.0)
+                            self._log("TRADE", f"[2A] 主动止盈 {sym} @ {order['price']:.4f} 净盈亏 {pnl_val:+.2f}U ({dec.reason})")
+                            account = self.exchange.get_futures_account_summary(self._build_price_map())
+                            pos_map = account["position_map"]
+                            changed = True
+                        else:
+                            self.exchange.update_paper_position(sym, {"peak_oi": peak_oi})
+                    continue
+
+                if pos is not None or len(pos_map) >= cfg.max_concurrent_positions:
+                    continue
+                if self.risk_state.get("system_halted") or self.risk_state.get("daily_breaker_active"):
+                    continue
+
+                tinfo = ticker_map.get(sym) or {}
+                chg_24h = float(tinfo.get("change_pct") or 0.0)
+                qvol_24h = float(tinfo.get("quote_volume") or 0.0)
+
+                candles = self.exchange.fetch_ohlcv(sym, "15m", limit=110, market="futures")
+                oi_rows = self.exchange.fetch_open_interest_hist(sym, period="5m", limit=30)
+                ratio_rows = self.exchange.fetch_taker_ratio_hist(sym, period="5m", limit=12)
+                if len(candles) < 30 or len(oi_rows) < 4 or len(ratio_rows) < 3:
+                    continue
+
+                oi_vals = [float(r["value"]) for r in oi_rows]
+                ratio_vals = [float(r["ratio"]) for r in ratio_rows]
+                mp_info = self.mark_prices.get(sym)
+                if not mp_info:
+                    pm = self.exchange.fetch_premium_index(sym)
+                    mp_info = pm[0] if pm else {}
+                funding_rate = float(mp_info.get("funding_rate") or 0.0)
+                next_funding_ms = int(mp_info.get("next_funding_ms") or 0)
+
+                sig = None
+                if cfg.enable_s2a_squeeze_long:
+                    cand = evaluate_s2a_entry(sym, candles, oi_vals, ratio_vals, funding_rate, bar_idx=-2)
+                    if cand.action == "OPEN_LONG":
+                        sig = cand
+                if sig is None and cfg.enable_s2b_exhaustion_short and chg_24h >= 25.0:
+                    cand = evaluate_s2b_entry(
+                        sym,
+                        candles,
+                        oi_vals,
+                        ratio_vals,
+                        funding_rate,
+                        chg_24h,
+                        qvol_24h,
+                        bar_idx=-2,
+                    )
+                    if cand.action == "OPEN_SHORT":
+                        sig = cand
+
+                if sig is None:
+                    continue
+
+                side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
+                cd_group = "s2b" if sig.strategy == "s2b_exhaustion_short" else "s2a"
+                ok, notional, _, msg = check_entry_risk(
+                    cfg=cfg,
+                    risk_state=self.risk_state,
+                    positions=pos_map,
+                    symbol=sym,
+                    side=side,
+                    entry_price=sig.entry_price,
+                    stop_loss_price=sig.stop_loss,
+                    total_equity=account["total_equity"],
+                    available_margin=account["available_margin"],
+                    now_ms=now_ms,
+                    strategy_group=cd_group,
+                    cooldowns=self.cooldowns,
+                    funding_rate=funding_rate,
+                    next_funding_ms=next_funding_ms,
+                )
+                if not ok:
+                    self._log("WARN", f"[{sig.strategy}] {sym} {side} 被风控拦截: {msg}")
+                    changed = True
+                    continue
+
+                order = self.exchange.open_paper_position(
+                    symbol=sym,
+                    side=side,
+                    notional_usdt=notional,
+                    current_price=sig.entry_price,
+                    leverage=cfg.leverage,
+                    stop_loss=sig.stop_loss,
+                    strategy=sig.strategy,
+                    reason=sig.reason,
+                    meta=sig.meta,
+                )
+                self._log(
+                    "TRADE",
+                    f"[{sig.strategy}] 开{('多' if side == 'LONG' else '空')} {sym} 名义 {notional:.1f}U @ {order['price']:.4f} 止损 {sig.stop_loss:.4f}",
+                )
+                account = self.exchange.get_futures_account_summary(self._build_price_map())
+                pos_map = account["position_map"]
+                changed = True
+            except Exception as exc:
+                self._logger.warning("[S2] 扫描 %s 失败: %s", sym, exc)
+            time.sleep(0.08)
+
+        return changed, len(candidates)
+
+    def run_once(self, force_scan: bool = True) -> dict:
+        """执行一次持仓风控巡检及按周期/手动触发的双策略多币池扫描。"""
         with self._trade_lock:
             cfg = self.config
-            with self._state_lock:
-                use_ws_cache = (
-                    not force_rest
-                    and self.ws_status.get(cfg.market) == "connected"
-                    and len(self.cached_candles) >= cfg.slow_period + 3
-                )
+            changed = self._monitor_open_positions(cfg)
 
-            if use_ws_cache:
-                with self._state_lock:
-                    candles = list(self.cached_candles)
-                    fast_series = list(self.cached_fast_ema)
-                    slow_series = list(self.cached_slow_ema)
-                    ticker = dict(self.cached_ticker)
-                    current_price = ticker.get("last") or (candles[-1]["close"] if candles else 0.0)
-                    account = dict(self.cached_account) if self.cached_account else {}
+            need_tickers = force_scan
+            if cfg.enable_s1_donchian and int(time.time() // 3600) != self._last_s1_hour_key:
+                need_tickers = True
+            if (cfg.enable_s2a_squeeze_long or cfg.enable_s2b_exhaustion_short) and int(
+                time.time() // 900
+            ) != self._last_s2_quarter_key:
+                need_tickers = True
 
-                if cfg.mode != "paper" or not account:
-                    try:
-                        account = self.exchange.get_account_summary(cfg.symbol, current_price)
-                        with self._state_lock:
-                            self.cached_account = account
-                            self.last_error = None
-                    except Exception as exc:
-                        msg = f"账户同步失败: {exc}"
-                        with self._state_lock:
-                            self.last_error = msg
-                        self._log("ERROR", msg)
-                        raise RuntimeError(msg) from exc
+            s1_count = self.last_scan_summary.get("s1_pool_count", 0)
+            s2_count = self.last_scan_summary.get("s2_pool_count", 0)
+            scanned = False
 
-                now_ts = datetime.now().timestamp()
-                if now_ts - self.last_snapshot_at >= 60.0:
-                    self.storage.add_equity_snapshot(
-                        mode=cfg.mode,
-                        symbol=order_symbol_label(cfg.symbol, cfg.market),
-                        usdt_balance=account["usdt_free"],
-                        base_balance=account["base_free"],
-                        price=current_price,
-                        total_equity=account["total_equity"],
-                    )
-                    self.last_snapshot_at = now_ts
-            else:
+            if need_tickers:
                 try:
-                    self.refresh_market()
+                    all_tickers = self.exchange.fetch_all_futures_tickers()
                 except Exception as exc:
-                    msg = f"拉取行情失败: {exc}"
+                    msg = f"拉取全市场合约行情失败: {exc}"
                     with self._state_lock:
                         self.last_error = msg
                     self._log("ERROR", msg)
                     raise RuntimeError(msg) from exc
 
-                if self.last_error:
-                    raise RuntimeError(self.last_error)
+                ticker_map = {t["symbol"]: t for t in all_tickers}
+                c1, s1_count = self._scan_s1_pool(cfg, ticker_map, force=force_scan)
+                c2, s2_count = self._scan_s2_pool(cfg, all_tickers, ticker_map, force=force_scan)
+                changed = changed or c1 or c2
+                scanned = True
 
+                summary = {
+                    "last_scan_at": self._now_ms_str(),
+                    "s1_pool_count": s1_count,
+                    "s2_pool_count": s2_count,
+                    "note": f"S1 扫描 {s1_count} 币 / S2 扫描 {s2_count} 币",
+                }
                 with self._state_lock:
-                    candles = list(self.cached_candles)
-                    fast_series = list(self.cached_fast_ema)
-                    slow_series = list(self.cached_slow_ema)
-                    ticker = dict(self.cached_ticker)
-                    account = dict(self.cached_account)
-                current_price = ticker.get("last") or (candles[-1]["close"] if candles else 0.0)
+                    self.last_scan_summary = summary
+                    self.cached_account = self.exchange.get_futures_account_summary(self._build_price_map())
+                    self.last_error = None
 
-            has_position = account["position_value"] >= 5.0
-            sig: SignalResult = evaluate_signal(
-                candles=candles,
-                fast_period=cfg.fast_period,
-                slow_period=cfg.slow_period,
-                has_position=has_position,
-                entry_price=account["avg_entry_price"],
-                stop_loss_pct=cfg.stop_loss_pct,
-                take_profit_pct=cfg.take_profit_pct,
-                current_price=current_price,
-                fast_series=fast_series,
-                slow_series=slow_series,
-            )
-            sig_dict = asdict(sig)
-            with self._state_lock:
-                signal_changed = sig_dict != self.last_signal
-                self.last_signal = sig_dict
+            result = {"summary": dict(self.last_scan_summary), "scanned": scanned}
 
-            executed_order = None
-            risk_blocked = False
-            is_risk_exit = "止损" in sig.reason or "止盈" in sig.reason
-            display_sym = format_display_symbol(cfg.symbol, cfg.market)
-
-            if sig.action == "BUY":
-                if self.last_handled_candle_ts == sig.candle_ts:
-                    result = {"signal": sig_dict, "order": None, "note": "当前K线已处理过信号"}
-                    should_broadcast = signal_changed
-                else:
-                    today_pnl = self.storage.get_today_realized_pnl(cfg.mode)
-                    allowed, risk_msg = check_buy_risk(
-                        cfg=cfg,
-                        usdt_free=account["usdt_free"],
-                        position_value=account["position_value"],
-                        today_pnl=today_pnl,
-                        requested_usdt=cfg.order_usdt,
-                    )
-                    if allowed:
-                        executed_order = self.exchange.execute_buy(
-                            symbol=cfg.symbol,
-                            usdt_amount=cfg.order_usdt,
-                            current_price=current_price,
-                            reason=sig.reason,
-                        )
-                        self.last_handled_candle_ts = sig.candle_ts
-                        self._log(
-                            "TRADE",
-                            f"自动买入 {display_sym} 金额 {cfg.order_usdt:.2f} USDT @ {executed_order['price']:.2f} ({sig.reason})",
-                        )
-                    else:
-                        self.last_handled_candle_ts = sig.candle_ts
-                        risk_blocked = True
-                        self._log("WARN", f"买入信号被风控拦截: {risk_msg}")
-                    result = None
-                    should_broadcast = False
-
-            elif sig.action == "SELL":
-                if not is_risk_exit and self.last_handled_candle_ts == sig.candle_ts:
-                    result = {"signal": sig_dict, "order": None, "note": "当前K线已处理过信号"}
-                    should_broadcast = signal_changed
-                else:
-                    allowed, risk_msg = check_sell_risk(account["base_free"], current_price)
-                    if allowed:
-                        executed_order = self.exchange.execute_sell(
-                            symbol=cfg.symbol,
-                            base_amount=account["base_free"],
-                            current_price=current_price,
-                            reason=sig.reason,
-                        )
-                        self.last_handled_candle_ts = sig.candle_ts
-                        pnl_val = executed_order.get("pnl")
-                        pnl_text = f" 盈亏 {pnl_val:+.2f} USDT" if pnl_val is not None else ""
-                        self._log(
-                            "TRADE",
-                            f"自动卖出 {display_sym} 数量 {executed_order['amount']:.6f} @ {executed_order['price']:.2f}{pnl_text} ({sig.reason})",
-                        )
-                    else:
-                        self.last_handled_candle_ts = sig.candle_ts
-                        risk_blocked = True
-                        self._log("WARN", f"卖出信号被风控拦截: {risk_msg}")
-                    result = None
-                    should_broadcast = False
-            else:
-                result = None
-                should_broadcast = False
-
-            if result is None:
-                if executed_order:
-                    refreshed = self.exchange.get_account_summary(cfg.symbol, current_price)
-                    self.storage.add_equity_snapshot(
-                        mode=cfg.mode,
-                        symbol=order_symbol_label(cfg.symbol, cfg.market),
-                        usdt_balance=refreshed["usdt_free"],
-                        base_balance=refreshed["base_free"],
-                        price=current_price,
-                        total_equity=refreshed["total_equity"],
-                    )
-                    self.last_snapshot_at = datetime.now().timestamp()
-                    with self._state_lock:
-                        self.cached_account = refreshed
-                    should_broadcast = True
-                elif signal_changed or risk_blocked:
-                    should_broadcast = True
-
-                result = {"signal": sig_dict, "order": executed_order}
-
-        if should_broadcast:
+        if changed or scanned:
             self._broadcast_full_state()
         return result
 
-    def manual_buy(self, usdt_amount: float | None = None) -> dict:
+    def manual_open(self, side: str) -> dict:
+        norm_side = str(side or "").upper()
+        if norm_side not in ("LONG", "SHORT"):
+            raise ValueError("开仓方向仅支持 LONG 或 SHORT")
+
         with self._trade_lock:
             cfg = self.config
-            target_usdt = (
-                self._to_finite_float(usdt_amount, "下单金额")
-                if usdt_amount is not None
-                else cfg.order_usdt
-            )
-            with self._state_lock:
-                ws_live = self.ws_status.get(cfg.market) == "connected"
-                cached_last = float(self.cached_ticker.get("last") or 0.0)
-            if ws_live and cached_last > 0:
-                ticker = None
-                current_price = cached_last
-            else:
-                ticker = self.exchange.fetch_ticker(cfg.symbol, market=cfg.market)
-                current_price = float(ticker.get("last") or 0.0)
+            raw_sym = to_binance_symbol(cfg.symbol)
+            current_price = self._get_symbol_price(raw_sym, 0.0)
             if current_price <= 0:
-                raise ValueError("无法获取当前有效行情价格")
+                raise ValueError(f"无法获取 {raw_sym} 合约当前价格")
 
-            account = self.exchange.get_account_summary(cfg.symbol, current_price)
-            today_pnl = self.storage.get_today_realized_pnl(cfg.mode)
-            allowed, risk_msg = check_buy_risk(
+            atr_val = 0.0
+            with self._state_lock:
+                atr_series = self.cached_indicators.get("atr14") or []
+                if atr_series and atr_series[-2] is not None:
+                    atr_val = float(atr_series[-2])
+            if cfg.market == "futures" and atr_val > 0:
+                sl_dist = max(0.015, min(0.05, (2.0 * atr_val) / current_price))
+            else:
+                sl_dist = 0.025
+            stop_loss = (
+                current_price * (1.0 - sl_dist)
+                if norm_side == "LONG"
+                else current_price * (1.0 + sl_dist)
+            )
+
+            account = self.exchange.get_futures_account_summary(self._build_price_map({raw_sym: current_price}))
+            mp_info = self.mark_prices.get(raw_sym) or {}
+            ok, notional, _, msg = check_entry_risk(
                 cfg=cfg,
-                usdt_free=account["usdt_free"],
-                position_value=account["position_value"],
-                today_pnl=today_pnl,
-                requested_usdt=target_usdt,
+                risk_state=self.risk_state,
+                positions=account["position_map"],
+                symbol=raw_sym,
+                side=norm_side,
+                entry_price=current_price,
+                stop_loss_price=stop_loss,
+                total_equity=account["total_equity"],
+                available_margin=account["available_margin"],
+                now_ms=int(time.time() * 1000),
+                funding_rate=mp_info.get("funding_rate"),
+                next_funding_ms=mp_info.get("next_funding_ms"),
             )
-            if not allowed:
-                self._log("WARN", f"手动买入被风控拦截: {risk_msg}")
-                raise ValueError(risk_msg)
+            if not ok:
+                self._log("WARN", f"手动开仓被风控拦截: {msg}")
+                raise ValueError(msg)
 
-            display_sym = format_display_symbol(cfg.symbol, cfg.market)
-            order = self.exchange.execute_buy(
-                symbol=cfg.symbol,
-                usdt_amount=target_usdt,
+            order = self.exchange.open_paper_position(
+                symbol=raw_sym,
+                side=norm_side,
+                notional_usdt=notional,
                 current_price=current_price,
-                reason="手动买入",
+                leverage=cfg.leverage,
+                stop_loss=stop_loss,
+                strategy="manual",
+                reason=f"手动开{'多' if norm_side == 'LONG' else '空'}",
             )
             self._log(
                 "TRADE",
-                f"手动买入 {display_sym} {target_usdt:.2f} USDT @ {order['price']:.2f}",
+                f"手动开{'多' if norm_side == 'LONG' else '空'} {raw_sym} 名义 {notional:.1f}U @ {order['price']:.4f} 止损 {stop_loss:.4f}",
             )
-            refreshed = self.exchange.get_account_summary(cfg.symbol, current_price)
-            self.storage.add_equity_snapshot(
-                mode=cfg.mode,
-                symbol=order_symbol_label(cfg.symbol, cfg.market),
-                usdt_balance=refreshed["usdt_free"],
-                base_balance=refreshed["base_free"],
-                price=current_price,
-                total_equity=refreshed["total_equity"],
-            )
+            refreshed = self.exchange.get_futures_account_summary(self._build_price_map({raw_sym: current_price}))
             with self._state_lock:
-                if ticker is not None and not (
-                    self.ws_status.get(cfg.market) == "connected"
-                    and (self.cached_ticker.get("event_ms") or 0) > 0
-                ):
-                    self.cached_ticker = ticker
                 self.cached_account = refreshed
 
         self._broadcast_full_state()
         return order
 
-    def manual_sell(self) -> dict:
+    def manual_close(self, symbol: str | None = None) -> dict:
         with self._trade_lock:
             cfg = self.config
-            with self._state_lock:
-                ws_live = self.ws_status.get(cfg.market) == "connected"
-                cached_last = float(self.cached_ticker.get("last") or 0.0)
-            if ws_live and cached_last > 0:
-                ticker = None
-                current_price = cached_last
-            else:
-                ticker = self.exchange.fetch_ticker(cfg.symbol, market=cfg.market)
-                current_price = float(ticker.get("last") or 0.0)
+            raw_sym = to_binance_symbol(symbol) if symbol else to_binance_symbol(cfg.symbol)
+            current_price = self._get_symbol_price(raw_sym, 0.0)
             if current_price <= 0:
-                raise ValueError("无法获取当前有效行情价格")
-
-            account = self.exchange.get_account_summary(cfg.symbol, current_price)
-            allowed, risk_msg = check_sell_risk(account["base_free"], current_price)
-            if not allowed:
-                self._log("WARN", f"手动卖出被风控拦截: {risk_msg}")
-                raise ValueError(risk_msg)
-
-            display_sym = format_display_symbol(cfg.symbol, cfg.market)
-            order = self.exchange.execute_sell(
-                symbol=cfg.symbol,
-                base_amount=account["base_free"],
-                current_price=current_price,
-                reason="手动卖出",
-            )
-            pnl_val = order.get("pnl")
-            pnl_text = f" 盈亏 {pnl_val:+.2f} USDT" if pnl_val is not None else ""
-            self._log(
-                "TRADE",
-                f"手动卖出 {display_sym} {order['amount']:.6f} @ {order['price']:.2f}{pnl_text}",
-            )
-            refreshed = self.exchange.get_account_summary(cfg.symbol, current_price)
-            self.storage.add_equity_snapshot(
-                mode=cfg.mode,
-                symbol=order_symbol_label(cfg.symbol, cfg.market),
-                usdt_balance=refreshed["usdt_free"],
-                base_balance=refreshed["base_free"],
-                price=current_price,
-                total_equity=refreshed["total_equity"],
-            )
+                raise ValueError(f"无法获取 {raw_sym} 当前价格")
+            order = self.exchange.close_paper_position(raw_sym, current_price, "手动平仓", 1.0)
+            pnl_val = float(order.get("pnl") or 0.0)
+            self._log("TRADE", f"手动平仓 {raw_sym} @ {order['price']:.4f} 净盈亏 {pnl_val:+.2f}U")
+            refreshed = self.exchange.get_futures_account_summary(self._build_price_map())
             with self._state_lock:
-                if ticker is not None and not (
-                    self.ws_status.get(cfg.market) == "connected"
-                    and (self.cached_ticker.get("event_ms") or 0) > 0
-                ):
-                    self.cached_ticker = ticker
                 self.cached_account = refreshed
 
         self._broadcast_full_state()
         return order
+
+    def resume_from_halt(self) -> dict:
+        with self._trade_lock:
+            account = self.exchange.get_futures_account_summary(self._build_price_map())
+            equity = float(account["total_equity"] or self.config.paper_initial_usdt)
+            new_state = {
+                "peak_equity": equity,
+                "daily_start_equity": equity,
+                "daily_utc_date": self._utc_date_str(),
+                "daily_loss_pct": 0.0,
+                "drawdown_pct": 0.0,
+                "daily_breaker_active": False,
+                "system_halted": False,
+                "halt_reason": "",
+                "kill_switch_triggered": False,
+            }
+            self._save_risk_state(new_state)
+            with self._state_lock:
+                self.risk_state = new_state
+                self.cached_account = account
+        self._log("INFO", f"已人工解除 Kill Switch 熔断，重置净值峰值基准为 {equity:.2f} USDT")
+        self._broadcast_full_state()
+        return new_state
 
     def run_backtest(self, params: dict) -> dict:
-        """拉取历史 K 线并调用纯核心回测引擎。"""
+        """统一执行策略一或策略二（2A/2B）的历史回测。"""
         cfg = self.config
-        symbol = normalize_symbol(params.get("symbol") or cfg.symbol)
-        market = normalize_market(params.get("market") or cfg.market)
-        timeframe = str(params.get("timeframe") or cfg.timeframe).strip()
-        if timeframe not in ALLOWED_TIMEFRAMES:
-            raise ValueError(f"K线周期不支持，仅支持: {', '.join(ALLOWED_TIMEFRAMES)}")
+        strategy = str(params.get("strategy") or "s1_donchian").strip()
+        if strategy not in ALLOWED_STRATEGIES:
+            raise ValueError(f"策略不支持，仅支持: {', '.join(ALLOWED_STRATEGIES)}")
 
-        try:
-            limit = max(60, min(int(params.get("limit") or 500), 1000))
-            fast_period = int(params.get("fast_period") or cfg.fast_period)
-            slow_period = int(params.get("slow_period") or cfg.slow_period)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("回测根数与均线周期必须是整数") from exc
-
+        symbol = normalize_symbol(params.get("symbol") or "ETH/USDT")
+        market = normalize_market(params.get("market") or "futures")
         initial_usdt = self._to_finite_float(
             params.get("initial_usdt") if params.get("initial_usdt") is not None else cfg.paper_initial_usdt,
             "初始资金",
         )
-        order_usdt = self._to_finite_float(
-            params.get("order_usdt") if params.get("order_usdt") is not None else cfg.order_usdt,
-            "单笔金额",
-        )
-        stop_loss_pct = self._to_finite_float(
-            params["stop_loss_pct"] if "stop_loss_pct" in params else cfg.stop_loss_pct,
-            "止损比例",
-        )
-        take_profit_pct = self._to_finite_float(
-            params["take_profit_pct"] if "take_profit_pct" in params else cfg.take_profit_pct,
-            "止盈比例",
-        )
-        fee_rate = self._to_finite_float(
-            params["fee_rate"] if "fee_rate" in params else cfg.fee_rate,
-            "手续费率",
-        )
-        if stop_loss_pct < 0.0 or stop_loss_pct > 50.0:
-            raise ValueError("止损比例须在 0% 到 50% 之间")
-        if take_profit_pct < 0.0 or take_profit_pct > 200.0:
-            raise ValueError("止盈比例须在 0% 到 200% 之间")
-        if fee_rate < 0.0 or fee_rate > 0.05:
-            raise ValueError("手续费率须在 0 到 0.05 之间")
+        display_sym = format_display_symbol(symbol, market)
 
-        candles = self.exchange.fetch_ohlcv(symbol, timeframe, limit=limit, market=market)
-        return simulate_ema_backtest(
-            candles=candles,
-            symbol=format_display_symbol(symbol, market),
-            timeframe=timeframe,
-            fast_period=fast_period,
-            slow_period=slow_period,
+        if strategy == "s1_donchian":
+            timeframe = str(params.get("timeframe") or "1h").strip()
+            if timeframe not in ALLOWED_TIMEFRAMES:
+                raise ValueError(f"K线周期不支持，仅支持: {', '.join(ALLOWED_TIMEFRAMES)}")
+            try:
+                limit = max(220, min(int(params.get("limit") or 720), 1000))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("回测 K 线根数必须是整数") from exc
+            enable_short = bool(params["enable_short"]) if "enable_short" in params else cfg.s1_enable_short
+            candles = self.exchange.fetch_ohlcv(symbol, timeframe, limit=limit, market=market)
+            return simulate_s1_backtest(
+                candles=candles,
+                symbol=display_sym,
+                timeframe=timeframe,
+                initial_usdt=initial_usdt,
+                cfg=cfg,
+                enable_short=enable_short,
+            )
+
+        # 策略二仅支持 U 本位合约公开衍生品历史回测
+        try:
+            days = max(2, min(int(params.get("days") or 5), 14))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("回测天数必须是整数") from exc
+        end_ms = int(time.time() * 1000)
+        start_ms = end_ms - days * 24 * 3600 * 1000
+        candles_15m = self.exchange.fetch_ohlcv_range(
+            symbol, "15m", start_time=start_ms, end_time=end_ms, market="futures"
+        )
+        oi_hist, ratio_hist, fund_hist = self.exchange.fetch_derivatives_range(
+            symbol, start_time=start_ms, end_time=end_ms
+        )
+        return simulate_s2_backtest(
+            candles_15m=candles_15m,
+            oi_hist=oi_hist,
+            taker_ratio_hist=ratio_hist,
+            funding_hist=fund_hist,
+            symbol=format_display_symbol(symbol, "futures"),
+            sub_strategy=strategy,
             initial_usdt=initial_usdt,
-            order_usdt=order_usdt,
-            stop_loss_pct=stop_loss_pct,
-            take_profit_pct=take_profit_pct,
-            fee_rate=fee_rate,
+            cfg=cfg,
         )
 
     def select_symbol(self, symbol: str, market: str) -> BotConfig:
         norm_sym = normalize_symbol(symbol)
         norm_mkt = normalize_market(market)
 
-        if self.config.mode in ("demo", "live") and norm_mkt == "futures":
-            raise ValueError("永续合约品种当前仅支持本地模拟盘与历史回测，暂不支持 Demo/实盘下单")
-
-        changed = (norm_sym != self.config.symbol or norm_mkt != self.config.market)
-        if changed and self.running:
-            self.stop()
-
         with self._trade_lock:
             new_watchlist = validate_watchlist(self.config.watchlist, norm_sym, norm_mkt)
-            new_cfg = BotConfig(**{**asdict(self.config), "symbol": norm_sym, "market": norm_mkt, "watchlist": new_watchlist})
+            new_cfg = BotConfig(
+                **{
+                    **asdict(self.config),
+                    "symbol": norm_sym,
+                    "market": norm_mkt,
+                    "watchlist": new_watchlist,
+                }
+            )
             save_config(new_cfg)
             self.exchange.update_settings(
                 mode=new_cfg.mode,
                 market=new_cfg.market,
                 paper_initial_usdt=new_cfg.paper_initial_usdt,
                 fee_rate=new_cfg.fee_rate,
+                slippage_rate=new_cfg.slippage_rate,
             )
-            self.last_handled_candle_ts = None
             with self._state_lock:
                 self.config = new_cfg
                 self._rebuild_symbol_map(new_cfg)
                 self.cached_candles = []
-                self.cached_fast_ema = []
-                self.cached_slow_ema = []
+                self.cached_indicators = {}
                 self.cached_ticker = {}
-                self.cached_account = {}
-                self.last_signal = None
                 self.last_error = None
             self._sync_stream_subscriptions(new_cfg)
 
@@ -1102,7 +1390,7 @@ class TradingEngine:
 
         self._log(
             "INFO",
-            f"切换当前标的: {format_display_symbol(norm_sym, norm_mkt)} ({'永续合约' if norm_mkt == 'futures' else '现货'})",
+            f"切换盘面标的: {format_display_symbol(norm_sym, norm_mkt)} ({'永续合约' if norm_mkt == 'futures' else '现货'})",
         )
         self._broadcast_full_state()
         return new_cfg
@@ -1122,10 +1410,14 @@ class TradingEngine:
         try:
             ticker = self.exchange.fetch_ticker(norm_sym, market=norm_mkt)
         except Exception as exc:
-            raise ValueError(f"无法在币安{mkt_name}市场验证 {format_display_symbol(norm_sym, norm_mkt)}: {exc}") from exc
+            raise ValueError(
+                f"无法在币安{mkt_name}市场验证 {format_display_symbol(norm_sym, norm_mkt)}: {exc}"
+            ) from exc
 
         if not ticker.get("last"):
-            raise ValueError(f"币安{mkt_name}市场未返回 {format_display_symbol(norm_sym, norm_mkt)} 的有效价格")
+            raise ValueError(
+                f"币安{mkt_name}市场未返回 {format_display_symbol(norm_sym, norm_mkt)} 的有效价格"
+            )
 
         with self._trade_lock:
             updated_list = list(self.config.watchlist) + [
@@ -1158,8 +1450,7 @@ class TradingEngine:
         norm_mkt = normalize_market(market)
 
         if norm_sym == self.config.symbol and norm_mkt == self.config.market:
-            raise ValueError("不能删除当前正在展示或交易的标的，请先切换到其他币种")
-
+            raise ValueError("不能删除当前正在展示的标的，请先切换到其他币种")
         if len(self.config.watchlist) <= 1:
             raise ValueError("币种列表至少保留 1 个标的")
 
@@ -1193,31 +1484,11 @@ class TradingEngine:
     def update_config(self, raw: dict, confirm_live: bool = False) -> BotConfig:
         merged = {**asdict(self.config), **(raw or {})}
         new_cfg = validate_config(merged)
-        creds = load_env_credentials()
-
-        if new_cfg.mode in ("demo", "live") and new_cfg.market == "futures":
-            raise ValueError("永续合约品种当前仅支持本地模拟盘与历史回测，暂不支持 Demo/实盘下单")
-
-        if new_cfg.mode == "live" and self.config.mode != "live":
-            if not confirm_live:
-                raise ValueError("切换到实盘模式必须勾选实盘风险确认")
-        if new_cfg.mode == "live" and not creds["configured"]:
-            raise ValueError("切换到实盘模式前，请先在 .env 配置真实币安 API Key")
-        elif new_cfg.mode == "demo" and not creds["configured"]:
-            raise ValueError("切换到币安 Demo 模式前，请先在 .env 配置 Demo API Key")
-
-        old_fast = self.config.fast_period
-        old_slow = self.config.slow_period
-        old_sl = self.config.stop_loss_pct
-        old_tp = self.config.take_profit_pct
-        target_changed = (
-            new_cfg.mode != self.config.mode
-            or new_cfg.symbol != self.config.symbol
+        chart_changed = (
+            new_cfg.symbol != self.config.symbol
             or new_cfg.market != self.config.market
             or new_cfg.timeframe != self.config.timeframe
         )
-        if target_changed and self.running:
-            self.stop()
 
         with self._trade_lock:
             save_config(new_cfg)
@@ -1226,64 +1497,49 @@ class TradingEngine:
                 market=new_cfg.market,
                 paper_initial_usdt=new_cfg.paper_initial_usdt,
                 fee_rate=new_cfg.fee_rate,
+                slippage_rate=new_cfg.slippage_rate,
             )
-            self.last_handled_candle_ts = None
             with self._state_lock:
                 self.config = new_cfg
                 self._rebuild_symbol_map(new_cfg)
-                if target_changed:
+                if chart_changed:
                     self.cached_candles = []
-                    self.cached_fast_ema = []
-                    self.cached_slow_ema = []
+                    self.cached_indicators = {}
                     self.cached_ticker = {}
-                    self.cached_account = {}
-                    self.last_signal = None
                     self.last_error = None
-                elif self.cached_candles and (
-                    new_cfg.fast_period != old_fast
-                    or new_cfg.slow_period != old_slow
-                    or new_cfg.stop_loss_pct != old_sl
-                    or new_cfg.take_profit_pct != old_tp
-                ):
-                    if new_cfg.fast_period != old_fast or new_cfg.slow_period != old_slow:
-                        closes = [float(c["close"]) for c in self.cached_candles]
-                        self.cached_fast_ema = calc_ema(closes, new_cfg.fast_period)
-                        self.cached_slow_ema = calc_ema(closes, new_cfg.slow_period)
-                    ticker_price = self.cached_ticker.get("last") or self.cached_candles[-1]["close"]
-                    has_pos = (self.cached_account.get("position_value") or 0.0) >= 5.0
-                    sig = evaluate_signal(
-                        candles=self.cached_candles,
-                        fast_period=new_cfg.fast_period,
-                        slow_period=new_cfg.slow_period,
-                        has_position=has_pos,
-                        entry_price=self.cached_account.get("avg_entry_price", 0.0),
-                        stop_loss_pct=new_cfg.stop_loss_pct,
-                        take_profit_pct=new_cfg.take_profit_pct,
-                        current_price=ticker_price,
-                        fast_series=self.cached_fast_ema,
-                        slow_series=self.cached_slow_ema,
-                    )
-                    self.last_signal = asdict(sig)
             self._sync_stream_subscriptions(new_cfg)
 
         self._log(
             "INFO",
-            f"配置已更新: 模式={new_cfg.mode}, 市场={new_cfg.market}, 交易对={format_display_symbol(new_cfg.symbol, new_cfg.market)}, 周期={new_cfg.timeframe}, EMA({new_cfg.fast_period}/{new_cfg.slow_period})",
+            f"配置已更新: S1={new_cfg.enable_s1_donchian}, 2A={new_cfg.enable_s2a_squeeze_long}, 2B={new_cfg.enable_s2b_exhaustion_short}, 杠杆={new_cfg.leverage}x, 周期={new_cfg.timeframe}",
         )
         self._broadcast_full_state()
         return new_cfg
 
     def reset_paper(self) -> dict:
-        if self.config.mode != "paper":
-            raise ValueError("仅在本地模拟盘模式下支持重置模拟资金")
         if self.running:
             self.stop()
         with self._trade_lock:
-            wallet = self.storage.reset_paper_account(self.config.paper_initial_usdt)
-            self.last_handled_candle_ts = None
+            wallet = self.exchange.reset_futures_paper(self.config.paper_initial_usdt)
+            new_risk = {
+                "peak_equity": self.config.paper_initial_usdt,
+                "daily_start_equity": self.config.paper_initial_usdt,
+                "daily_utc_date": self._utc_date_str(),
+                "daily_loss_pct": 0.0,
+                "drawdown_pct": 0.0,
+                "daily_breaker_active": False,
+                "system_halted": False,
+                "halt_reason": "",
+                "kill_switch_triggered": False,
+            }
+            self._save_risk_state(new_risk)
+            self.cooldowns = {}
+            self._last_s1_hour_key = -1
+            self._last_s2_quarter_key = -1
             with self._state_lock:
-                self.cached_account = {}
-        self._logger.info("已重置本地模拟账户，初始资金 %.2f USDT", self.config.paper_initial_usdt)
+                self.risk_state = new_risk
+                self.cached_account = self.exchange.get_futures_account_summary(self._build_price_map())
+        self._logger.info("已重置合约模拟账户，初始资金 %.2f USDT", self.config.paper_initial_usdt)
         self._broadcast_full_state()
         return wallet
 
@@ -1291,52 +1547,38 @@ class TradingEngine:
         if force_refresh or not self.cached_candles:
             try:
                 self.refresh_market()
-                if self.last_signal is None and self.cached_candles:
-                    ticker_price = self.cached_ticker.get("last") or self.cached_candles[-1]["close"]
-                    has_pos = (self.cached_account.get("position_value") or 0.0) >= 5.0
-                    sig = evaluate_signal(
-                        candles=self.cached_candles,
-                        fast_period=self.config.fast_period,
-                        slow_period=self.config.slow_period,
-                        has_position=has_pos,
-                        entry_price=self.cached_account.get("avg_entry_price", 0.0),
-                        stop_loss_pct=self.config.stop_loss_pct,
-                        take_profit_pct=self.config.take_profit_pct,
-                        current_price=ticker_price,
-                    )
-                    with self._state_lock:
-                        self.last_signal = asdict(sig)
             except Exception as exc:
                 with self._state_lock:
                     self.last_error = f"刷新数据失败: {exc}"
 
         creds = load_env_credentials()
         cfg = self.config
-        today_pnl = self.storage.get_today_realized_pnl(cfg.mode)
-        circuit_breaker = (
-            cfg.daily_max_loss_usdt > 0 and today_pnl <= -cfg.daily_max_loss_usdt
-        )
+        account = self.exchange.get_futures_account_summary(self._build_price_map())
+        active_raw = to_binance_symbol(cfg.symbol)
 
         with self._state_lock:
             candles = self.cached_candles[-CHART_CANDLE_LIMIT:]
-            fast_tail = self.cached_fast_ema[-len(candles):] if candles else []
-            slow_tail = self.cached_slow_ema[-len(candles):] if candles else []
-            merged_candles = [
-                {
-                    **bar,
-                    "fast_ema": fast_tail[i] if i < len(fast_tail) else None,
-                    "slow_ema": slow_tail[i] if i < len(slow_tail) else None,
-                }
-                for i, bar in enumerate(candles)
-            ]
-            account = self.cached_account or self._empty_account(cfg.symbol)
+            ind = self.cached_indicators
+            offset = max(0, len(self.cached_candles) - len(candles))
+            merged_candles = []
+            for i, bar in enumerate(candles):
+                src_i = offset + i
+                item = dict(bar)
+                for key in ("ema200", "dc20_high", "dc20_low", "dc10_high", "dc10_low", "atr14", "adx14"):
+                    series = ind.get(key)
+                    item[key] = series[src_i] if series and src_i < len(series) else None
+                merged_candles.append(item)
+
             ticker = dict(self.cached_ticker)
-            last_signal = dict(self.last_signal) if self.last_signal else None
             last_tick_at = self.last_tick_at
             last_error = self.last_error
             running = self.running
             ws_status = dict(self.ws_status)
             quotes_copy = {k: dict(v) for k, v in self.watchlist_quotes.items()}
+            active_funding = dict(self.mark_prices[active_raw]) if (cfg.market == "futures" and active_raw in self.mark_prices) else None
+            risk_copy = dict(self.risk_state)
+            scan_copy = dict(self.last_scan_summary)
+            self.cached_account = account
 
         return {
             "running": running,
@@ -1347,15 +1589,22 @@ class TradingEngine:
             "watchlist": self._build_watchlist_payload(cfg, quotes_copy),
             "active_display_symbol": format_display_symbol(cfg.symbol, cfg.market),
             "active_order_symbol": order_symbol_label(cfg.symbol, cfg.market),
+            "active_funding": active_funding,
             "last_tick_at": last_tick_at,
             "last_error": last_error,
-            "last_signal": last_signal,
             "ticker": ticker,
-            "account": account,
-            "today_pnl": today_pnl,
-            "circuit_breaker_active": circuit_breaker,
+            "account": {
+                "wallet_balance": account["wallet_balance"],
+                "used_margin": account["used_margin"],
+                "available_margin": account["available_margin"],
+                "unrealized_pnl": account["unrealized_pnl"],
+                "total_equity": account["total_equity"],
+                "positions": account["positions"],
+            },
+            "risk_state": risk_copy,
+            "scan_summary": scan_copy,
             "candles": merged_candles,
-            "orders": self.storage.get_orders(mode=cfg.mode, limit=50),
-            "logs": self.storage.get_logs(limit=80),
-            "equity_snapshots": self.storage.get_equity_snapshots(mode=cfg.mode, limit=120),
+            "orders": self.storage.get_orders(mode="paper", limit=80),
+            "logs": self.storage.get_logs(limit=100),
+            "equity_snapshots": self.storage.get_equity_snapshots(mode="paper", limit=180),
         }

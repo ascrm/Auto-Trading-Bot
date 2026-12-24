@@ -142,12 +142,36 @@ def api_bot_step():
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
+@bp.post("/api/trade/open")
+def api_trade_open():
+    body = request.get_json(silent=True) or {}
+    side = body.get("side", "LONG")
+    try:
+        order = _engine().manual_open(side)
+        return jsonify({"ok": True, "order": order})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@bp.post("/api/trade/close")
+def api_trade_close():
+    body = request.get_json(silent=True) or {}
+    symbol = body.get("symbol")
+    try:
+        order = _engine().manual_close(symbol=symbol)
+        return jsonify({"ok": True, "order": order})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
 @bp.post("/api/trade/buy")
 def api_trade_buy():
-    body = request.get_json(silent=True) or {}
-    amount = body.get("usdt_amount")
     try:
-        order = _engine().manual_buy(usdt_amount=amount)
+        order = _engine().manual_open("LONG")
         return jsonify({"ok": True, "order": order})
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
@@ -158,10 +182,19 @@ def api_trade_buy():
 @bp.post("/api/trade/sell")
 def api_trade_sell():
     try:
-        order = _engine().manual_sell()
+        order = _engine().manual_close()
         return jsonify({"ok": True, "order": order})
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@bp.post("/api/risk/reset-halt")
+def api_risk_reset_halt():
+    try:
+        risk_state = _engine().resume_from_halt()
+        return jsonify({"ok": True, "risk_state": risk_state})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
 

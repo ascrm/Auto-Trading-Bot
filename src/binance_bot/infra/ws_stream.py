@@ -35,6 +35,8 @@ def build_market_streams(
     groups[act_mkt].add(f"{act_raw}@aggTrade")
     groups[act_mkt].add(f"{act_raw}@ticker")
     groups[act_mkt].add(f"{act_raw}@kline_{timeframe}")
+    # 始终订阅全市场 1s 标记价与实时资金费率，支撑多仓实时止损与资费过滤
+    groups["futures"].add("!markPrice@arr@1s")
 
     return {mkt: sorted(streams) for mkt, streams in groups.items()}
 
@@ -48,11 +50,13 @@ class BinanceMarketStream:
         on_ticker: Callable[[str, str, dict, int], None],
         on_kline: Callable[[str, str, str, dict, bool, int], None],
         on_status: Callable[[dict], None],
+        on_mark_prices: Callable[[list[dict]], None] | None = None,
     ) -> None:
         self._on_trade = on_trade
         self._on_ticker = on_ticker
         self._on_kline = on_kline
         self._on_status = on_status
+        self._on_mark_prices = on_mark_prices
         self._logger = get_logger("ws")
 
         self._desired_lock = threading.Lock()
@@ -301,7 +305,33 @@ class BinanceMarketStream:
         except json.JSONDecodeError:
             return
 
+        stream_name = msg.get("stream") if isinstance(msg, dict) else None
         payload = msg.get("data") if isinstance(msg, dict) and "data" in msg else msg
+        if isinstance(payload, list):
+            if stream_name == "!markPrice@arr@1s" and self._on_mark_prices is not None:
+                try:
+                    items = []
+                    for row in payload:
+                        if not isinstance(row, dict):
+                            continue
+                        raw_sym = str(row.get("s") or "").upper()
+                        if not raw_sym:
+                            continue
+                        items.append(
+                            {
+                                "symbol": raw_sym,
+                                "mark_price": float(row.get("p") or 0.0),
+                                "funding_rate": float(row.get("r") or 0.0),
+                                "next_funding_ms": int(row.get("T") or 0),
+                                "event_ms": int(row.get("E") or 0),
+                            }
+                        )
+                    if items:
+                        self._on_mark_prices(items)
+                except Exception as exc:
+                    self._logger.warning("WS 标记价处理异常: %s", exc)
+            return
+
         if not isinstance(payload, dict):
             return
 

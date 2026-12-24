@@ -13,6 +13,7 @@
     downVol: "rgba(242, 54, 69, 0.36)",
     gold: "#f0b90b",
     blue: "#4c8df6",
+    dc10: "rgba(132, 142, 156, 0.55)",
   };
 
   function fmtPrice(val) {
@@ -79,7 +80,7 @@
       this.ticker = {};
       this.orders = [];
       this.activeOrderSymbol = "";
-      this.account = {};
+      this.activePosition = null;
       this.config = {};
       this.viewKey = "";
 
@@ -207,7 +208,7 @@
       return { start, end, count: end - start, total };
     }
 
-    setData({ candles, ticker, orders, activeOrderSymbol, account, config }) {
+    setData({ candles, ticker, orders, activeOrderSymbol, activePosition, config }) {
       const nextCandles = Array.isArray(candles) ? candles : [];
       const nextKey = config
         ? `${config.market || "spot"}:${config.symbol || ""}:${config.timeframe || ""}`
@@ -219,7 +220,7 @@
       this.ticker = ticker || {};
       this.orders = Array.isArray(orders) ? orders : [];
       this.activeOrderSymbol = activeOrderSymbol || "";
-      this.account = account || {};
+      this.activePosition = activePosition || null;
       this.config = config || {};
 
       if (nextKey !== this.viewKey) {
@@ -237,9 +238,8 @@
       this.scheduleDraw();
     }
 
-    updateLiveCandle(candle, ticker, account) {
+    updateLiveCandle(candle, ticker) {
       if (ticker) this.ticker = { ...this.ticker, ...ticker };
-      if (account) this.account = account;
       if (candle && this.candles.length > 0) {
         const last = this.candles[this.candles.length - 1];
         if (Number(candle.ts) === Number(last.ts)) {
@@ -323,13 +323,12 @@
       for (const c of visible) {
         if (c.low < minP) minP = c.low;
         if (c.high > maxP) maxP = c.high;
-        if (c.fast_ema !== null && c.fast_ema !== undefined) {
-          if (c.fast_ema < minP) minP = c.fast_ema;
-          if (c.fast_ema > maxP) maxP = c.fast_ema;
-        }
-        if (c.slow_ema !== null && c.slow_ema !== undefined) {
-          if (c.slow_ema < minP) minP = c.slow_ema;
-          if (c.slow_ema > maxP) maxP = c.slow_ema;
+        for (const k of ["ema200", "dc20_high", "dc20_low"]) {
+          const v = c[k];
+          if (v !== null && v !== undefined) {
+            if (v < minP) minP = v;
+            if (v > maxP) maxP = v;
+          }
         }
         if (Number(c.volume || 0) > maxVol) maxVol = Number(c.volume || 0);
       }
@@ -349,9 +348,8 @@
       // 网格与价格刻度
       ctx.font = "11px Consolas, monospace";
       ctx.lineWidth = 1;
-      const priceRows = 5;
-      for (let r = 0; r <= priceRows; r++) {
-        const val = minP + ((maxP - minP) * r) / priceRows;
+      for (let r = 0; r <= 5; r++) {
+        const val = minP + ((maxP - minP) * r) / 5;
         const y = Math.round(yOf(val)) + 0.5;
         ctx.strokeStyle = THEME.grid;
         ctx.beginPath();
@@ -385,7 +383,6 @@
         }
       }
 
-      // 主图与成交量分隔线
       const sepY = pad.top + priceH + Math.floor(volGap / 2) + 0.5;
       ctx.strokeStyle = THEME.divider;
       ctx.beginPath();
@@ -393,7 +390,6 @@
       ctx.lineTo(width - pad.right, sepY);
       ctx.stroke();
 
-      // 价格轴与画布右边缘分隔线
       const axisX = Math.round(width - pad.right) + 0.5;
       ctx.strokeStyle = THEME.divider;
       ctx.beginPath();
@@ -401,7 +397,7 @@
       ctx.lineTo(axisX, height - pad.bottom);
       ctx.stroke();
 
-      // 底部成交量柱
+      // 成交量柱
       const bodyW = Math.max(2, Math.min(18, stepX * 0.68));
       const volBase = volTop + volH;
       if (maxVol > 0) {
@@ -414,25 +410,21 @@
         }
       }
 
-      // 持仓成本与止盈止损参考线
-      const posVal = Number(this.account?.position_value || 0);
-      const entryPrice = Number(this.account?.avg_entry_price || 0);
-      if (posVal >= 5 && entryPrice > 0) {
-        const refLines = [{ price: entryPrice, label: "均价", color: THEME.blue }];
-        const slPct = Number(this.config?.stop_loss_pct || 0);
-        const tpPct = Number(this.config?.take_profit_pct || 0);
-        if (slPct > 0) {
-          refLines.push({ price: entryPrice * (1 - slPct / 100), label: "止损", color: THEME.down });
-        }
-        if (tpPct > 0) {
-          refLines.push({ price: entryPrice * (1 + tpPct / 100), label: "止盈", color: THEME.up });
-        }
+      // 持仓参考线：入场价 / 动态止损 / 追踪激活价
+      if (this.activePosition) {
+        const refLines = [];
+        const entry = Number(this.activePosition.entry_price || 0);
+        const sl = Number(this.activePosition.stop_loss || 0);
+        const act = Number(this.activePosition.trailing_activation || 0);
+        if (entry > 0) refLines.push({ price: entry, label: `${this.activePosition.side === "SHORT" ? "空" : "多"}均价`, color: THEME.blue });
+        if (sl > 0) refLines.push({ price: sl, label: "止损", color: THEME.down });
+        if (act > 0) refLines.push({ price: act, label: "追踪激活", color: THEME.up });
         for (const ref of refLines) {
           if (ref.price < minP || ref.price > maxP) continue;
           const ry = Math.round(yOf(ref.price)) + 0.5;
           ctx.save();
           ctx.strokeStyle = ref.color;
-          ctx.globalAlpha = 0.6;
+          ctx.globalAlpha = 0.72;
           ctx.setLineDash([4, 4]);
           ctx.beginPath();
           ctx.moveTo(pad.left, ry);
@@ -467,10 +459,12 @@
         ctx.fillRect(x - bodyW / 2, top, bodyW, barH);
       }
 
-      // 双均线
-      const drawEma = (key, color) => {
+      // 叠加指标：EMA200、DC20、DC10
+      const drawSeries = (key, color, lineWidth = 1.4, dash = []) => {
+        ctx.save();
         ctx.strokeStyle = color;
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = lineWidth;
+        if (dash.length) ctx.setLineDash(dash);
         ctx.beginPath();
         let started = false;
         for (let i = 0; i < visible.length; i++) {
@@ -486,17 +480,23 @@
           }
         }
         ctx.stroke();
+        ctx.restore();
       };
-      drawEma("fast_ema", THEME.gold);
-      drawEma("slow_ema", THEME.blue);
+      drawSeries("ema200", THEME.gold, 1.7);
+      drawSeries("dc20_high", THEME.blue, 1.2, [4, 3]);
+      drawSeries("dc20_low", THEME.blue, 1.2, [4, 3]);
+      drawSeries("dc10_high", THEME.dc10, 1.0, [2, 3]);
+      drawSeries("dc10_low", THEME.dc10, 1.0, [2, 3]);
 
-      // 成交买卖标记
+      // 成交标记（适配双向合约动作）
       if (this.activeOrderSymbol && this.orders.length) {
+        const matchRaw = this.activeOrderSymbol.replace(" (永续)", "");
         const barStepMs = visible.length >= 2 ? Math.abs(visible[1].ts - visible[0].ts) : 60000;
         const minTs = visible[0].ts - barStepMs;
         const maxTs = visible[visible.length - 1].ts + barStepMs;
         for (const o of this.orders) {
-          if (o.symbol !== this.activeOrderSymbol) continue;
+          const oSym = String(o.symbol || "");
+          if (oSym !== this.activeOrderSymbol && oSym !== `${matchRaw} (永续)`) continue;
           const oms = new Date(o.created_at.replace(" ", "T")).getTime();
           if (Number.isNaN(oms) || oms < minTs || oms > maxTs) continue;
           let nearest = 0;
@@ -510,8 +510,9 @@
           }
           const cx = xOf(nearest);
           const bar = visible[nearest];
+          const isBullMark = o.side === "OPEN_LONG" || o.side === "CLOSE_SHORT" || o.side === "PARTIAL_SHORT" || o.side === "BUY";
           ctx.beginPath();
-          if (o.side === "BUY") {
+          if (isBullMark) {
             const tipY = Math.min(pad.top + priceH - 10, yOf(bar.low) + 7);
             ctx.moveTo(cx, tipY);
             ctx.lineTo(cx - 5, tipY + 8);
@@ -533,7 +534,7 @@
         }
       }
 
-      // 实时现价水平线与右轴标签
+      // 实时现价线与右轴标签
       if (livePrice >= minP && livePrice <= maxP) {
         const ly = Math.round(yOf(livePrice)) + 0.5;
         const liveColor = lastBar.close >= lastBar.open ? THEME.up : THEME.down;
@@ -549,7 +550,7 @@
         drawAxisTag(ctx, width - pad.right + 1, ly, pad.right - 2, fmtPrice(livePrice), liveColor, "#ffffff");
       }
 
-      // 悬停十字准星与轴浮标
+      // 十字准星
       let readoutBar = lastBar;
       if (
         this.hoverIndex !== null &&
@@ -649,7 +650,6 @@
     const lw = ctx.measureText(lastLabel).width;
     ctx.fillText(lastLabel, Math.max(pad.left, width - pad.right - lw), height - 7);
 
-    // 渐变填充
     const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
     grad.addColorStop(0, `${lineColor}33`);
     grad.addColorStop(1, `${lineColor}00`);

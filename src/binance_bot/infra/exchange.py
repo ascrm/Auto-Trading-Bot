@@ -1,9 +1,10 @@
+import time
+
 import ccxt
 
 from binance_bot.config import (
     load_env_credentials,
     normalize_market,
-    order_symbol_label,
     to_binance_symbol,
 )
 from binance_bot.infra.storage import Storage
@@ -21,15 +22,16 @@ def _safe_float(value, default: float = 0.0) -> float:
     return num
 
 
-class BinanceSpotClient:
-    """币安交易客户端封装，支持现货与 U 本位永续公开行情及本地模拟盘。"""
+class BinanceFuturesClient:
+    """币安公开行情/衍生品数据客户端与 U 本位合约逐仓双向本地模拟盘账本。"""
 
     def __init__(
         self,
         mode: str,
         storage: Storage,
-        paper_initial_usdt: float = 1000.0,
-        fee_rate: float = 0.001,
+        paper_initial_usdt: float = 500.0,
+        fee_rate: float = 0.0005,
+        slippage_rate: float = 0.0008,
         market: str = "spot",
     ) -> None:
         self.mode = mode
@@ -37,41 +39,11 @@ class BinanceSpotClient:
         self.storage = storage
         self.paper_initial_usdt = float(paper_initial_usdt)
         self.fee_rate = float(fee_rate)
-        self._markets_loaded = False
-        self._public_client = self._build_client(with_auth=False, enable_demo=False)
-        self._trade_client = None
-        if self.mode in ("demo", "live") and self.market == "spot":
-            self._trade_client = self._build_client(
-                with_auth=True,
-                enable_demo=(self.mode == "demo"),
-            )
-
-    def update_settings(
-        self,
-        mode: str,
-        market: str,
-        paper_initial_usdt: float,
-        fee_rate: float,
-    ) -> None:
-        """就地更新运行参数，复用公开行情 HTTP 连接池与已加载市场缓存。"""
-        next_market = normalize_market(market)
-        mode_or_market_changed = (mode != self.mode or next_market != self.market)
-        self.mode = mode
-        self.market = next_market
-        self.paper_initial_usdt = float(paper_initial_usdt)
-        self.fee_rate = float(fee_rate)
-        if mode_or_market_changed:
-            self._markets_loaded = False
-            if self.mode in ("demo", "live") and self.market == "spot":
-                self._trade_client = self._build_client(
-                    with_auth=True,
-                    enable_demo=(self.mode == "demo"),
-                )
-            else:
-                self._trade_client = None
+        self.slippage_rate = float(slippage_rate)
+        self._public_client = self._build_client()
 
     @staticmethod
-    def _build_client(with_auth: bool, enable_demo: bool) -> ccxt.binance:
+    def _build_client() -> ccxt.binance:
         creds = load_env_credentials()
         params: dict = {
             "enableRateLimit": True,
@@ -83,48 +55,43 @@ class BinanceSpotClient:
                 "http": creds["proxy"],
                 "https": creds["proxy"],
             }
-        if with_auth:
-            params["apiKey"] = creds["api_key"]
-            params["secret"] = creds["api_secret"]
+        return ccxt.binance(params)
 
-        client = ccxt.binance(params)
-        if enable_demo:
-            if hasattr(client, "enable_demo_trading"):
-                client.enable_demo_trading(True)
-            else:
-                client.set_sandbox_mode(True)
-        return client
-
-    def _require_trade_client(self) -> ccxt.binance:
-        if self.market == "futures":
-            raise ValueError("永续合约品种当前仅支持本地模拟盘与历史回测，暂不支持 Demo/实盘下单")
-        creds = load_env_credentials()
-        if not creds["configured"]:
-            raise ValueError("未配置 BINANCE_API_KEY / BINANCE_API_SECRET，请先在 .env 中填写")
-        if self._trade_client is None:
-            self._trade_client = self._build_client(
-                with_auth=True,
-                enable_demo=(self.mode == "demo"),
-            )
-        return self._trade_client
-
-    def _ensure_markets(self) -> ccxt.binance:
-        client = self._require_trade_client()
-        if not self._markets_loaded:
-            client.load_markets()
-            self._markets_loaded = True
-        return client
+    def update_settings(
+        self,
+        mode: str,
+        market: str,
+        paper_initial_usdt: float,
+        fee_rate: float,
+        slippage_rate: float = 0.0008,
+    ) -> None:
+        """就地更新运行参数，持续复用 HTTP Keep-Alive 连接池。"""
+        self.mode = mode
+        self.market = normalize_market(market)
+        self.paper_initial_usdt = float(paper_initial_usdt)
+        self.fee_rate = float(fee_rate)
+        self.slippage_rate = float(slippage_rate)
 
     def fetch_ohlcv(
-        self, symbol: str, timeframe: str, limit: int = 120, market: str | None = None
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 250,
+        market: str | None = None,
+        start_time: int | None = None,
+        end_time: int | None = None,
     ) -> list[dict]:
         """拉取公开 K 线行情（现货走 api/v3，永续合约走 fapi/v1）。"""
         mkt = normalize_market(market or self.market)
-        params = {
+        params: dict = {
             "symbol": to_binance_symbol(symbol),
             "interval": timeframe,
             "limit": int(limit),
         }
+        if start_time is not None:
+            params["startTime"] = int(start_time)
+        if end_time is not None:
+            params["endTime"] = int(end_time)
         if mkt == "futures":
             raw = self._public_client.fapiPublicGetKlines(params)
         else:
@@ -140,6 +107,38 @@ class BinanceSpotClient:
             }
             for row in raw
         ]
+
+    def fetch_ohlcv_range(
+        self,
+        symbol: str,
+        timeframe: str,
+        start_time: int,
+        end_time: int,
+        market: str = "futures",
+        step_ms: int = 15 * 60 * 1000,
+    ) -> list[dict]:
+        """按时间区间分页拉取历史 K 线并去重排序。"""
+        result_map: dict[int, dict] = {}
+        cursor = int(start_time)
+        while cursor < end_time:
+            batch = self.fetch_ohlcv(
+                symbol,
+                timeframe,
+                limit=1000,
+                market=market,
+                start_time=cursor,
+                end_time=end_time,
+            )
+            if not batch:
+                break
+            for bar in batch:
+                result_map[int(bar["ts"])] = bar
+            last_ts = int(batch[-1]["ts"])
+            if last_ts <= cursor or len(batch) < 1000:
+                break
+            cursor = last_ts + step_ms
+            time.sleep(0.05)
+        return [result_map[k] for k in sorted(result_map)]
 
     def fetch_ticker(self, symbol: str, market: str | None = None) -> dict:
         """拉取实时 24h 行情（现货走 api/v3，永续合约走 fapi/v1）。"""
@@ -159,268 +158,401 @@ class BinanceSpotClient:
             "volume": _safe_float(raw.get("quoteVolume") or raw.get("volume")),
         }
 
-    def _paper_pos_key(self, symbol: str) -> str:
-        return f"{symbol}:PERP" if self.market == "futures" else symbol
+    def fetch_all_futures_tickers(self) -> list[dict]:
+        """拉取全市场 U 本位永续合约 24h 行情。"""
+        rows = self._public_client.fapiPublicGetTicker24hr()
+        if not isinstance(rows, list):
+            return []
+        result: list[dict] = []
+        for raw in rows:
+            sym = str(raw.get("symbol") or "").upper()
+            if not sym.endswith("USDT"):
+                continue
+            result.append(
+                {
+                    "symbol": sym,
+                    "last": _safe_float(raw.get("lastPrice")),
+                    "change_pct": _safe_float(raw.get("priceChangePercent")),
+                    "high": _safe_float(raw.get("highPrice")),
+                    "low": _safe_float(raw.get("lowPrice")),
+                    "quote_volume": _safe_float(raw.get("quoteVolume")),
+                }
+            )
+        return result
 
-    def _get_paper_wallet(self) -> dict:
-        wallet = self.storage.get_state("paper_wallet")
-        if not isinstance(wallet, dict) or "usdt" not in wallet:
-            wallet = {"usdt": self.paper_initial_usdt, "positions": {}}
-            self.storage.set_state("paper_wallet", wallet)
+    def fetch_open_interest_hist(
+        self,
+        symbol: str,
+        period: str = "5m",
+        limit: int = 30,
+        start_time: int | None = None,
+        end_time: int | None = None,
+    ) -> list[dict]:
+        """拉取币安合约历史未平仓量（最近 30 天）。"""
+        params: dict = {
+            "symbol": to_binance_symbol(symbol),
+            "period": period,
+            "limit": min(500, max(1, int(limit))),
+        }
+        if start_time is not None:
+            params["startTime"] = int(start_time)
+        if end_time is not None:
+            params["endTime"] = int(end_time)
+        rows = self._public_client.fapiDataGetOpenInterestHist(params)
+        if not isinstance(rows, list):
+            return []
+        return [
+            {
+                "ts": int(r["timestamp"]),
+                "value": _safe_float(r.get("sumOpenInterestValue")),
+            }
+            for r in rows
+            if r.get("timestamp") is not None
+        ]
+
+    def fetch_taker_ratio_hist(
+        self,
+        symbol: str,
+        period: str = "5m",
+        limit: int = 12,
+        start_time: int | None = None,
+        end_time: int | None = None,
+    ) -> list[dict]:
+        """拉取币安合约主动买卖比历史（最近 30 天）。"""
+        params: dict = {
+            "symbol": to_binance_symbol(symbol),
+            "period": period,
+            "limit": min(500, max(1, int(limit))),
+        }
+        if start_time is not None:
+            params["startTime"] = int(start_time)
+        if end_time is not None:
+            params["endTime"] = int(end_time)
+        rows = self._public_client.fapiDataGetTakerlongshortRatio(params)
+        if not isinstance(rows, list):
+            return []
+        return [
+            {
+                "ts": int(r["timestamp"]),
+                "ratio": _safe_float(r.get("buySellRatio")),
+            }
+            for r in rows
+            if r.get("timestamp") is not None
+        ]
+
+    def fetch_premium_index(self, symbol: str | None = None) -> list[dict]:
+        """拉取实时标记价与预测资金费率。"""
+        params = {"symbol": to_binance_symbol(symbol)} if symbol else {}
+        raw = self._public_client.fapiPublicGetPremiumIndex(params)
+        rows = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+        result: list[dict] = []
+        for r in rows:
+            sym = str(r.get("symbol") or "").upper()
+            if not sym:
+                continue
+            result.append(
+                {
+                    "symbol": sym,
+                    "mark_price": _safe_float(r.get("markPrice")),
+                    "funding_rate": _safe_float(r.get("lastFundingRate")),
+                    "next_funding_ms": int(r.get("nextFundingTime") or 0),
+                }
+            )
+        return result
+
+    def fetch_funding_rate_hist(
+        self,
+        symbol: str,
+        limit: int = 100,
+        start_time: int | None = None,
+        end_time: int | None = None,
+    ) -> list[dict]:
+        """拉取历史结算资金费率序列。"""
+        params: dict = {
+            "symbol": to_binance_symbol(symbol),
+            "limit": min(1000, max(1, int(limit))),
+        }
+        if start_time is not None:
+            params["startTime"] = int(start_time)
+        if end_time is not None:
+            params["endTime"] = int(end_time)
+        rows = self._public_client.fapiPublicGetFundingRate(params)
+        if not isinstance(rows, list):
+            return []
+        return [
+            {
+                "ts": int(r["fundingTime"]),
+                "rate": _safe_float(r.get("fundingRate")),
+            }
+            for r in rows
+            if r.get("fundingTime") is not None
+        ]
+
+    def fetch_derivatives_range(
+        self, symbol: str, start_time: int, end_time: int
+    ) -> tuple[list[dict], list[dict], list[dict]]:
+        """分页拉取指定时间范围的 5m OI、5m 主动买卖比与资金费率历史。"""
+        oi_map: dict[int, dict] = {}
+        cursor = int(start_time)
+        while cursor < end_time:
+            batch = self.fetch_open_interest_hist(
+                symbol, period="5m", limit=500, start_time=cursor, end_time=end_time
+            )
+            if not batch:
+                break
+            for item in batch:
+                oi_map[item["ts"]] = item
+            last_ts = batch[-1]["ts"]
+            if last_ts <= cursor or len(batch) < 500:
+                break
+            cursor = last_ts + 5 * 60 * 1000
+            time.sleep(0.05)
+
+        ratio_map: dict[int, dict] = {}
+        cursor = int(start_time)
+        while cursor < end_time:
+            batch = self.fetch_taker_ratio_hist(
+                symbol, period="5m", limit=500, start_time=cursor, end_time=end_time
+            )
+            if not batch:
+                break
+            for item in batch:
+                ratio_map[item["ts"]] = item
+            last_ts = batch[-1]["ts"]
+            if last_ts <= cursor or len(batch) < 500:
+                break
+            cursor = last_ts + 5 * 60 * 1000
+            time.sleep(0.05)
+
+        fund_hist = self.fetch_funding_rate_hist(
+            symbol, limit=200, start_time=start_time, end_time=end_time
+        )
+        return (
+            [oi_map[k] for k in sorted(oi_map)],
+            [ratio_map[k] for k in sorted(ratio_map)],
+            fund_hist,
+        )
+
+    def get_futures_wallet(self) -> dict:
+        """读取本地 U 本位合约模拟钱包。"""
+        wallet = self.storage.get_state("futures_paper_wallet")
+        if not isinstance(wallet, dict) or "wallet_balance" not in wallet:
+            wallet = {
+                "wallet_balance": self.paper_initial_usdt,
+                "positions": {},
+            }
+            self.storage.set_state("futures_paper_wallet", wallet)
         wallet.setdefault("positions", {})
         return wallet
 
-    def _save_paper_wallet(self, wallet: dict) -> None:
-        self.storage.set_state("paper_wallet", wallet)
+    def save_futures_wallet(self, wallet: dict) -> None:
+        self.storage.set_state("futures_paper_wallet", wallet)
 
-    def _position_meta_key(self, symbol: str) -> str:
-        return f"pos_meta_{self.mode}_{symbol}"
+    def get_futures_account_summary(self, price_map: dict[str, float]) -> dict:
+        """按最新价格汇总逐仓合约模拟盘余额、保证金、浮盈与全部持仓。"""
+        wallet = self.get_futures_wallet()
+        wallet_balance = _safe_float(wallet.get("wallet_balance"))
+        pos_map: dict = wallet.get("positions") or {}
+        now_ms = int(time.time() * 1000)
 
-    def get_account_summary(self, symbol: str, current_price: float) -> dict:
-        """读取当前模式下的账户可用余额、持仓与浮动盈亏。"""
-        base, quote = symbol.split("/")
+        used_margin = 0.0
+        total_upnl = 0.0
+        positions_list: list[dict] = []
 
-        if self.mode == "paper":
-            wallet = self._get_paper_wallet()
-            usdt_free = _safe_float(wallet.get("usdt"))
-            pos = wallet.get("positions", {}).get(self._paper_pos_key(symbol)) or {}
-            base_free = _safe_float(pos.get("amount"))
-            cost_usdt = _safe_float(pos.get("cost_usdt"))
-            avg_entry_price = _safe_float(pos.get("avg_price"))
-        else:
-            client = self._require_trade_client()
-            balance = client.fetch_balance()
-            free_map = balance.get("free") or {}
-            usdt_free = _safe_float(free_map.get(quote))
-            base_free = _safe_float(free_map.get(base))
-            meta = self.storage.get_state(self._position_meta_key(symbol), {}) or {}
-            if base_free * current_price < 1.0:
-                avg_entry_price = 0.0
-                cost_usdt = 0.0
-                if meta:
-                    self.storage.set_state(self._position_meta_key(symbol), {})
-            else:
-                avg_entry_price = _safe_float(meta.get("avg_price"))
-                cost_usdt = _safe_float(meta.get("cost_usdt"))
-                if cost_usdt <= 0 and avg_entry_price > 0:
-                    cost_usdt = base_free * avg_entry_price
+        for raw_sym, pos in pos_map.items():
+            entry = _safe_float(pos.get("entry_price"))
+            qty = _safe_float(pos.get("qty"))
+            margin = _safe_float(pos.get("margin"))
+            side = str(pos.get("side") or "LONG").upper()
+            mark = _safe_float(price_map.get(raw_sym), entry)
+            upnl = (mark - entry) * qty if side == "LONG" else (entry - mark) * qty
+            upnl_pct = (upnl / margin * 100.0) if margin > 0 else 0.0
+            used_margin += margin
+            total_upnl += upnl
+            opened_ms = int(pos.get("opened_at_ms") or now_ms)
+            positions_list.append(
+                {
+                    **pos,
+                    "symbol": raw_sym,
+                    "side": side,
+                    "mark_price": mark,
+                    "notional": mark * qty,
+                    "unrealized_pnl": upnl,
+                    "unrealized_pnl_pct": upnl_pct,
+                    "hold_minutes": max(0, int((now_ms - opened_ms) / 60000)),
+                }
+            )
 
-        position_value = base_free * current_price
-        unrealized_pnl = (
-            position_value - cost_usdt
-            if base_free > 0 and cost_usdt > 0 and position_value >= 1.0
-            else 0.0
-        )
-        unrealized_pnl_pct = (
-            unrealized_pnl / cost_usdt * 100.0
-            if cost_usdt > 0 and position_value >= 1.0
-            else 0.0
-        )
-        total_equity = usdt_free + position_value
-
+        total_equity = wallet_balance + total_upnl
+        available_margin = max(0.0, wallet_balance - used_margin)
         return {
-            "base": base,
-            "quote": quote,
-            "usdt_free": usdt_free,
-            "base_free": base_free,
-            "avg_entry_price": avg_entry_price,
-            "cost_usdt": cost_usdt,
-            "position_value": position_value,
-            "unrealized_pnl": unrealized_pnl,
-            "unrealized_pnl_pct": unrealized_pnl_pct,
+            "wallet_balance": wallet_balance,
+            "used_margin": used_margin,
+            "available_margin": available_margin,
+            "unrealized_pnl": total_upnl,
             "total_equity": total_equity,
+            "positions": positions_list,
+            "position_map": pos_map,
         }
 
-    def _extract_order_fill(
-        self, order: dict, fallback_price: float, fallback_qty: float, fallback_cost: float
-    ) -> tuple[float, float, float, float, str]:
-        filled = _safe_float(order.get("filled"), fallback_qty)
-        if filled <= 0:
-            filled = fallback_qty
-        cost = _safe_float(order.get("cost"), fallback_cost)
-        price = _safe_float(order.get("average") or order.get("price"), fallback_price)
-        if price <= 0 and filled > 0 and cost > 0:
-            price = cost / filled
-        if cost <= 0 and price > 0 and filled > 0:
-            cost = price * filled
+    def _apply_slippage(self, price: float, side: str, is_open: bool) -> float:
+        if is_open:
+            return price * (1.0 + self.slippage_rate) if side == "LONG" else price * (1.0 - self.slippage_rate)
+        return price * (1.0 - self.slippage_rate) if side == "LONG" else price * (1.0 + self.slippage_rate)
 
-        fee_cost = 0.0
-        fee_obj = order.get("fee")
-        if isinstance(fee_obj, dict):
-            fee_cost = _safe_float(fee_obj.get("cost"))
-            fee_currency = fee_obj.get("currency")
-            if fee_currency and fee_currency != "USDT" and price > 0:
-                fee_cost = fee_cost * price
-        elif isinstance(order.get("fees"), list):
-            for item in order["fees"]:
-                if isinstance(item, dict):
-                    fc = _safe_float(item.get("cost"))
-                    cur = item.get("currency")
-                    fee_cost += fc * price if cur and cur != "USDT" and price > 0 else fc
-
-        if fee_cost <= 0:
-            fee_cost = cost * self.fee_rate
-
-        exchange_order_id = str(order.get("id") or "")
-        return price, filled, cost, fee_cost, exchange_order_id
-
-    def execute_buy(
-        self, symbol: str, usdt_amount: float, current_price: float, reason: str
+    def open_paper_position(
+        self,
+        symbol: str,
+        side: str,
+        notional_usdt: float,
+        current_price: float,
+        leverage: int,
+        stop_loss: float,
+        strategy: str,
+        reason: str,
+        meta: dict | None = None,
     ) -> dict:
-        """执行市价买入并落库成交记录。"""
-        if current_price <= 0:
-            raise ValueError("当前行情价格无效，无法下单")
+        """在本地模拟盘开立 U 本位逐仓合约仓位。"""
+        if current_price <= 0 or notional_usdt < 10.0:
+            raise ValueError("开仓价格或名义金额无效")
 
-        if self.mode == "paper":
-            wallet = self._get_paper_wallet()
-            if _safe_float(wallet.get("usdt")) < usdt_amount:
-                raise ValueError("模拟盘 USDT 余额不足")
+        raw_sym = to_binance_symbol(symbol)
+        norm_side = str(side).upper()
+        if norm_side not in ("LONG", "SHORT"):
+            raise ValueError("开仓方向仅支持 LONG 或 SHORT")
 
-            fee = usdt_amount * self.fee_rate
-            qty = (usdt_amount - fee) / current_price
-            wallet["usdt"] = _safe_float(wallet["usdt"]) - usdt_amount
+        wallet = self.get_futures_wallet()
+        positions = wallet.setdefault("positions", {})
+        if raw_sym in positions:
+            raise ValueError(f"{raw_sym} 当前已有持仓")
 
-            pos_key = self._paper_pos_key(symbol)
-            positions = wallet.setdefault("positions", {})
-            prev = positions.get(pos_key) or {"amount": 0.0, "cost_usdt": 0.0, "avg_price": 0.0}
-            new_amount = _safe_float(prev.get("amount")) + qty
-            new_cost = _safe_float(prev.get("cost_usdt")) + usdt_amount
-            avg_price = (
-                (_safe_float(prev.get("amount")) * _safe_float(prev.get("avg_price")) + qty * current_price)
-                / new_amount
-                if new_amount > 0
-                else current_price
-            )
-            positions[pos_key] = {
-                "amount": new_amount,
-                "cost_usdt": new_cost,
-                "avg_price": avg_price,
-            }
-            self._save_paper_wallet(wallet)
-            return self.storage.add_order(
-                mode=self.mode,
-                symbol=order_symbol_label(symbol, self.market),
-                side="BUY",
-                price=current_price,
-                amount=qty,
-                cost=usdt_amount,
-                fee=fee,
-                pnl=None,
-                reason=reason,
-                exchange_order_id="PAPER",
-                status="filled",
-            )
+        lev = max(1, int(leverage))
+        fill_price = self._apply_slippage(current_price, norm_side, is_open=True)
+        qty = notional_usdt / fill_price
+        margin = notional_usdt / lev
+        fee = notional_usdt * self.fee_rate
 
-        client = self._ensure_markets()
-        raw_qty = usdt_amount / current_price
-        qty = float(client.amount_to_precision(symbol, raw_qty))
-        if qty <= 0:
-            raise ValueError("下单数量经过币安精度规整后为 0，请提高下单金额")
+        used_margin = sum(_safe_float(p.get("margin")) for p in positions.values())
+        avail = _safe_float(wallet.get("wallet_balance")) - used_margin
+        if avail < margin + fee:
+            raise ValueError(f"可用保证金不足（可用 {avail:.2f}，需 {margin + fee:.2f} USDT）")
 
-        order = client.create_market_buy_order(symbol, qty)
-        fill_price, fill_qty, fill_cost, fee, ex_id = self._extract_order_fill(
-            order, current_price, qty, usdt_amount
-        )
-
-        meta = self.storage.get_state(self._position_meta_key(symbol), {}) or {}
-        prev_amt = _safe_float(meta.get("amount"))
-        prev_cost = _safe_float(meta.get("cost_usdt"))
-        total_amt = prev_amt + fill_qty
-        total_cost = prev_cost + fill_cost
-        avg_price = total_cost / total_amt if total_amt > 0 else fill_price
-        self.storage.set_state(
-            self._position_meta_key(symbol),
-            {"amount": total_amt, "cost_usdt": total_cost, "avg_price": avg_price},
-        )
+        wallet["wallet_balance"] = _safe_float(wallet.get("wallet_balance")) - fee
+        now_ms = int(time.time() * 1000)
+        extra = meta or {}
+        positions[raw_sym] = {
+            "symbol": raw_sym,
+            "side": norm_side,
+            "strategy": strategy,
+            "entry_price": fill_price,
+            "qty": qty,
+            "notional": notional_usdt,
+            "margin": margin,
+            "leverage": lev,
+            "stop_loss": float(stop_loss),
+            "init_stop_loss": float(stop_loss),
+            "peak_price": fill_price,
+            "trough_price": fill_price,
+            "entry_fee_share": fee,
+            "opened_at_ms": now_ms,
+            "partial_closed": False,
+            "trailing_activated": False,
+            "trailing_activation": _safe_float(extra.get("trailing_activation")),
+            "trailing_callback_pct": _safe_float(extra.get("trailing_callback_pct")),
+            "peak_oi": _safe_float(extra.get("peak_oi")),
+        }
+        self.save_futures_wallet(wallet)
 
         return self.storage.add_order(
-            mode=self.mode,
-            symbol=order_symbol_label(symbol, self.market),
-            side="BUY",
+            mode="paper",
+            symbol=f"{raw_sym} (永续)",
+            side=f"OPEN_{norm_side}",
             price=fill_price,
-            amount=fill_qty,
-            cost=fill_cost,
+            amount=qty,
+            cost=notional_usdt,
             fee=fee,
             pnl=None,
-            reason=reason,
-            exchange_order_id=ex_id,
+            reason=f"[{strategy}] {reason}",
+            exchange_order_id="PAPER",
             status="filled",
         )
 
-    def execute_sell(
-        self, symbol: str, base_amount: float, current_price: float, reason: str
+    def close_paper_position(
+        self,
+        symbol: str,
+        current_price: float,
+        reason: str,
+        close_ratio: float = 1.0,
     ) -> dict:
-        """执行市价卖出并计算已实现盈亏。"""
+        """在本地模拟盘平仓（支持 100% 全平与 50% 分批止盈）。"""
         if current_price <= 0:
-            raise ValueError("当前行情价格无效，无法卖出")
+            raise ValueError("平仓价格无效")
 
-        if self.mode == "paper":
-            wallet = self._get_paper_wallet()
-            pos_key = self._paper_pos_key(symbol)
-            positions = wallet.setdefault("positions", {})
-            pos = positions.get(pos_key)
-            if not pos or _safe_float(pos.get("amount")) <= 0:
-                raise ValueError("模拟盘当前无持仓可卖出")
+        raw_sym = to_binance_symbol(symbol)
+        wallet = self.get_futures_wallet()
+        positions = wallet.setdefault("positions", {})
+        pos = positions.get(raw_sym)
+        if not pos:
+            raise ValueError(f"{raw_sym} 当前无持仓可平")
 
-            held_qty = _safe_float(pos.get("amount"))
-            held_cost = _safe_float(pos.get("cost_usdt"))
-            sell_qty = min(base_amount, held_qty)
-            gross = sell_qty * current_price
-            fee = gross * self.fee_rate
-            net_usdt = gross - fee
-            cost_portion = held_cost * (sell_qty / held_qty) if held_qty > 0 else 0.0
-            realized_pnl = net_usdt - cost_portion
+        ratio = max(0.05, min(1.0, float(close_ratio)))
+        side = str(pos.get("side") or "LONG").upper()
+        entry = _safe_float(pos.get("entry_price"))
+        full_qty = _safe_float(pos.get("qty"))
+        close_qty = full_qty * ratio
+        fill_price = self._apply_slippage(current_price, side, is_open=False)
+        gross = close_qty * fill_price
+        fee = gross * self.fee_rate
+        upnl = (fill_price - entry) * close_qty if side == "LONG" else (entry - fill_price) * close_qty
+        entry_fee_part = _safe_float(pos.get("entry_fee_share")) * ratio
+        net_pnl = upnl - fee - entry_fee_part
 
-            wallet["usdt"] = _safe_float(wallet.get("usdt")) + net_usdt
-            remaining_qty = held_qty - sell_qty
-            if remaining_qty < 1e-10:
-                positions.pop(pos_key, None)
-            else:
-                positions[pos_key] = {
-                    "amount": remaining_qty,
-                    "cost_usdt": max(0.0, held_cost - cost_portion),
-                    "avg_price": _safe_float(pos.get("avg_price")),
-                }
-            self._save_paper_wallet(wallet)
-            return self.storage.add_order(
-                mode=self.mode,
-                symbol=order_symbol_label(symbol, self.market),
-                side="SELL",
-                price=current_price,
-                amount=sell_qty,
-                cost=gross,
-                fee=fee,
-                pnl=realized_pnl,
-                reason=reason,
-                exchange_order_id="PAPER",
-                status="filled",
-            )
+        wallet["wallet_balance"] = _safe_float(wallet.get("wallet_balance")) + upnl - fee
+        if ratio >= 0.999:
+            positions.pop(raw_sym, None)
+            side_label = f"CLOSE_{side}"
+        else:
+            remain_ratio = 1.0 - ratio
+            pos["qty"] = full_qty - close_qty
+            pos["margin"] = _safe_float(pos.get("margin")) * remain_ratio
+            pos["notional"] = _safe_float(pos.get("notional")) * remain_ratio
+            pos["entry_fee_share"] = _safe_float(pos.get("entry_fee_share")) - entry_fee_part
+            pos["partial_closed"] = True
+            positions[raw_sym] = pos
+            side_label = f"PARTIAL_{side}"
 
-        client = self._ensure_markets()
-        qty = float(client.amount_to_precision(symbol, base_amount))
-        if qty <= 0:
-            raise ValueError("卖出数量经过币安精度规整后为 0")
-
-        order = client.create_market_sell_order(symbol, qty)
-        fill_price, fill_qty, fill_cost, fee, ex_id = self._extract_order_fill(
-            order, current_price, qty, qty * current_price
-        )
-
-        meta = self.storage.get_state(self._position_meta_key(symbol), {}) or {}
-        meta_cost = _safe_float(meta.get("cost_usdt"))
-        realized_pnl = (fill_cost - fee - meta_cost) if meta_cost > 0 else None
-        self.storage.set_state(self._position_meta_key(symbol), {})
-
+        self.save_futures_wallet(wallet)
+        strategy = str(pos.get("strategy") or "")
         return self.storage.add_order(
-            mode=self.mode,
-            symbol=order_symbol_label(symbol, self.market),
-            side="SELL",
+            mode="paper",
+            symbol=f"{raw_sym} (永续)",
+            side=side_label,
             price=fill_price,
-            amount=fill_qty,
-            cost=fill_cost,
+            amount=close_qty,
+            cost=gross,
             fee=fee,
-            pnl=realized_pnl,
-            reason=reason,
-            exchange_order_id=ex_id,
+            pnl=net_pnl,
+            reason=f"[{strategy}] {reason}" if strategy else reason,
+            exchange_order_id="PAPER",
             status="filled",
         )
+
+    def update_paper_position(self, symbol: str, updates: dict) -> dict | None:
+        raw_sym = to_binance_symbol(symbol)
+        wallet = self.get_futures_wallet()
+        positions = wallet.setdefault("positions", {})
+        pos = positions.get(raw_sym)
+        if not pos:
+            return None
+        pos.update(updates)
+        positions[raw_sym] = pos
+        self.save_futures_wallet(wallet)
+        return dict(pos)
+
+    def reset_futures_paper(self, initial_usdt: float) -> dict:
+        self.storage.reset_paper_account(initial_usdt)
+        wallet = {"wallet_balance": float(initial_usdt), "positions": {}}
+        self.storage.set_state("futures_paper_wallet", wallet)
+        self.storage.set_state("risk_state", {})
+        self.storage.set_state("cooldowns", {})
+        return wallet

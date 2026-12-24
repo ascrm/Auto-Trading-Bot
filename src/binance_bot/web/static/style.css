@@ -420,20 +420,20 @@ a {
   display: inline-block;
 }
 
-.swatch-fast {
+.swatch-ema {
   background: var(--gold);
 }
 
-.swatch-slow {
+.swatch-dc {
   background: var(--blue);
 }
 
-.val-fast {
+.val-ema {
   color: var(--gold);
   font-weight: 600;
 }
 
-.val-slow {
+.val-dc {
   color: var(--blue);
   font-weight: 600;
 }
@@ -669,6 +669,201 @@ a {
 }
 
 /* 自动交易与信号区 */
+/* 策略徽章与多仓卡片 */
+.strategy-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.strat-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--ink-muted);
+}
+
+.strat-pill.on {
+  background: var(--up-soft);
+  border-color: rgba(34, 171, 148, 0.35);
+  color: var(--up);
+}
+
+.positions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.pos-card {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pos-head,
+.pos-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pos-symbol {
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.pos-side {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 2px;
+}
+
+.pos-side-long {
+  background: var(--up-soft);
+  color: var(--up);
+}
+
+.pos-side-short {
+  background: var(--down-soft);
+  color: var(--down);
+}
+
+.pos-strat {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.pos-close-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pos-close-btn:hover {
+  background: var(--down-soft);
+  border-color: rgba(242, 54, 69, 0.45);
+  color: var(--down);
+}
+
+.empty-cell-sm {
+  padding: 12px 8px;
+  font-size: 12px;
+}
+
+.bt-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inline-field-lg select {
+  width: 170px;
+}
+
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.bt-summary-8 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.bt-summary-8 .bt-stat:nth-child(4n) {
+  border-right: none;
+}
+
+.bt-summary-8 .bt-stat:nth-child(-n + 4) {
+  border-bottom: 1px solid var(--border);
+}
+
+.switch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.checkbox-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg-canvas);
+  cursor: pointer;
+}
+
+.checkbox-card:hover {
+  background: var(--bg-hover);
+}
+
+.checkbox-card input {
+  margin-top: 2px;
+}
+
+.checkbox-card span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.checkbox-card strong {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.checkbox-card small {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.field textarea {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg-canvas);
+  color: var(--ink);
+  font-family: "Consolas", "SFMono-Regular", monospace;
+  font-size: 12px;
+  resize: vertical;
+  width: 100%;
+}
+
+.field textarea:focus {
+  outline: 2px solid rgba(240, 185, 11, 0.25);
+  border-color: var(--gold);
+}
+
+#halt-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .signal-box {
   background: var(--bg-canvas);
   border: 1px solid var(--border);
@@ -1314,6 +1509,10 @@ tbody tr:hover {
   .bt-summary {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+  .bt-summary-8,
+  .switch-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .settings-grid-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1332,10 +1531,16 @@ tbody tr:hover {
   .ticker-range {
     display: none;
   }
-  .bt-summary {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .bt-summary,
+  .bt-summary-8,
+  .switch-grid {
+    grid-template-columns: 1fr;
   }
   .settings-grid-2,
+  .bt-summary-8,
+  .switch-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .settings-grid-3 {
     grid-template-columns: 1fr;
   }

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}盘面 - 双均线交易台{% endblock %}
+{% block title %}盘面 - 合约量化交易台{% endblock %}
 
 {% block content %}
 <main class="trade-shell">
@@ -15,6 +15,7 @@
         <div class="ticker-range">
           <span class="range-item">高 <strong id="header-high" class="num">--</strong></span>
           <span class="range-item">低 <strong id="header-low" class="num">--</strong></span>
+          <span class="range-item">资费 <strong id="header-funding" class="num">--</strong></span>
         </div>
       </div>
 
@@ -40,18 +41,22 @@
       <div id="kline-ohlcv" class="ohlcv-line num">等待 K 线加载</div>
       <div class="readout-legend">
         <span class="legend-item">
-          <i class="swatch swatch-fast"></i>
-          <span id="legend-fast">EMA12</span>
-          <strong id="legend-fast-val" class="num val-fast">--</strong>
+          <i class="swatch swatch-ema"></i>
+          EMA200
+          <strong id="legend-ema200" class="num val-ema">--</strong>
         </span>
         <span class="legend-item">
-          <i class="swatch swatch-slow"></i>
-          <span id="legend-slow">EMA26</span>
-          <strong id="legend-slow-val" class="num val-slow">--</strong>
+          <i class="swatch swatch-dc"></i>
+          DC20
+          <strong id="legend-dc20" class="num val-dc">--</strong>
+        </span>
+        <span class="legend-item">
+          ADX14
+          <strong id="legend-adx" class="num">--</strong>
         </span>
         <span class="legend-item legend-marks">
-          <i class="marker-up">▲</i>买
-          <i class="marker-down">▼</i>卖
+          <i class="marker-up">▲</i>多
+          <i class="marker-down">▼</i>空
         </span>
         <span id="zoom-hint" class="zoom-hint num">--</span>
       </div>
@@ -87,53 +92,50 @@
 
     <section class="rail-section">
       <div class="section-head">
-        <span class="section-title">自动交易</span>
+        <span class="section-title">双策略引擎</span>
         <span id="last-tick" class="rail-time num">--</span>
       </div>
       <div id="error-banner" class="error-banner hidden"></div>
-      <div class="signal-box">
-        <div class="signal-row">
-          <span class="kv-label">当前信号</span>
-          <strong id="m-signal" class="signal-state">--</strong>
-        </div>
-        <div id="m-signal-reason" class="signal-reason">等待行情加载</div>
-        <div id="m-strategy-meta" class="strategy-meta num">--</div>
+      <div id="halt-banner" class="error-banner hidden">
+        <div id="halt-reason">系统已触发熔断停机</div>
+        <button id="btn-reset-halt" class="btn btn-danger btn-sm btn-full" type="button">解除熔断锁死</button>
       </div>
+      <div id="strategy-badges" class="strategy-badges"></div>
+      <div id="scan-meta" class="strategy-meta num">尚未扫描</div>
       <div class="control-actions">
         <button id="btn-toggle-bot" class="btn btn-primary btn-full" type="button">启动自动交易</button>
-        <button id="btn-step" class="btn btn-secondary btn-full" type="button">执行一次检查</button>
+        <button id="btn-step" class="btn btn-secondary btn-full" type="button">立即扫描一轮</button>
       </div>
     </section>
 
     <section class="rail-section">
       <div class="section-head">
-        <span class="section-title">持仓与资产</span>
+        <div class="section-title-group">
+          <span class="section-title">合约账户与持仓</span>
+          <span id="positions-count" class="count-tag num">0/3</span>
+        </div>
         <span id="m-breaker" class="rail-meta">风控正常</span>
       </div>
       <div class="kv-list">
         <div class="kv-row">
-          <span class="kv-label">总资产估值</span>
+          <span class="kv-label">总净值</span>
           <strong id="m-equity" class="kv-val num">--</strong>
         </div>
         <div class="kv-row">
-          <span class="kv-label">可用 USDT</span>
+          <span class="kv-label">可用保证金</span>
           <strong id="m-usdt" class="kv-val num">--</strong>
         </div>
         <div class="kv-row">
-          <span class="kv-label">当前持仓</span>
-          <div class="kv-val-stack">
-            <strong id="m-pos" class="kv-val num">--</strong>
-            <span id="m-upnl" class="kv-sub num">空仓</span>
-          </div>
-        </div>
-        <div class="kv-row">
-          <span class="kv-label">当日盈亏</span>
-          <strong id="m-today-pnl" class="kv-val num">--</strong>
+          <span class="kv-label">日 / 峰值回撤</span>
+          <strong id="m-drawdown" class="kv-val num">--</strong>
         </div>
       </div>
+      <div id="positions-list" class="positions-list">
+        <div class="empty-cell empty-cell-sm">当前空仓</div>
+      </div>
       <div class="manual-actions">
-        <button id="btn-manual-buy" class="btn btn-buy" type="button">手动买入</button>
-        <button id="btn-manual-sell" class="btn btn-sell" type="button">手动卖出</button>
+        <button id="btn-manual-buy" class="btn btn-buy" type="button">开多</button>
+        <button id="btn-manual-sell" class="btn btn-sell" type="button">开空</button>
       </div>
     </section>
   </aside>

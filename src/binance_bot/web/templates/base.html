@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{% block title %}双均线交易台{% endblock %}</title>
+  <title>{% block title %}合约量化交易台{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
 </head>
 <body data-page="{{ active_page }}">
@@ -11,7 +11,7 @@
     <div class="topbar-left">
       <a class="brand" href="{{ url_for('main.index') }}">
         <span class="brand-mark"></span>
-        <span class="brand-name">双均线交易台</span>
+        <span class="brand-name">合约量化交易台</span>
       </a>
       <nav class="main-nav" aria-label="主导航">
         <a class="nav-link {% if active_page == 'trade' %}active{% endif %}" href="{{ url_for('main.index') }}">盘面</a>
@@ -22,7 +22,7 @@
     </div>
 
     <div class="topbar-right">
-      <span id="mode-badge" class="badge badge-paper">模拟盘</span>
+      <span id="mode-badge" class="badge badge-paper">合约模拟盘</span>
       <span id="ws-pill" class="status-pill connecting">
         <span class="dot"></span>
         <span id="ws-pill-text">连接中</span>

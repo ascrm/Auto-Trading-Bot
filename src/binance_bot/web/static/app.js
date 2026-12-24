@@ -13,10 +13,22 @@ const state = {
   flashTimers: {},
 };
 
-const MODE_LABELS = {
-  paper: { text: "模拟盘", cls: "badge-paper" },
-  demo: { text: "Demo", cls: "badge-demo" },
-  live: { text: "实盘", cls: "badge-live" },
+const SIDE_LABELS = {
+  OPEN_LONG: { text: "开多", cls: "side-buy" },
+  CLOSE_LONG: { text: "平多", cls: "side-sell" },
+  PARTIAL_LONG: { text: "分批平多", cls: "side-sell" },
+  OPEN_SHORT: { text: "开空", cls: "side-sell" },
+  CLOSE_SHORT: { text: "平空", cls: "side-buy" },
+  PARTIAL_SHORT: { text: "分批平空", cls: "side-buy" },
+  BUY: { text: "买入", cls: "side-buy" },
+  SELL: { text: "卖出", cls: "side-sell" },
+};
+
+const STRAT_SHORT_NAMES = {
+  s1_donchian: "S1",
+  s2a_squeeze_long: "2A",
+  s2b_exhaustion_short: "2B",
+  manual: "手动",
 };
 
 function $(id) {
@@ -38,6 +50,11 @@ function fmtVol(val) {
 
 function fmtTimeMs(ms) {
   return window.BotCharts ? window.BotCharts.fmtTimeLabel(ms, true) : "--";
+}
+
+function fmtFunding(rate) {
+  if (rate === null || rate === undefined || Number.isNaN(Number(rate))) return "--";
+  return `${(Number(rate) * 100).toFixed(4)}%`;
 }
 
 function marketTagText(market) {
@@ -114,19 +131,20 @@ function updateWsPill(status) {
 
 function updateTopbar(data) {
   const cfg = data.config;
-  const modeInfo = MODE_LABELS[cfg.mode] || MODE_LABELS.paper;
   const modeBadge = $("mode-badge");
   if (modeBadge) {
-    modeBadge.textContent = modeInfo.text;
-    modeBadge.className = `badge ${modeInfo.cls}`;
+    modeBadge.textContent = `模拟盘 ${cfg.leverage}x`;
+    modeBadge.className = "badge badge-paper";
   }
-
   updateWsPill(data.ws_status);
 
   const pill = $("run-pill");
   const pillText = $("run-pill-text");
   if (pill && pillText) {
-    if (data.running) {
+    if (data.risk_state?.system_halted) {
+      pill.className = "status-pill disconnected";
+      pillText.textContent = "熔断停机";
+    } else if (data.running) {
       pill.className = "status-pill running";
       pillText.textContent = "运行中";
     } else {
@@ -148,58 +166,18 @@ function updateErrorBanner(errText) {
 }
 
 /* 盘面页 */
-function updateAccountMetrics(acc) {
-  if ($("m-equity")) $("m-equity").textContent = `${fmtNum(acc.total_equity, 2)} USDT`;
-  if ($("m-usdt")) $("m-usdt").textContent = `${fmtNum(acc.usdt_free, 2)}`;
-
-  const baseAmt = Number(acc.base_free || 0);
-  const posVal = Number(acc.position_value || 0);
-  if ($("m-pos")) $("m-pos").textContent = `${baseAmt.toFixed(6)} ${acc.base || ""}`;
-
-  const upnl = Number(acc.unrealized_pnl || 0);
-  const upnlPct = Number(acc.unrealized_pnl_pct || 0);
-  const upnlEl = $("m-upnl");
-  if (upnlEl) {
-    if (posVal >= 1) {
-      upnlEl.textContent = `浮盈 ${upnl >= 0 ? "+" : ""}${upnl.toFixed(2)} (${upnlPct >= 0 ? "+" : ""}${upnlPct.toFixed(2)}%)`;
-      upnlEl.className = `kv-sub num ${upnl >= 0 ? "up" : "down"}`;
-    } else {
-      upnlEl.textContent = "空仓";
-      upnlEl.className = "kv-sub num";
-    }
-  }
-}
-
-function updateSignalMetric(sig, cfg) {
-  const sigEl = $("m-signal");
-  const reasonEl = $("m-signal-reason");
-  const metaEl = $("m-strategy-meta");
-  if (sigEl && reasonEl) {
-    if (sig) {
-      sigEl.textContent = `${sig.trend} · ${sig.action}`;
-      sigEl.className = `signal-state ${sig.action === "BUY" ? "up" : sig.action === "SELL" ? "down" : ""}`;
-      reasonEl.textContent = sig.reason;
-    } else {
-      sigEl.textContent = "--";
-      sigEl.className = "signal-state";
-      reasonEl.textContent = "等待行情加载";
-    }
-  }
-  if (metaEl && cfg) {
-    metaEl.textContent = `EMA ${cfg.fast_period}/${cfg.slow_period} · 止损 ${cfg.stop_loss_pct}% · 止盈 ${cfg.take_profit_pct}%`;
-  }
-}
-
 function updateReadout(bar, total, visibleCount) {
   const ohlcvEl = $("kline-ohlcv");
-  const fastValEl = $("legend-fast-val");
-  const slowValEl = $("legend-slow-val");
+  const emaEl = $("legend-ema200");
+  const dcEl = $("legend-dc20");
+  const adxEl = $("legend-adx");
   const hintEl = $("zoom-hint");
 
   if (!bar) {
     if (ohlcvEl) ohlcvEl.textContent = "等待 K 线加载";
-    if (fastValEl) fastValEl.textContent = "--";
-    if (slowValEl) slowValEl.textContent = "--";
+    if (emaEl) emaEl.textContent = "--";
+    if (dcEl) dcEl.textContent = "--";
+    if (adxEl) adxEl.textContent = "--";
     if (hintEl) hintEl.textContent = "--";
     return;
   }
@@ -212,8 +190,17 @@ function updateReadout(bar, total, visibleCount) {
       `收 <span class="${dirCls}">${fmtPrice(bar.close)}</span>  ` +
       `量 ${fmtVol(bar.volume)}`;
   }
-  if (fastValEl) fastValEl.textContent = fmtPrice(bar.fast_ema);
-  if (slowValEl) slowValEl.textContent = fmtPrice(bar.slow_ema);
+  if (emaEl) emaEl.textContent = fmtPrice(bar.ema200);
+  if (dcEl) {
+    dcEl.textContent =
+      bar.dc20_high !== null && bar.dc20_high !== undefined
+        ? `${fmtPrice(bar.dc20_low)} ~ ${fmtPrice(bar.dc20_high)}`
+        : "--";
+  }
+  if (adxEl) {
+    adxEl.textContent =
+      bar.adx14 !== null && bar.adx14 !== undefined ? Number(bar.adx14).toFixed(1) : "--";
+  }
   if (hintEl) hintEl.textContent = `${visibleCount}/${total} 根`;
 }
 
@@ -236,8 +223,7 @@ function flashPriceElement(el, key, newPrice) {
 function findWatchlistRow(key) {
   const container = $("watchlist-body");
   if (!container) return null;
-  const rows = container.querySelectorAll(".watchlist-row");
-  for (const row of rows) {
+  for (const row of container.querySelectorAll(".watchlist-row")) {
     if (row.dataset.key === key) return row;
   }
   return null;
@@ -312,9 +298,59 @@ function renderWatchlist(items) {
     .join("");
 }
 
+function renderStrategyBadges(cfg) {
+  const el = $("strategy-badges");
+  if (!el) return;
+  const items = [
+    { label: "S1 唐奇安", on: !!cfg.enable_s1_donchian },
+    { label: "2A 轧空多", on: !!cfg.enable_s2a_squeeze_long },
+    { label: "2B 撤退空", on: !!cfg.enable_s2b_exhaustion_short },
+  ];
+  el.innerHTML = items
+    .map((x) => `<span class="strat-pill ${x.on ? "on" : ""}">${x.label}</span>`)
+    .join("");
+}
+
+function renderPositions(positions, maxCount) {
+  const countEl = $("positions-count");
+  const listEl = $("positions-list");
+  if (!listEl) return;
+  const list = Array.isArray(positions) ? positions : [];
+  if (countEl) countEl.textContent = `${list.length}/${maxCount || 3}`;
+  if (!list.length) {
+    listEl.innerHTML = '<div class="empty-cell empty-cell-sm">当前空仓</div>';
+    return;
+  }
+  listEl.innerHTML = list
+    .map((p) => {
+      const upnl = Number(p.unrealized_pnl || 0);
+      const upnlPct = Number(p.unrealized_pnl_pct || 0);
+      const isLong = p.side === "LONG";
+      const strat = STRAT_SHORT_NAMES[p.strategy] || p.strategy || "";
+      return `
+        <div class="pos-card">
+          <div class="pos-head">
+            <div class="wl-symbol-line">
+              <span class="pos-symbol">${escapeHtml(p.symbol)}</span>
+              <span class="pos-side ${isLong ? "pos-side-long" : "pos-side-short"}">${isLong ? "多" : "空"} ${p.leverage || 3}x</span>
+              <span class="pos-strat">${escapeHtml(strat)}</span>
+            </div>
+            <button class="pos-close-btn" type="button" data-close-symbol="${escapeHtml(p.symbol)}">平仓</button>
+          </div>
+          <div class="pos-meta num">
+            <span class="kv-sub">均价 ${fmtPrice(p.entry_price)} · 止损 ${fmtPrice(p.stop_loss)}</span>
+            <strong class="${upnl >= 0 ? "up" : "down"}">${upnl >= 0 ? "+" : ""}${upnl.toFixed(2)}U (${upnlPct >= 0 ? "+" : ""}${upnlPct.toFixed(1)}%)</strong>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
 function renderTradePage(data) {
   const cfg = data.config;
   const acc = data.account || {};
+  const risk = data.risk_state || {};
   const ticker = data.ticker || {};
   const mkt = cfg.market || "spot";
 
@@ -329,14 +365,21 @@ function renderTradePage(data) {
   chgEl.className = `ticker-change num ${chg.cls}`;
   $("header-high").textContent = fmtPrice(ticker.high);
   $("header-low").textContent = fmtPrice(ticker.low);
+  $("header-funding").textContent = data.active_funding ? fmtFunding(data.active_funding.funding_rate) : "--";
 
   document.querySelectorAll(".tf-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tf === cfg.timeframe);
   });
 
-  $("legend-fast").textContent = `EMA${cfg.fast_period}`;
-  $("legend-slow").textContent = `EMA${cfg.slow_period}`;
   $("last-tick").textContent = data.last_tick_at ? data.last_tick_at.slice(11) : "--";
+
+  const haltBanner = $("halt-banner");
+  if (risk.system_halted) {
+    haltBanner.classList.remove("hidden");
+    $("halt-reason").textContent = risk.halt_reason || "触发峰值最大回撤熔断停机";
+  } else {
+    haltBanner.classList.add("hidden");
+  }
 
   const toggleBtn = $("btn-toggle-bot");
   if (data.running) {
@@ -348,47 +391,67 @@ function renderTradePage(data) {
   }
 
   updateErrorBanner(data.last_error);
-  updateSignalMetric(data.last_signal, cfg);
-  updateAccountMetrics(acc);
+  renderStrategyBadges(cfg);
+  const scan = data.scan_summary || {};
+  $("scan-meta").textContent = scan.last_scan_at
+    ? `${scan.last_scan_at.slice(11, 19)} · ${scan.note || ""}`
+    : `S1候选 ${scan.s1_pool_count || 0} 币 · ${scan.note || "待扫描"}`;
 
-  const todayPnl = Number(data.today_pnl || 0);
-  const todayEl = $("m-today-pnl");
-  todayEl.textContent = `${todayPnl >= 0 ? "+" : ""}${todayPnl.toFixed(2)} USDT`;
-  todayEl.className = `kv-val num ${todayPnl >= 0 ? "up" : "down"}`;
+  $("m-equity").textContent = `${fmtNum(acc.total_equity, 2)} USDT`;
+  $("m-usdt").textContent = `${fmtNum(acc.available_margin, 2)}`;
+  const dLoss = Number(risk.daily_loss_pct || 0);
+  const dd = Number(risk.drawdown_pct || 0);
+  const ddEl = $("m-drawdown");
+  ddEl.textContent = `-${dLoss.toFixed(2)}% / -${dd.toFixed(2)}%`;
+  ddEl.className = `kv-val num ${dd >= cfg.max_drawdown_pct * 0.7 ? "down" : ""}`;
 
   const breakerEl = $("m-breaker");
-  if (data.circuit_breaker_active) {
-    breakerEl.textContent = "已触发熔断";
+  if (risk.system_halted) {
+    breakerEl.textContent = "Kill Switch";
+    breakerEl.className = "rail-meta down";
+  } else if (risk.daily_breaker_active) {
+    breakerEl.textContent = "单日熔断";
     breakerEl.className = "rail-meta down";
   } else {
-    breakerEl.textContent = `熔断 -${fmtNum(cfg.daily_max_loss_usdt, 0)}U`;
+    breakerEl.textContent = `风控 ${cfg.risk_per_trade_pct}%/笔`;
     breakerEl.className = "rail-meta";
   }
 
   renderWatchlist(data.watchlist || []);
+  renderPositions(acc.positions || [], cfg.max_concurrent_positions);
 
+  const activeRaw = String(cfg.symbol || "").replace("/", "").toUpperCase();
+  const activePos = (acc.positions || []).find((p) => p.symbol === activeRaw) || null;
   if (state.klineChart) {
     state.klineChart.setData({
       candles: data.candles || [],
       ticker,
       orders: data.orders || [],
       activeOrderSymbol: data.active_order_symbol || cfg.symbol,
-      account: acc,
+      activePosition: activePos,
       config: cfg,
     });
   }
 }
 
 /* 回测页 */
+function syncBacktestControls() {
+  const stratEl = $("bt-strategy");
+  if (!stratEl) return;
+  const isS1 = stratEl.value === "s1_donchian";
+  $("bt-s1-controls").classList.toggle("hidden", !isS1);
+  $("bt-s2-controls").classList.toggle("hidden", isS1);
+  if (!isS1) $("bt-market").value = "futures";
+}
+
 function initBacktestDefaults(data) {
   if (state.backtestInited) return;
   const cfg = data.config;
-  $("bt-market").value = cfg.market || "spot";
-  $("bt-symbol").value = data.active_display_symbol || cfg.symbol;
-  $("bt-timeframe").value = cfg.timeframe;
+  $("bt-symbol").value = cfg.market === "futures" ? data.active_display_symbol : "ETHUSDT";
+  $("bt-market").value = "futures";
   $("bt-initial").value = cfg.paper_initial_usdt;
-  $("bt-fast").value = cfg.fast_period;
-  $("bt-slow").value = cfg.slow_period;
+  $("bt-enable-short").checked = !!cfg.s1_enable_short;
+  syncBacktestControls();
   state.backtestInited = true;
 }
 
@@ -405,8 +468,11 @@ function renderBacktest(res) {
 
   $("bt-dd").textContent = `-${s.max_drawdown_pct.toFixed(2)}%`;
   $("bt-winrate").textContent = `${s.win_rate_pct.toFixed(1)}%`;
-  $("bt-trades-count").textContent = `${s.trade_count} 笔 (${s.win_trades}胜/${s.loss_trades}负)`;
-  $("bt-fees").textContent = `${s.total_fees.toFixed(2)} USDT`;
+  $("bt-pf").textContent = Number(s.profit_factor || 0).toFixed(2);
+  $("bt-consec-loss").textContent = `${s.max_consecutive_losses || 0} 次`;
+  $("bt-trades-count").textContent = `${s.trade_count} (${s.win_trades}胜/${s.loss_trades}负)`;
+  const fPnl = Number(s.funding_pnl || 0);
+  $("bt-fees").textContent = `${Number(s.total_fees || 0).toFixed(2)} / ${fPnl >= 0 ? "+" : ""}${fPnl.toFixed(2)}U`;
 
   window.BotCharts.drawLineChart(
     "bt-canvas",
@@ -422,8 +488,7 @@ function renderBacktest(res) {
   }
   tbody.innerHTML = res.trades
     .map((t) => {
-      const sideCls = t.side === "BUY" ? "side-buy" : "side-sell";
-      const sideText = t.side === "BUY" ? "买入" : "卖出";
+      const sideInfo = SIDE_LABELS[t.side] || { text: t.side, cls: "" };
       const pnlHtml =
         t.pnl === null || t.pnl === undefined
           ? "--"
@@ -431,9 +496,9 @@ function renderBacktest(res) {
       return `
         <tr>
           <td class="num">${escapeHtml(t.time)}</td>
-          <td class="${sideCls}">${sideText}</td>
+          <td class="${sideInfo.cls}">${escapeHtml(sideInfo.text)}</td>
           <td class="num">${fmtPrice(t.price)}</td>
-          <td class="num">${Number(t.amount).toFixed(6)}</td>
+          <td class="num">${Number(t.amount).toFixed(5)}</td>
           <td class="num">${Number(t.cost).toFixed(2)}</td>
           <td class="num">${pnlHtml}</td>
           <td>${escapeHtml(t.reason)}</td>
@@ -448,13 +513,12 @@ function renderOrders(orders) {
   const tbody = $("orders-body");
   if (!tbody) return;
   if (!orders.length) {
-    tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">当前模式下暂无成交记录</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">暂无成交记录</td></tr>';
     return;
   }
   tbody.innerHTML = orders
     .map((o) => {
-      const sideCls = o.side === "BUY" ? "side-buy" : "side-sell";
-      const sideText = o.side === "BUY" ? "买入" : "卖出";
+      const sideInfo = SIDE_LABELS[o.side] || { text: o.side, cls: "" };
       const pnlText =
         o.pnl === null || o.pnl === undefined
           ? "--"
@@ -462,10 +526,10 @@ function renderOrders(orders) {
       return `
         <tr>
           <td class="num">${escapeHtml(o.created_at)}</td>
-          <td class="${sideCls}">${sideText}</td>
+          <td class="${sideInfo.cls}">${escapeHtml(sideInfo.text)}</td>
           <td>${escapeHtml(o.symbol)}</td>
           <td class="num">${fmtPrice(o.price)}</td>
-          <td class="num">${Number(o.amount).toFixed(6)}</td>
+          <td class="num">${Number(o.amount).toFixed(5)}</td>
           <td class="num">${Number(o.cost).toFixed(2)}</td>
           <td class="num">${Number(o.fee).toFixed(4)}</td>
           <td class="num">${pnlText}</td>
@@ -519,57 +583,41 @@ function setFormDirty(dirty) {
   if (tag) tag.classList.toggle("hidden", !dirty);
 }
 
-function updateLiveWarningVisibility() {
-  const box = $("live-confirm-box");
-  if (box && $("cfg-mode")) {
-    box.classList.toggle("hidden", $("cfg-mode").value !== "live");
-  }
-}
-
-function updateFuturesWarningVisibility() {
-  const box = $("futures-warning");
-  if (box && $("cfg-market") && $("cfg-mode")) {
-    const show = $("cfg-market").value === "futures" && $("cfg-mode").value !== "paper";
-    box.classList.toggle("hidden", !show);
-  }
-}
-
 function syncConfigForm(cfg, force = false) {
   if (!$("config-form") || (state.formDirty && !force)) return;
-  $("cfg-mode").value = cfg.mode;
+  $("cfg-enable-s1").checked = !!cfg.enable_s1_donchian;
+  $("cfg-s1-short").checked = !!cfg.s1_enable_short;
+  $("cfg-enable-s2a").checked = !!cfg.enable_s2a_squeeze_long;
+  $("cfg-enable-s2b").checked = !!cfg.enable_s2b_exhaustion_short;
+  $("cfg-include-wl").checked = !!cfg.include_watchlist_in_scan;
+  $("cfg-s1-min-vol").value = cfg.s1_min_quote_volume;
+  $("cfg-s2-min-vol").value = cfg.s2_min_quote_volume;
+  $("cfg-s1-pool").value = Array.isArray(cfg.s1_pool) ? cfg.s1_pool.join(", ") : "";
+
+  $("cfg-paper-init").value = cfg.paper_initial_usdt;
+  $("cfg-leverage").value = cfg.leverage;
+  $("cfg-max-positions").value = cfg.max_concurrent_positions;
+  $("cfg-risk-pct").value = cfg.risk_per_trade_pct;
+  $("cfg-max-notional-ratio").value = cfg.max_notional_equity_ratio;
+  $("cfg-poll").value = cfg.poll_interval_sec;
+  $("cfg-daily-loss-pct").value = cfg.daily_max_loss_pct;
+  $("cfg-max-dd-pct").value = cfg.max_drawdown_pct;
+  $("cfg-fee").value = cfg.fee_rate;
+  $("cfg-slippage").value = cfg.slippage_rate;
+
   $("cfg-market").value = cfg.market || "spot";
   $("cfg-symbol").value = cfg.symbol;
   $("cfg-timeframe").value = cfg.timeframe;
-  $("cfg-fast").value = cfg.fast_period;
-  $("cfg-slow").value = cfg.slow_period;
-  $("cfg-order-usdt").value = cfg.order_usdt;
-  $("cfg-max-order").value = cfg.max_order_usdt;
-  $("cfg-sl").value = cfg.stop_loss_pct;
-  $("cfg-tp").value = cfg.take_profit_pct;
-  $("cfg-daily-loss").value = cfg.daily_max_loss_usdt;
-  $("cfg-poll").value = cfg.poll_interval_sec;
-  $("cfg-fee").value = cfg.fee_rate;
-  $("cfg-paper-init").value = cfg.paper_initial_usdt;
-  $("cfg-confirm-live").checked = false;
-  updateLiveWarningVisibility();
-  updateFuturesWarningVisibility();
   setFormDirty(false);
 }
 
 function renderSettingsPage(data) {
-  const cfg = data.config;
-  const apiBadge = $("api-badge");
-  if (apiBadge) {
-    if (cfg.mode === "paper") {
-      apiBadge.textContent = "本地记账 · 免 API 密钥";
-    } else {
-      apiBadge.textContent = data.api_configured ? "API 已配置" : "未配置 API 密钥";
-    }
-  }
-  const resetBtn = $("btn-reset-paper");
-  if (resetBtn) resetBtn.disabled = cfg.mode !== "paper";
   updateErrorBanner(data.last_error);
-  syncConfigForm(cfg, false);
+  const resetHaltBtn = $("btn-reset-halt");
+  if (resetHaltBtn) {
+    resetHaltBtn.disabled = !data.risk_state?.system_halted;
+  }
+  syncConfigForm(data.config, false);
 }
 
 /* 状态同步与 SSE */
@@ -635,12 +683,8 @@ function connectEventStream() {
         state.data.last_tick_at = payload.last_tick_at;
         $("last-tick").textContent = payload.last_tick_at.slice(11);
       }
-      if (payload.account) {
-        state.data.account = payload.account;
-        updateAccountMetrics(payload.account);
-      }
       if (state.klineChart) {
-        state.klineChart.updateLiveCandle(payload.candle || null, state.data.ticker, state.data.account);
+        state.klineChart.updateLiveCandle(payload.candle || null, state.data.ticker);
       }
     } catch (_) {
       // 忽略单帧解析异常
@@ -667,7 +711,7 @@ function connectEventStream() {
       if (payload.high !== undefined) $("header-high").textContent = fmtPrice(payload.high);
       if (payload.low !== undefined) $("header-low").textContent = fmtPrice(payload.low);
       if (state.klineChart) {
-        state.klineChart.updateLiveCandle(null, state.data.ticker, state.data.account);
+        state.klineChart.updateLiveCandle(null, state.data.ticker);
       }
     } catch (_) {
       // 忽略单帧解析异常
@@ -687,15 +731,25 @@ function connectEventStream() {
         return;
       }
       if (state.klineChart && payload.candle) {
-        state.klineChart.updateLiveCandle(payload.candle, state.data.ticker, state.data.account);
-      }
-      if (payload.last_signal) {
-        state.data.last_signal = payload.last_signal;
-        updateSignalMetric(payload.last_signal, state.data.config);
+        state.klineChart.updateLiveCandle(payload.candle, state.data.ticker);
       }
       if (payload.last_tick_at) {
         state.data.last_tick_at = payload.last_tick_at;
         $("last-tick").textContent = payload.last_tick_at.slice(11);
+      }
+    } catch (_) {
+      // 忽略单帧解析异常
+    }
+  });
+
+  es.addEventListener("mark", (evt) => {
+    if (PAGE !== "trade") return;
+    try {
+      const payload = JSON.parse(evt.data);
+      if (!state.data) return;
+      if (payload.active_funding) {
+        state.data.active_funding = payload.active_funding;
+        $("header-funding").textContent = fmtFunding(payload.active_funding.funding_rate);
       }
     } catch (_) {
       // 忽略单帧解析异常
@@ -831,6 +885,22 @@ function initTradePage() {
     }
   });
 
+  $("positions-list").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-close-symbol]");
+    if (!btn) return;
+    const sym = btn.dataset.closeSymbol;
+    try {
+      await apiRequest("/api/trade/close", {
+        method: "POST",
+        body: JSON.stringify({ symbol: sym }),
+      });
+      await syncAfterMutation();
+      showToast(`已平仓 ${sym}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
   $("btn-toggle-bot").addEventListener("click", async () => {
     try {
       if (state.data?.running) {
@@ -838,7 +908,7 @@ function initTradePage() {
         showToast("已停止自动交易");
       } else {
         await apiRequest("/api/bot/start", { method: "POST" });
-        showToast("已启动自动交易");
+        showToast("已启动双策略引擎");
       }
       await syncAfterMutation();
     } catch (err) {
@@ -847,24 +917,39 @@ function initTradePage() {
   });
 
   $("btn-step").addEventListener("click", async () => {
+    const btn = $("btn-step");
+    btn.disabled = true;
+    btn.textContent = "扫描中...";
     try {
       const res = await apiRequest("/api/bot/step", { method: "POST" });
-      if (res.order) {
-        showToast(`已触发自动${res.order.side === "BUY" ? "买入" : "卖出"}`);
-      } else {
-        showToast(`检查完成: ${res.signal?.reason || "继续观望"}`);
-      }
-      await fetchState(false);
+      showToast(`扫描完成: ${res.summary?.note || ""}`);
+      await syncAfterMutation();
     } catch (err) {
       showToast(err.message, true);
       await fetchState(false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "立即扫描一轮";
+    }
+  });
+
+  $("btn-reset-halt").addEventListener("click", async () => {
+    try {
+      await apiRequest("/api/risk/reset-halt", { method: "POST" });
+      showToast("已解除 Kill Switch 熔断");
+      await syncAfterMutation();
+    } catch (err) {
+      showToast(err.message, true);
     }
   });
 
   $("btn-manual-buy").addEventListener("click", async () => {
     try {
-      await apiRequest("/api/trade/buy", { method: "POST", body: JSON.stringify({}) });
-      showToast("手动买入成功");
+      await apiRequest("/api/trade/open", {
+        method: "POST",
+        body: JSON.stringify({ side: "LONG" }),
+      });
+      showToast("模拟开多成功");
       await syncAfterMutation();
     } catch (err) {
       showToast(err.message, true);
@@ -873,8 +958,11 @@ function initTradePage() {
 
   $("btn-manual-sell").addEventListener("click", async () => {
     try {
-      await apiRequest("/api/trade/sell", { method: "POST", body: JSON.stringify({}) });
-      showToast("手动卖出成功");
+      await apiRequest("/api/trade/open", {
+        method: "POST",
+        body: JSON.stringify({ side: "SHORT" }),
+      });
+      showToast("模拟开空成功");
       await syncAfterMutation();
     } catch (err) {
       showToast(err.message, true);
@@ -887,26 +975,25 @@ function initTradePage() {
 }
 
 function initBacktestPage() {
+  $("bt-strategy").addEventListener("change", syncBacktestControls);
+
   $("btn-run-backtest").addEventListener("click", async () => {
     const btn = $("btn-run-backtest");
     btn.disabled = true;
     btn.textContent = "回测计算中...";
     try {
-      const cfg = state.data?.config || {};
+      const strat = $("bt-strategy").value;
       const res = await apiRequest("/api/backtest", {
         method: "POST",
         body: JSON.stringify({
-          symbol: $("bt-symbol").value.trim() || cfg.symbol,
-          market: $("bt-market").value || cfg.market || "spot",
-          timeframe: $("bt-timeframe").value || cfg.timeframe,
-          limit: Number($("bt-limit").value),
+          strategy: strat,
+          symbol: $("bt-symbol").value.trim() || "ETHUSDT",
+          market: $("bt-market").value || "futures",
           initial_usdt: Number($("bt-initial").value),
-          fast_period: Number($("bt-fast").value),
-          slow_period: Number($("bt-slow").value),
-          order_usdt: Number(cfg.order_usdt || 100),
-          stop_loss_pct: Number(cfg.stop_loss_pct ?? 2),
-          take_profit_pct: Number(cfg.take_profit_pct ?? 4),
-          fee_rate: Number(cfg.fee_rate ?? 0.001),
+          timeframe: $("bt-timeframe").value || "1h",
+          limit: Number($("bt-limit").value),
+          enable_short: $("bt-enable-short").checked,
+          days: Number($("bt-days").value),
         }),
       });
       renderBacktest(res);
@@ -976,33 +1063,37 @@ function initRecordsPage() {
 
 function initSettingsPage() {
   const form = $("config-form");
-  form.querySelectorAll("input, select").forEach((el) => {
+  form.querySelectorAll("input, select, textarea").forEach((el) => {
     el.addEventListener("input", () => setFormDirty(true));
-    el.addEventListener("change", () => {
-      setFormDirty(true);
-      updateLiveWarningVisibility();
-      updateFuturesWarningVisibility();
-    });
+    el.addEventListener("change", () => setFormDirty(true));
   });
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const payload = {
-      mode: $("cfg-mode").value,
+      enable_s1_donchian: $("cfg-enable-s1").checked,
+      s1_enable_short: $("cfg-s1-short").checked,
+      enable_s2a_squeeze_long: $("cfg-enable-s2a").checked,
+      enable_s2b_exhaustion_short: $("cfg-enable-s2b").checked,
+      include_watchlist_in_scan: $("cfg-include-wl").checked,
+      s1_min_quote_volume: Number($("cfg-s1-min-vol").value),
+      s2_min_quote_volume: Number($("cfg-s2-min-vol").value),
+      s1_pool: $("cfg-s1-pool").value,
+
+      paper_initial_usdt: Number($("cfg-paper-init").value),
+      leverage: Number($("cfg-leverage").value),
+      max_concurrent_positions: Number($("cfg-max-positions").value),
+      risk_per_trade_pct: Number($("cfg-risk-pct").value),
+      max_notional_equity_ratio: Number($("cfg-max-notional-ratio").value),
+      poll_interval_sec: Number($("cfg-poll").value),
+      daily_max_loss_pct: Number($("cfg-daily-loss-pct").value),
+      max_drawdown_pct: Number($("cfg-max-dd-pct").value),
+      fee_rate: Number($("cfg-fee").value),
+      slippage_rate: Number($("cfg-slippage").value),
+
       market: $("cfg-market").value,
       symbol: $("cfg-symbol").value,
       timeframe: $("cfg-timeframe").value,
-      fast_period: Number($("cfg-fast").value),
-      slow_period: Number($("cfg-slow").value),
-      order_usdt: Number($("cfg-order-usdt").value),
-      max_order_usdt: Number($("cfg-max-order").value),
-      stop_loss_pct: Number($("cfg-sl").value),
-      take_profit_pct: Number($("cfg-tp").value),
-      daily_max_loss_usdt: Number($("cfg-daily-loss").value),
-      poll_interval_sec: Number($("cfg-poll").value),
-      fee_rate: Number($("cfg-fee").value),
-      paper_initial_usdt: Number($("cfg-paper-init").value),
-      confirm_live: $("cfg-confirm-live").checked,
     };
     try {
       const res = await apiRequest("/api/config", {
@@ -1017,10 +1108,20 @@ function initSettingsPage() {
     }
   });
 
+  $("btn-reset-halt").addEventListener("click", async () => {
+    try {
+      await apiRequest("/api/risk/reset-halt", { method: "POST" });
+      showToast("已解除 Kill Switch 熔断");
+      await syncAfterMutation();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
   $("btn-reset-paper").addEventListener("click", async () => {
     try {
       await apiRequest("/api/paper/reset", { method: "POST" });
-      showToast("模拟资金与记录已重置");
+      showToast("模拟盘资金、持仓与熔断状态已重置");
       await syncAfterMutation();
     } catch (err) {
       showToast(err.message, true);
