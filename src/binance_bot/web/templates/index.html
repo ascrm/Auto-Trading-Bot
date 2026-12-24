@@ -1,331 +1,141 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>币安双均线交易台</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
-</head>
-<body>
-  <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand">
-        <span class="brand-mark"></span>
-        <h1>币安双均线交易台</h1>
-      </div>
-      <span id="mode-badge" class="badge badge-paper">本地模拟盘</span>
-      <span id="api-badge" class="badge badge-muted">免密钥行情</span>
-    </div>
+{% extends "base.html" %}
+{% block title %}盘面 - 双均线交易台{% endblock %}
 
-    <div class="topbar-center">
-      <span id="header-symbol" class="ticker-symbol">BTC/USDT</span>
-      <span id="header-price" class="ticker-price num">--</span>
-      <span id="header-change" class="ticker-change num">--</span>
-    </div>
-
-    <div class="topbar-right">
-      <span id="run-pill" class="run-pill stopped">
-        <span class="dot"></span>
-        <span id="run-pill-text">已停止</span>
-      </span>
-      <button id="btn-refresh" class="btn btn-ghost" type="button">刷新行情</button>
-    </div>
-  </header>
-
-  <main class="workbench">
-    <section class="workspace">
-      <!-- 关键指标条 -->
-      <div class="metrics-strip">
-        <div class="metric-cell">
-          <div class="metric-label">总资产估值</div>
-          <div id="m-equity" class="metric-value num">--</div>
-          <div id="m-equity-sub" class="metric-sub num">USDT</div>
+{% block content %}
+<main class="trade-shell">
+  <section class="chart-stage">
+    <div class="instrument-bar">
+      <div class="instrument-left">
+        <div class="instrument-title">
+          <span id="header-symbol" class="ticker-symbol">BTC/USDT</span>
+          <span id="header-market-badge" class="market-tag market-spot">现货</span>
         </div>
-        <div class="metric-cell">
-          <div class="metric-label">可用 USDT</div>
-          <div id="m-usdt" class="metric-value num">--</div>
-          <div class="metric-sub">现货可用余额</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-label">当前持仓</div>
-          <div id="m-pos" class="metric-value num">--</div>
-          <div id="m-upnl" class="metric-sub num">浮盈 --</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-label">当日已实现盈亏</div>
-          <div id="m-today-pnl" class="metric-value num">--</div>
-          <div id="m-breaker" class="metric-sub">风控正常</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-label">双均线信号</div>
-          <div id="m-signal" class="metric-value">--</div>
-          <div id="m-signal-reason" class="metric-sub">等待行情加载</div>
+        <span id="header-price" class="ticker-price num">--</span>
+        <span id="header-change" class="ticker-change num">--</span>
+        <div class="ticker-range">
+          <span class="range-item">高 <strong id="header-high" class="num">--</strong></span>
+          <span class="range-item">低 <strong id="header-low" class="num">--</strong></span>
         </div>
       </div>
 
-      <!-- 主视图切换：实时K线 / 历史回测 -->
-      <div class="panel chart-panel">
-        <div class="panel-header">
-          <div class="tab-group" role="tablist">
-            <button class="tab-btn active" data-main-tab="live" type="button">实时K线与均线</button>
-            <button class="tab-btn" data-main-tab="backtest" type="button">历史回测</button>
-          </div>
-          <div id="live-legend" class="legend">
-            <span class="legend-item"><i class="swatch swatch-fast"></i><span id="legend-fast">EMA12</span></span>
-            <span class="legend-item"><i class="swatch swatch-slow"></i><span id="legend-slow">EMA26</span></span>
-            <span class="legend-item"><i class="marker-up">▲</i>买入</span>
-            <span class="legend-item"><i class="marker-down">▼</i>卖出</span>
-          </div>
+      <div class="instrument-right">
+        <div class="tf-group" role="group" aria-label="K线周期">
+          <button class="tf-btn" data-tf="1m" type="button">1m</button>
+          <button class="tf-btn" data-tf="5m" type="button">5m</button>
+          <button class="tf-btn" data-tf="15m" type="button">15m</button>
+          <button class="tf-btn" data-tf="1h" type="button">1h</button>
+          <button class="tf-btn" data-tf="4h" type="button">4h</button>
+          <button class="tf-btn" data-tf="1d" type="button">1d</button>
         </div>
-
-        <!-- 实时K线视图 -->
-        <div id="view-live" class="view-pane active">
-          <div id="kline-crosshair-bar" class="crosshair-bar num">
-            移动鼠标至图表查看单根 K 线与均线数值
-          </div>
-          <div class="canvas-wrap">
-            <canvas id="kline-canvas"></canvas>
-            <div id="kline-empty" class="empty-overlay">暂无 K 线数据，点击右上角“刷新行情”获取</div>
-          </div>
-        </div>
-
-        <!-- 历史回测视图 -->
-        <div id="view-backtest" class="view-pane">
-          <div class="bt-toolbar">
-            <label class="inline-field">
-              <span>K线根数</span>
-              <select id="bt-limit">
-                <option value="200">200</option>
-                <option value="500" selected>500</option>
-                <option value="1000">1000</option>
-              </select>
-            </label>
-            <label class="inline-field">
-              <span>初始资金(USDT)</span>
-              <input id="bt-initial" type="number" step="10" min="10" value="1000" />
-            </label>
-            <label class="inline-field">
-              <span>快线</span>
-              <input id="bt-fast" type="number" min="2" max="199" value="12" />
-            </label>
-            <label class="inline-field">
-              <span>慢线</span>
-              <input id="bt-slow" type="number" min="3" max="200" value="26" />
-            </label>
-            <button id="btn-run-backtest" class="btn btn-primary" type="button">开始回测</button>
-          </div>
-
-          <div id="bt-summary" class="bt-summary">
-            <div class="bt-stat"><span>策略收益率</span><strong id="bt-ret" class="num">--</strong></div>
-            <div class="bt-stat"><span>买入持有基准</span><strong id="bt-bh" class="num">--</strong></div>
-            <div class="bt-stat"><span>最大回撤</span><strong id="bt-dd" class="num">--</strong></div>
-            <div class="bt-stat"><span>胜率</span><strong id="bt-winrate" class="num">--</strong></div>
-            <div class="bt-stat"><span>成交笔数</span><strong id="bt-trades-count" class="num">--</strong></div>
-            <div class="bt-stat"><span>累计手续费</span><strong id="bt-fees" class="num">--</strong></div>
-          </div>
-
-          <div class="canvas-wrap canvas-wrap-sm">
-            <canvas id="bt-canvas"></canvas>
-            <div id="bt-empty" class="empty-overlay">选择回测参数后点击“开始回测”，系统将拉取币安历史 K 线并计入手续费模拟</div>
-          </div>
-
-          <div class="table-wrap bt-table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>方向</th>
-                  <th>成交价</th>
-                  <th>数量</th>
-                  <th>金额(USDT)</th>
-                  <th>盈亏</th>
-                  <th>触发原因</th>
-                </tr>
-              </thead>
-              <tbody id="bt-trades-body">
-                <tr><td colspan="7" class="empty-cell">暂无回测成交记录</td></tr>
-              </tbody>
-            </table>
-          </div>
+        <div class="chart-tools">
+          <button id="btn-zoom-in" class="icon-btn" type="button" title="放大 (滚轮向上)">+</button>
+          <button id="btn-zoom-out" class="icon-btn" type="button" title="缩小 (滚轮向下)">-</button>
+          <button id="btn-zoom-reset" class="icon-btn icon-btn-text" type="button" title="回到最新 (双击画布)">重置</button>
+          <button id="btn-refresh" class="icon-btn icon-btn-text" type="button" title="强制刷新行情">刷新</button>
         </div>
       </div>
+    </div>
 
-      <!-- 底部账本区：成交记录 / 运行日志 / 资产曲线 -->
-      <div class="panel ledger-panel">
-        <div class="panel-header">
-          <div class="tab-group" role="tablist">
-            <button class="tab-btn active" data-ledger-tab="orders" type="button">成交记录</button>
-            <button class="tab-btn" data-ledger-tab="logs" type="button">运行日志</button>
-            <button class="tab-btn" data-ledger-tab="equity" type="button">资产曲线</button>
-          </div>
-          <span id="ledger-hint" class="panel-hint">自动每 5 秒同步</span>
-        </div>
+    <div class="chart-readout">
+      <div id="kline-ohlcv" class="ohlcv-line num">等待 K 线加载</div>
+      <div class="readout-legend">
+        <span class="legend-item">
+          <i class="swatch swatch-fast"></i>
+          <span id="legend-fast">EMA12</span>
+          <strong id="legend-fast-val" class="num val-fast">--</strong>
+        </span>
+        <span class="legend-item">
+          <i class="swatch swatch-slow"></i>
+          <span id="legend-slow">EMA26</span>
+          <strong id="legend-slow-val" class="num val-slow">--</strong>
+        </span>
+        <span class="legend-item legend-marks">
+          <i class="marker-up">▲</i>买
+          <i class="marker-down">▼</i>卖
+        </span>
+        <span id="zoom-hint" class="zoom-hint num">--</span>
+      </div>
+    </div>
 
-        <div id="ledger-orders" class="ledger-pane active">
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>方向</th>
-                  <th>交易对</th>
-                  <th>成交价</th>
-                  <th>数量</th>
-                  <th>成交额(USDT)</th>
-                  <th>手续费</th>
-                  <th>已实现盈亏</th>
-                  <th>原因</th>
-                </tr>
-              </thead>
-              <tbody id="orders-body">
-                <tr><td colspan="9" class="empty-cell">当前模式下暂无成交记录</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
+    <div class="kline-canvas-wrap">
+      <canvas id="kline-canvas"></canvas>
+      <div id="kline-empty" class="empty-overlay">暂无 K 线数据，点击右上角「刷新」获取</div>
+    </div>
+  </section>
 
-        <div id="ledger-logs" class="ledger-pane">
-          <div id="logs-list" class="logs-list">
-            <div class="empty-cell">暂无运行日志</div>
-          </div>
+  <aside class="trade-rail">
+    <section class="rail-section rail-watchlist">
+      <div class="section-head">
+        <div class="section-title-group">
+          <span class="section-title">自选币种</span>
+          <span id="watchlist-count" class="count-tag num">0</span>
         </div>
-
-        <div id="ledger-equity" class="ledger-pane">
-          <div class="canvas-wrap canvas-wrap-sm">
-            <canvas id="equity-canvas"></canvas>
-            <div id="equity-empty" class="empty-overlay">运行后将每分钟记录一次账户净值快照</div>
-          </div>
-        </div>
+        <button id="btn-toggle-wl-add" class="icon-btn" type="button" title="添加币种">+</button>
+      </div>
+      <form id="watchlist-add-form" class="watchlist-add hidden">
+        <input id="wl-symbol" type="text" placeholder="ETHUSDT / ANTUSDT" required />
+        <select id="wl-market">
+          <option value="spot">现货</option>
+          <option value="futures">永续</option>
+        </select>
+        <button id="btn-wl-add" class="btn btn-secondary btn-sm" type="submit">添加</button>
+      </form>
+      <div id="watchlist-body" class="watchlist-list">
+        <div class="empty-cell">加载币种列表中...</div>
       </div>
     </section>
 
-    <!-- 右侧操作与参数面板 -->
-    <aside class="dock">
-      <div class="panel dock-section">
-        <div class="dock-title">运行控制</div>
-        <div id="error-banner" class="error-banner hidden"></div>
-        <div class="control-actions">
-          <button id="btn-toggle-bot" class="btn btn-primary btn-full" type="button">启动自动交易</button>
-          <button id="btn-step" class="btn btn-secondary btn-full" type="button">执行一次检查</button>
+    <section class="rail-section">
+      <div class="section-head">
+        <span class="section-title">自动交易</span>
+        <span id="last-tick" class="rail-time num">--</span>
+      </div>
+      <div id="error-banner" class="error-banner hidden"></div>
+      <div class="signal-box">
+        <div class="signal-row">
+          <span class="kv-label">当前信号</span>
+          <strong id="m-signal" class="signal-state">--</strong>
         </div>
-        <div class="meta-row">
-          <span>最近检查</span>
-          <span id="last-tick" class="num">--</span>
+        <div id="m-signal-reason" class="signal-reason">等待行情加载</div>
+        <div id="m-strategy-meta" class="strategy-meta num">--</div>
+      </div>
+      <div class="control-actions">
+        <button id="btn-toggle-bot" class="btn btn-primary btn-full" type="button">启动自动交易</button>
+        <button id="btn-step" class="btn btn-secondary btn-full" type="button">执行一次检查</button>
+      </div>
+    </section>
+
+    <section class="rail-section">
+      <div class="section-head">
+        <span class="section-title">持仓与资产</span>
+        <span id="m-breaker" class="rail-meta">风控正常</span>
+      </div>
+      <div class="kv-list">
+        <div class="kv-row">
+          <span class="kv-label">总资产估值</span>
+          <strong id="m-equity" class="kv-val num">--</strong>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">可用 USDT</span>
+          <strong id="m-usdt" class="kv-val num">--</strong>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">当前持仓</span>
+          <div class="kv-val-stack">
+            <strong id="m-pos" class="kv-val num">--</strong>
+            <span id="m-upnl" class="kv-sub num">空仓</span>
+          </div>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">当日盈亏</span>
+          <strong id="m-today-pnl" class="kv-val num">--</strong>
         </div>
       </div>
-
-      <div class="panel dock-section">
-        <div class="dock-title">手动交易</div>
-        <div class="manual-actions">
-          <button id="btn-manual-buy" class="btn btn-buy" type="button">手动买入</button>
-          <button id="btn-manual-sell" class="btn btn-sell" type="button">手动卖出全部</button>
-        </div>
-        <button id="btn-reset-paper" class="btn btn-ghost btn-full btn-sm" type="button">重置模拟资金</button>
+      <div class="manual-actions">
+        <button id="btn-manual-buy" class="btn btn-buy" type="button">手动买入</button>
+        <button id="btn-manual-sell" class="btn btn-sell" type="button">手动卖出</button>
       </div>
-
-      <div class="panel dock-section">
-        <div class="dock-title-row">
-          <span class="dock-title">策略与风控配置</span>
-          <span id="dirty-indicator" class="dirty-tag hidden">未保存</span>
-        </div>
-        <form id="config-form" class="config-form">
-          <label class="field">
-            <span>运行模式</span>
-            <select id="cfg-mode" name="mode">
-              <option value="paper">本地模拟盘 (免API密钥)</option>
-              <option value="demo">币安 Demo 模拟交易 (测试网密钥)</option>
-              <option value="live">实盘交易 (真实资金)</option>
-            </select>
-          </label>
-
-          <div id="live-confirm-box" class="live-warning hidden">
-            <p>实盘模式将使用真实资金下单，请确认已在 .env 配置无提币权限的 API Key，且已完成模拟盘验证。</p>
-            <label class="checkbox-row">
-              <input id="cfg-confirm-live" type="checkbox" />
-              <span>我已知晓实盘风险并确认启用</span>
-            </label>
-          </div>
-
-          <div class="field-grid">
-            <label class="field">
-              <span>交易对</span>
-              <input id="cfg-symbol" name="symbol" type="text" placeholder="BTC/USDT" />
-            </label>
-            <label class="field">
-              <span>K线周期</span>
-              <select id="cfg-timeframe" name="timeframe">
-                <option value="1m">1m</option>
-                <option value="5m">5m</option>
-                <option value="15m">15m</option>
-                <option value="1h">1h</option>
-                <option value="4h">4h</option>
-                <option value="1d">1d</option>
-              </select>
-            </label>
-          </div>
-
-          <div class="field-grid">
-            <label class="field">
-              <span>快线周期 (EMA)</span>
-              <input id="cfg-fast" name="fast_period" type="number" min="2" max="199" />
-            </label>
-            <label class="field">
-              <span>慢线周期 (EMA)</span>
-              <input id="cfg-slow" name="slow_period" type="number" min="3" max="200" />
-            </label>
-          </div>
-
-          <div class="field-grid">
-            <label class="field">
-              <span>单笔金额 (USDT)</span>
-              <input id="cfg-order-usdt" name="order_usdt" type="number" step="1" min="10" />
-            </label>
-            <label class="field">
-              <span>风控上限 (USDT)</span>
-              <input id="cfg-max-order" name="max_order_usdt" type="number" step="1" min="10" />
-            </label>
-          </div>
-
-          <div class="field-grid">
-            <label class="field">
-              <span>止损比例 (%)</span>
-              <input id="cfg-sl" name="stop_loss_pct" type="number" step="0.1" min="0" max="50" />
-            </label>
-            <label class="field">
-              <span>止盈比例 (%)</span>
-              <input id="cfg-tp" name="take_profit_pct" type="number" step="0.1" min="0" max="200" />
-            </label>
-          </div>
-
-          <div class="field-grid">
-            <label class="field">
-              <span>日亏损熔断 (USDT)</span>
-              <input id="cfg-daily-loss" name="daily_max_loss_usdt" type="number" step="1" min="0" />
-            </label>
-            <label class="field">
-              <span>轮询间隔 (秒)</span>
-              <input id="cfg-poll" name="poll_interval_sec" type="number" min="5" />
-            </label>
-          </div>
-
-          <div class="field-grid">
-            <label class="field">
-              <span>手续费率</span>
-              <input id="cfg-fee" name="fee_rate" type="number" step="0.0001" min="0" max="0.05" />
-            </label>
-            <label class="field">
-              <span>模拟初始资金</span>
-              <input id="cfg-paper-init" name="paper_initial_usdt" type="number" step="10" min="10" />
-            </label>
-          </div>
-
-          <button id="btn-save-config" class="btn btn-primary btn-full" type="submit">保存配置</button>
-        </form>
-      </div>
-    </aside>
-  </main>
-
-  <div id="toast" class="toast hidden"></div>
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
-</body>
-</html>
+    </section>
+  </aside>
+</main>
+{% endblock %}

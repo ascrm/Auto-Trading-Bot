@@ -30,6 +30,14 @@ def calc_ema(closes: list[float], period: int) -> list[float | None]:
     return result
 
 
+def step_ema(prev_ema: float | None, price: float, period: int) -> float | None:
+    """基于上一期 EMA 值进行单步 O(1) 递推。"""
+    if prev_ema is None or period < 1:
+        return None
+    k = 2.0 / (period + 1)
+    return float(price) * k + float(prev_ema) * (1.0 - k)
+
+
 def evaluate_signal(
     candles: list[dict],
     fast_period: int,
@@ -39,6 +47,8 @@ def evaluate_signal(
     stop_loss_pct: float,
     take_profit_pct: float,
     current_price: float | None = None,
+    fast_series: list[float | None] | None = None,
+    slow_series: list[float | None] | None = None,
 ) -> SignalResult:
     """根据已收盘 K 线评估双均线交叉信号与止盈止损条件。"""
     if len(candles) < slow_period + 3:
@@ -52,15 +62,23 @@ def evaluate_signal(
             trend="待确认",
         )
 
-    closes = [float(c["close"]) for c in candles]
-    fast_series = calc_ema(closes, fast_period)
-    slow_series = calc_ema(closes, slow_period)
+    if fast_series is not None and len(fast_series) == len(candles):
+        eff_fast = fast_series
+    else:
+        closes = [float(c["close"]) for c in candles]
+        eff_fast = calc_ema(closes, fast_period)
+
+    if slow_series is not None and len(slow_series) == len(candles):
+        eff_slow = slow_series
+    else:
+        closes = [float(c["close"]) for c in candles]
+        eff_slow = calc_ema(closes, slow_period)
 
     # 使用倒数第2和第3根已收盘 K 线判定金叉/死叉，避免未收盘 K 线信号闪烁
-    prev_fast = fast_series[-3]
-    prev_slow = slow_series[-3]
-    curr_fast = fast_series[-2]
-    curr_slow = slow_series[-2]
+    prev_fast = eff_fast[-3]
+    prev_slow = eff_slow[-3]
+    curr_fast = eff_fast[-2]
+    curr_slow = eff_slow[-2]
     closed_ts = int(candles[-2]["ts"])
 
     if prev_fast is None or prev_slow is None or curr_fast is None or curr_slow is None:

@@ -1,6 +1,6 @@
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 DATA_DIR = Path(os.getenv("BOT_DATA_DIR", "data"))
@@ -9,7 +9,99 @@ DB_PATH = DATA_DIR / "bot.db"
 LOG_DIR = DATA_DIR / "logs"
 
 ALLOWED_MODES = ("paper", "demo", "live")
+ALLOWED_MARKETS = ("spot", "futures")
 ALLOWED_TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h", "1d")
+MAX_WATCHLIST_SIZE = 20
+
+
+def default_watchlist() -> list[dict]:
+    """返回默认关注的币种列表副本。"""
+    return [
+        {"symbol": "BTC/USDT", "market": "spot", "label": "BTC"},
+        {"symbol": "ANT/USDT", "market": "futures", "label": "Anthropic"},
+    ]
+
+
+def normalize_symbol(raw: str) -> str:
+    """将交易对统一标准化为 BASE/USDT 格式。"""
+    s = str(raw or "").strip().upper()
+    if "/" not in s and s.endswith("USDT") and len(s) > 4:
+        s = f"{s[:-4]}/USDT"
+    parts = s.split("/")
+    if len(parts) != 2 or not parts[0] or not parts[0].isalnum() or parts[1] != "USDT":
+        raise ValueError("交易对格式须为 BASE/USDT 或 BASEUSDT，例如 BTC/USDT、ANTUSDT")
+    return f"{parts[0]}/USDT"
+
+
+def normalize_market(raw: str) -> str:
+    """校验并标准化市场类型。"""
+    market = str(raw or "spot").strip().lower()
+    if market not in ALLOWED_MARKETS:
+        raise ValueError(f"市场类型不支持，仅支持: {', '.join(ALLOWED_MARKETS)}")
+    return market
+
+
+def to_binance_symbol(symbol: str) -> str:
+    """转换为币安接口使用的无斜杠交易对格式。"""
+    return normalize_symbol(symbol).replace("/", "")
+
+
+def symbol_key(symbol: str, market: str) -> str:
+    """生成区分市场类型的唯一标的键。"""
+    return f"{normalize_market(market)}:{normalize_symbol(symbol)}"
+
+
+def format_display_symbol(symbol: str, market: str) -> str:
+    """生成界面展示用的交易对名称。"""
+    norm = normalize_symbol(symbol)
+    if normalize_market(market) == "futures":
+        return norm.replace("/", "")
+    return norm
+
+
+def order_symbol_label(symbol: str, market: str) -> str:
+    """生成写入订单表及图表过滤使用的标的标识。"""
+    norm = normalize_symbol(symbol)
+    if normalize_market(market) == "futures":
+        return f"{norm.replace('/', '')} (永续)"
+    return norm
+
+
+def validate_watchlist(
+    raw_list, fallback_symbol: str, fallback_market: str
+) -> list[dict]:
+    """校验并去重币种列表，同时确保当前活跃标的包含在内。"""
+    if raw_list is None:
+        source = default_watchlist()
+    elif not isinstance(raw_list, list):
+        raise ValueError("币种列表格式必须为数组")
+    else:
+        source = raw_list
+
+    result: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in source:
+        if not isinstance(item, dict):
+            raise ValueError("币种列表项格式必须为对象")
+        sym = normalize_symbol(item.get("symbol", ""))
+        mkt = normalize_market(item.get("market", "spot"))
+        label = str(item.get("label") or "").strip()[:24]
+        pair = (sym, mkt)
+        if pair in seen:
+            continue
+        if len(result) >= MAX_WATCHLIST_SIZE:
+            raise ValueError(f"币种列表最多支持 {MAX_WATCHLIST_SIZE} 个标的")
+        seen.add(pair)
+        result.append({"symbol": sym, "market": mkt, "label": label})
+
+    fb_sym = normalize_symbol(fallback_symbol)
+    fb_mkt = normalize_market(fallback_market)
+    if (fb_sym, fb_mkt) not in seen:
+        if len(result) >= MAX_WATCHLIST_SIZE:
+            raise ValueError(f"币种列表最多支持 {MAX_WATCHLIST_SIZE} 个标的")
+        result.append({"symbol": fb_sym, "market": fb_mkt, "label": ""})
+
+    return result
 
 
 @dataclass
@@ -18,6 +110,7 @@ class BotConfig:
 
     mode: str = "paper"
     symbol: str = "BTC/USDT"
+    market: str = "spot"
     timeframe: str = "15m"
     fast_period: int = 12
     slow_period: int = 26
@@ -29,6 +122,7 @@ class BotConfig:
     poll_interval_sec: int = 15
     fee_rate: float = 0.001
     paper_initial_usdt: float = 1000.0
+    watchlist: list[dict] = field(default_factory=default_watchlist)
 
 
 def load_env_credentials() -> dict:
@@ -73,10 +167,9 @@ def validate_config(raw: dict) -> BotConfig:
     if mode not in ALLOWED_MODES:
         raise ValueError(f"运行模式不支持，仅支持: {', '.join(ALLOWED_MODES)}")
 
-    symbol = str(merged["symbol"]).strip().upper()
-    parts = symbol.split("/")
-    if len(parts) != 2 or not parts[0] or parts[1] != "USDT":
-        raise ValueError("交易对格式须为 BASE/USDT，例如 BTC/USDT")
+    symbol = normalize_symbol(merged["symbol"])
+    market = normalize_market(merged.get("market", "spot"))
+    watchlist = validate_watchlist(merged.get("watchlist"), symbol, market)
 
     timeframe = str(merged["timeframe"]).strip()
     if timeframe not in ALLOWED_TIMEFRAMES:
@@ -121,6 +214,7 @@ def validate_config(raw: dict) -> BotConfig:
     return BotConfig(
         mode=mode,
         symbol=symbol,
+        market=market,
         timeframe=timeframe,
         fast_period=fast_period,
         slow_period=slow_period,
@@ -132,6 +226,7 @@ def validate_config(raw: dict) -> BotConfig:
         poll_interval_sec=poll_interval_sec,
         fee_rate=fee_rate,
         paper_initial_usdt=paper_initial_usdt,
+        watchlist=watchlist,
     )
 
 
@@ -149,7 +244,9 @@ def load_config() -> BotConfig:
 
 
 def save_config(cfg: BotConfig) -> None:
-    """保存配置到 JSON 文件。"""
+    """以原子替换方式保存配置到 JSON 文件。"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with CONFIG_PATH.open("w", encoding="utf-8") as f:
+    tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
         json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, CONFIG_PATH)

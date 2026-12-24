@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+{% block title %}策略设置 - 双均线交易台{% endblock %}
+
+{% block content %}
+<main class="settings-container">
+  <div class="page-header settings-header">
+    <div>
+      <h1 class="page-title">策略设置</h1>
+      <span class="page-subtitle">修改运行模式、交易标的、均线周期与风控阈值，保存后立即生效</span>
+    </div>
+    <div class="settings-badges">
+      <span id="api-badge" class="badge badge-muted">免密钥行情</span>
+      <span id="dirty-indicator" class="dirty-tag hidden">未保存</span>
+    </div>
+  </div>
+
+  <div id="error-banner" class="error-banner hidden"></div>
+
+  <form id="config-form" class="settings-form">
+    <section class="surface-panel settings-card">
+      <div class="settings-card-head">
+        <h2 class="section-title">运行模式与交易标的</h2>
+        <span class="panel-hint">永续合约当前仅支持本地模拟盘与历史回测</span>
+      </div>
+      <div class="settings-grid-2">
+        <label class="field">
+          <span>运行模式</span>
+          <select id="cfg-mode" name="mode">
+            <option value="paper">本地模拟盘 (免 API 密钥)</option>
+            <option value="demo">币安 Demo 模拟交易 (测试网密钥)</option>
+            <option value="live">实盘交易 (真实资金)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>K 线周期</span>
+          <select id="cfg-timeframe" name="timeframe">
+            <option value="1m">1m</option>
+            <option value="5m">5m</option>
+            <option value="15m">15m</option>
+            <option value="1h">1h</option>
+            <option value="4h">4h</option>
+            <option value="1d">1d</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>市场类型</span>
+          <select id="cfg-market" name="market">
+            <option value="spot">现货 (Spot)</option>
+            <option value="futures">U 本位永续合约 (仅模拟/回测)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>交易对</span>
+          <input id="cfg-symbol" name="symbol" type="text" placeholder="BTC/USDT 或 ANTUSDT" />
+        </label>
+      </div>
+
+      <div id="live-confirm-box" class="live-warning hidden">
+        <p>实盘模式将使用真实资金下单，请确认已在 .env 配置无提币权限的 API Key，且已完成模拟盘验证。</p>
+        <label class="checkbox-row">
+          <input id="cfg-confirm-live" type="checkbox" />
+          <span>我已知晓实盘风险并确认启用</span>
+        </label>
+      </div>
+
+      <div id="futures-warning" class="live-warning hidden">
+        <p>永续合约品种当前仅支持本地模拟盘与历史回测，暂不支持 Demo/实盘下单。</p>
+      </div>
+    </section>
+
+    <section class="surface-panel settings-card">
+      <div class="settings-card-head">
+        <h2 class="section-title">双均线策略</h2>
+        <span class="panel-hint">均线基于已收盘 K 线判定金叉/死叉</span>
+      </div>
+      <div class="settings-grid-3">
+        <label class="field">
+          <span>快线周期 (EMA)</span>
+          <input id="cfg-fast" name="fast_period" type="number" min="2" max="199" />
+        </label>
+        <label class="field">
+          <span>慢线周期 (EMA)</span>
+          <input id="cfg-slow" name="slow_period" type="number" min="3" max="200" />
+        </label>
+        <label class="field">
+          <span>兜底检查间隔 (秒)</span>
+          <input id="cfg-poll" name="poll_interval_sec" type="number" min="5" />
+        </label>
+      </div>
+    </section>
+
+    <section class="surface-panel settings-card">
+      <div class="settings-card-head">
+        <h2 class="section-title">仓位与风控</h2>
+        <span class="panel-hint">止盈止损比例设为 0 表示关闭</span>
+      </div>
+      <div class="settings-grid-3">
+        <label class="field">
+          <span>单笔金额 (USDT)</span>
+          <input id="cfg-order-usdt" name="order_usdt" type="number" step="1" min="10" />
+        </label>
+        <label class="field">
+          <span>风控上限 (USDT)</span>
+          <input id="cfg-max-order" name="max_order_usdt" type="number" step="1" min="10" />
+        </label>
+        <label class="field">
+          <span>日亏损熔断 (USDT)</span>
+          <input id="cfg-daily-loss" name="daily_max_loss_usdt" type="number" step="1" min="0" />
+        </label>
+        <label class="field">
+          <span>止损比例 (%)</span>
+          <input id="cfg-sl" name="stop_loss_pct" type="number" step="0.1" min="0" max="50" />
+        </label>
+        <label class="field">
+          <span>止盈比例 (%)</span>
+          <input id="cfg-tp" name="take_profit_pct" type="number" step="0.1" min="0" max="200" />
+        </label>
+        <label class="field">
+          <span>手续费率</span>
+          <input id="cfg-fee" name="fee_rate" type="number" step="0.0001" min="0" max="0.05" />
+        </label>
+        <label class="field">
+          <span>模拟初始资金 (USDT)</span>
+          <input id="cfg-paper-init" name="paper_initial_usdt" type="number" step="10" min="10" />
+        </label>
+      </div>
+    </section>
+
+    <div class="settings-actions">
+      <button id="btn-save-config" class="btn btn-primary" type="submit">保存配置</button>
+      <button id="btn-reset-paper" class="btn btn-ghost" type="button">重置模拟盘资金</button>
+    </div>
+  </form>
+</main>
+{% endblock %}

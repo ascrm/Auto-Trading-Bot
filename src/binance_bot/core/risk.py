@@ -1,3 +1,5 @@
+import math
+
 from binance_bot.config import BotConfig
 
 
@@ -9,6 +11,13 @@ def check_buy_risk(
     requested_usdt: float,
 ) -> tuple[bool, str]:
     """买入前置风控校验。"""
+    if (
+        not math.isfinite(requested_usdt)
+        or not math.isfinite(usdt_free)
+        or not math.isfinite(position_value)
+    ):
+        return False, "下单金额或账户余额数值无效"
+
     if requested_usdt < 10.0:
         return False, "单笔下单金额低于最小限制 10 USDT"
 
@@ -38,6 +47,12 @@ def check_buy_risk(
 
 def check_sell_risk(base_free: float, current_price: float) -> tuple[bool, str]:
     """卖出前置风控校验。"""
-    if base_free <= 0 or current_price <= 0 or base_free * current_price < 5.0:
+    if (
+        not math.isfinite(base_free)
+        or not math.isfinite(current_price)
+        or base_free <= 0
+        or current_price <= 0
+        or base_free * current_price < 5.0
+    ):
         return False, "当前无可卖出持仓或持仓市值低于 5 USDT"
     return True, "风控检查通过"

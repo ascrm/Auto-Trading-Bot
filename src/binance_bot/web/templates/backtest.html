@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}历史回测 - 双均线交易台{% endblock %}
+
+{% block content %}
+<main class="page-container">
+  <div class="page-header">
+    <h1 class="page-title">历史回测</h1>
+    <span class="page-subtitle">拉取币安历史 K 线并按手续费率模拟双均线策略表现</span>
+  </div>
+
+  <section class="surface-panel">
+    <div class="bt-toolbar">
+      <label class="inline-field">
+        <span>市场</span>
+        <select id="bt-market">
+          <option value="spot">现货</option>
+          <option value="futures">永续</option>
+        </select>
+      </label>
+      <label class="inline-field inline-field-wide">
+        <span>交易对</span>
+        <input id="bt-symbol" type="text" placeholder="BTC/USDT" value="BTC/USDT" />
+      </label>
+      <label class="inline-field">
+        <span>周期</span>
+        <select id="bt-timeframe">
+          <option value="1m">1m</option>
+          <option value="5m">5m</option>
+          <option value="15m" selected>15m</option>
+          <option value="1h">1h</option>
+          <option value="4h">4h</option>
+          <option value="1d">1d</option>
+        </select>
+      </label>
+      <label class="inline-field">
+        <span>K线根数</span>
+        <select id="bt-limit">
+          <option value="200">200</option>
+          <option value="500" selected>500</option>
+          <option value="1000">1000</option>
+        </select>
+      </label>
+      <label class="inline-field">
+        <span>初始资金</span>
+        <input id="bt-initial" type="number" step="10" min="10" value="1000" />
+      </label>
+      <label class="inline-field">
+        <span>快线</span>
+        <input id="bt-fast" type="number" min="2" max="199" value="12" />
+      </label>
+      <label class="inline-field">
+        <span>慢线</span>
+        <input id="bt-slow" type="number" min="3" max="200" value="26" />
+      </label>
+      <button id="btn-run-backtest" class="btn btn-primary" type="button">开始回测</button>
+    </div>
+
+    <div class="bt-summary">
+      <div class="bt-stat"><span>策略收益率</span><strong id="bt-ret" class="num">--</strong></div>
+      <div class="bt-stat"><span>买入持有基准</span><strong id="bt-bh" class="num">--</strong></div>
+      <div class="bt-stat"><span>最大回撤</span><strong id="bt-dd" class="num">--</strong></div>
+      <div class="bt-stat"><span>胜率</span><strong id="bt-winrate" class="num">--</strong></div>
+      <div class="bt-stat"><span>成交笔数</span><strong id="bt-trades-count" class="num">--</strong></div>
+      <div class="bt-stat"><span>累计手续费</span><strong id="bt-fees" class="num">--</strong></div>
+    </div>
+
+    <div class="canvas-wrap canvas-wrap-lg">
+      <canvas id="bt-canvas"></canvas>
+      <div id="bt-empty" class="empty-overlay">选择回测参数后点击「开始回测」，生成净值曲线与成交明细</div>
+    </div>
+  </section>
+
+  <section class="surface-panel">
+    <div class="panel-header">
+      <span class="section-title">回测成交明细</span>
+    </div>
+    <div class="table-wrap table-wrap-lg">
+      <table>
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>方向</th>
+            <th>成交价</th>
+            <th>数量</th>
+            <th>金额 (USDT)</th>
+            <th>盈亏</th>
+            <th>触发原因</th>
+          </tr>
+        </thead>
+        <tbody id="bt-trades-body">
+          <tr><td colspan="7" class="empty-cell">暂无回测成交记录</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+{% endblock %}

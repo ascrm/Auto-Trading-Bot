@@ -1,3 +1,4 @@
+import atexit
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -29,4 +30,5 @@ def create_app(
     app.extensions["storage"] = db
     app.extensions["engine"] = trading_engine
     app.register_blueprint(bp)
+    atexit.register(trading_engine.shutdown)
     return app

@@ -1,6 +1,11 @@
 import ccxt
 
-from binance_bot.config import load_env_credentials
+from binance_bot.config import (
+    load_env_credentials,
+    normalize_market,
+    order_symbol_label,
+    to_binance_symbol,
+)
 from binance_bot.infra.storage import Storage
 
 
@@ -17,7 +22,7 @@ def _safe_float(value, default: float = 0.0) -> float:
 
 
 class BinanceSpotClient:
-    """币安现货客户端封装，支持本地模拟盘、币安 Demo 模拟交易与实盘。"""
+    """币安交易客户端封装，支持现货与 U 本位永续公开行情及本地模拟盘。"""
 
     def __init__(
         self,
@@ -25,19 +30,45 @@ class BinanceSpotClient:
         storage: Storage,
         paper_initial_usdt: float = 1000.0,
         fee_rate: float = 0.001,
+        market: str = "spot",
     ) -> None:
         self.mode = mode
+        self.market = normalize_market(market)
         self.storage = storage
         self.paper_initial_usdt = float(paper_initial_usdt)
         self.fee_rate = float(fee_rate)
         self._markets_loaded = False
         self._public_client = self._build_client(with_auth=False, enable_demo=False)
         self._trade_client = None
-        if self.mode in ("demo", "live"):
+        if self.mode in ("demo", "live") and self.market == "spot":
             self._trade_client = self._build_client(
                 with_auth=True,
                 enable_demo=(self.mode == "demo"),
             )
+
+    def update_settings(
+        self,
+        mode: str,
+        market: str,
+        paper_initial_usdt: float,
+        fee_rate: float,
+    ) -> None:
+        """就地更新运行参数，复用公开行情 HTTP 连接池与已加载市场缓存。"""
+        next_market = normalize_market(market)
+        mode_or_market_changed = (mode != self.mode or next_market != self.market)
+        self.mode = mode
+        self.market = next_market
+        self.paper_initial_usdt = float(paper_initial_usdt)
+        self.fee_rate = float(fee_rate)
+        if mode_or_market_changed:
+            self._markets_loaded = False
+            if self.mode in ("demo", "live") and self.market == "spot":
+                self._trade_client = self._build_client(
+                    with_auth=True,
+                    enable_demo=(self.mode == "demo"),
+                )
+            else:
+                self._trade_client = None
 
     @staticmethod
     def _build_client(with_auth: bool, enable_demo: bool) -> ccxt.binance:
@@ -65,6 +96,8 @@ class BinanceSpotClient:
         return client
 
     def _require_trade_client(self) -> ccxt.binance:
+        if self.market == "futures":
+            raise ValueError("永续合约品种当前仅支持本地模拟盘与历史回测，暂不支持 Demo/实盘下单")
         creds = load_env_credentials()
         if not creds["configured"]:
             raise ValueError("未配置 BINANCE_API_KEY / BINANCE_API_SECRET，请先在 .env 中填写")
@@ -82,9 +115,20 @@ class BinanceSpotClient:
             self._markets_loaded = True
         return client
 
-    def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int = 120) -> list[dict]:
-        """拉取公开 K 线行情。"""
-        raw = self._public_client.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    def fetch_ohlcv(
+        self, symbol: str, timeframe: str, limit: int = 120, market: str | None = None
+    ) -> list[dict]:
+        """拉取公开 K 线行情（现货走 api/v3，永续合约走 fapi/v1）。"""
+        mkt = normalize_market(market or self.market)
+        params = {
+            "symbol": to_binance_symbol(symbol),
+            "interval": timeframe,
+            "limit": int(limit),
+        }
+        if mkt == "futures":
+            raw = self._public_client.fapiPublicGetKlines(params)
+        else:
+            raw = self._public_client.publicGetKlines(params)
         return [
             {
                 "ts": int(row[0]),
@@ -97,18 +141,26 @@ class BinanceSpotClient:
             for row in raw
         ]
 
-    def fetch_ticker(self, symbol: str) -> dict:
-        """拉取实时盘口与 24h 行情。"""
-        raw = self._public_client.fetch_ticker(symbol)
+    def fetch_ticker(self, symbol: str, market: str | None = None) -> dict:
+        """拉取实时 24h 行情（现货走 api/v3，永续合约走 fapi/v1）。"""
+        mkt = normalize_market(market or self.market)
+        params = {"symbol": to_binance_symbol(symbol)}
+        if mkt == "futures":
+            raw = self._public_client.fapiPublicGetTicker24hr(params)
+        else:
+            raw = self._public_client.publicGetTicker24hr(params)
         return {
-            "last": _safe_float(raw.get("last")),
-            "bid": _safe_float(raw.get("bid")),
-            "ask": _safe_float(raw.get("ask")),
-            "change_pct": _safe_float(raw.get("percentage")),
-            "high": _safe_float(raw.get("high")),
-            "low": _safe_float(raw.get("low")),
-            "volume": _safe_float(raw.get("quoteVolume") or raw.get("baseVolume")),
+            "last": _safe_float(raw.get("lastPrice")),
+            "bid": _safe_float(raw.get("bidPrice")),
+            "ask": _safe_float(raw.get("askPrice")),
+            "change_pct": _safe_float(raw.get("priceChangePercent")),
+            "high": _safe_float(raw.get("highPrice")),
+            "low": _safe_float(raw.get("lowPrice")),
+            "volume": _safe_float(raw.get("quoteVolume") or raw.get("volume")),
         }
+
+    def _paper_pos_key(self, symbol: str) -> str:
+        return f"{symbol}:PERP" if self.market == "futures" else symbol
 
     def _get_paper_wallet(self) -> dict:
         wallet = self.storage.get_state("paper_wallet")
@@ -131,7 +183,7 @@ class BinanceSpotClient:
         if self.mode == "paper":
             wallet = self._get_paper_wallet()
             usdt_free = _safe_float(wallet.get("usdt"))
-            pos = wallet.get("positions", {}).get(symbol) or {}
+            pos = wallet.get("positions", {}).get(self._paper_pos_key(symbol)) or {}
             base_free = _safe_float(pos.get("amount"))
             cost_usdt = _safe_float(pos.get("cost_usdt"))
             avg_entry_price = _safe_float(pos.get("avg_price"))
@@ -228,8 +280,9 @@ class BinanceSpotClient:
             qty = (usdt_amount - fee) / current_price
             wallet["usdt"] = _safe_float(wallet["usdt"]) - usdt_amount
 
+            pos_key = self._paper_pos_key(symbol)
             positions = wallet.setdefault("positions", {})
-            prev = positions.get(symbol) or {"amount": 0.0, "cost_usdt": 0.0, "avg_price": 0.0}
+            prev = positions.get(pos_key) or {"amount": 0.0, "cost_usdt": 0.0, "avg_price": 0.0}
             new_amount = _safe_float(prev.get("amount")) + qty
             new_cost = _safe_float(prev.get("cost_usdt")) + usdt_amount
             avg_price = (
@@ -238,7 +291,7 @@ class BinanceSpotClient:
                 if new_amount > 0
                 else current_price
             )
-            positions[symbol] = {
+            positions[pos_key] = {
                 "amount": new_amount,
                 "cost_usdt": new_cost,
                 "avg_price": avg_price,
@@ -246,7 +299,7 @@ class BinanceSpotClient:
             self._save_paper_wallet(wallet)
             return self.storage.add_order(
                 mode=self.mode,
-                symbol=symbol,
+                symbol=order_symbol_label(symbol, self.market),
                 side="BUY",
                 price=current_price,
                 amount=qty,
@@ -282,7 +335,7 @@ class BinanceSpotClient:
 
         return self.storage.add_order(
             mode=self.mode,
-            symbol=symbol,
+            symbol=order_symbol_label(symbol, self.market),
             side="BUY",
             price=fill_price,
             amount=fill_qty,
@@ -303,8 +356,9 @@ class BinanceSpotClient:
 
         if self.mode == "paper":
             wallet = self._get_paper_wallet()
+            pos_key = self._paper_pos_key(symbol)
             positions = wallet.setdefault("positions", {})
-            pos = positions.get(symbol)
+            pos = positions.get(pos_key)
             if not pos or _safe_float(pos.get("amount")) <= 0:
                 raise ValueError("模拟盘当前无持仓可卖出")
 
@@ -320,9 +374,9 @@ class BinanceSpotClient:
             wallet["usdt"] = _safe_float(wallet.get("usdt")) + net_usdt
             remaining_qty = held_qty - sell_qty
             if remaining_qty < 1e-10:
-                positions.pop(symbol, None)
+                positions.pop(pos_key, None)
             else:
-                positions[symbol] = {
+                positions[pos_key] = {
                     "amount": remaining_qty,
                     "cost_usdt": max(0.0, held_cost - cost_portion),
                     "avg_price": _safe_float(pos.get("avg_price")),
@@ -330,7 +384,7 @@ class BinanceSpotClient:
             self._save_paper_wallet(wallet)
             return self.storage.add_order(
                 mode=self.mode,
-                symbol=symbol,
+                symbol=order_symbol_label(symbol, self.market),
                 side="SELL",
                 price=current_price,
                 amount=sell_qty,
@@ -359,7 +413,7 @@ class BinanceSpotClient:
 
         return self.storage.add_order(
             mode=self.mode,
-            symbol=symbol,
+            symbol=order_symbol_label(symbol, self.market),
             side="SELL",
             price=fill_price,
             amount=fill_qty,

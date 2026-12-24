@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}双均线交易台{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body data-page="{{ active_page }}">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="brand" href="{{ url_for('main.index') }}">
+        <span class="brand-mark"></span>
+        <span class="brand-name">双均线交易台</span>
+      </a>
+      <nav class="main-nav" aria-label="主导航">
+        <a class="nav-link {% if active_page == 'trade' %}active{% endif %}" href="{{ url_for('main.index') }}">盘面</a>
+        <a class="nav-link {% if active_page == 'backtest' %}active{% endif %}" href="{{ url_for('main.backtest_page') }}">回测</a>
+        <a class="nav-link {% if active_page == 'records' %}active{% endif %}" href="{{ url_for('main.records_page') }}">账本</a>
+        <a class="nav-link {% if active_page == 'settings' %}active{% endif %}" href="{{ url_for('main.settings_page') }}">设置</a>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <span id="mode-badge" class="badge badge-paper">模拟盘</span>
+      <span id="ws-pill" class="status-pill connecting">
+        <span class="dot"></span>
+        <span id="ws-pill-text">连接中</span>
+      </span>
+      <span id="run-pill" class="status-pill stopped">
+        <span class="dot"></span>
+        <span id="run-pill-text">已停止</span>
+      </span>
+    </div>
+  </header>
+
+  {% block content %}{% endblock %}
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="{{ url_for('static', filename='chart.js') }}"></script>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

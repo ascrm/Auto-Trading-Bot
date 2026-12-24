@@ -1,0 +1,688 @@
+(() => {
+  const THEME = {
+    bg: "#131722",
+    panel: "#1b202d",
+    hover: "#242b3d",
+    grid: "#1f2636",
+    divider: "#2a3142",
+    ink: "#e4e8f1",
+    muted: "#848e9c",
+    up: "#22ab94",
+    upVol: "rgba(34, 171, 148, 0.36)",
+    down: "#f23645",
+    downVol: "rgba(242, 54, 69, 0.36)",
+    gold: "#f0b90b",
+    blue: "#4c8df6",
+  };
+
+  function fmtPrice(val) {
+    if (val === null || val === undefined || Number.isNaN(Number(val)) || Number(val) === 0) {
+      return "--";
+    }
+    const num = Number(val);
+    if (num >= 1000) return num.toFixed(2);
+    if (num >= 1) return num.toFixed(4);
+    return num.toFixed(6);
+  }
+
+  function fmtVol(val) {
+    const num = Number(val);
+    if (Number.isNaN(num) || num <= 0) return "0";
+    if (num >= 1e6) return `${(num / 1e6).toFixed(2)}M`;
+    if (num >= 1e3) return `${(num / 1e3).toFixed(2)}K`;
+    return num >= 1 ? num.toFixed(2) : num.toFixed(4);
+  }
+
+  function fmtTimeLabel(ms, showDate) {
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, "0");
+    const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (!showDate) return hm;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+  }
+
+  function setupCanvas(canvas) {
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.max(300, Math.floor(rect.width));
+    const height = Math.max(160, Math.floor(rect.height));
+    const targetW = Math.floor(width * dpr);
+    const targetH = Math.floor(height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, width, height };
+  }
+
+  function drawAxisTag(ctx, x, y, width, text, bgColor, textColor) {
+    const h = 18;
+    const top = Math.max(1, Math.min(y - h / 2, ctx.canvas.clientHeight - h - 1));
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(x, top, width, h);
+    ctx.fillStyle = textColor;
+    ctx.font = "11px Consolas, monospace";
+    ctx.fillText(text, x + 6, top + 13);
+  }
+
+  class KlineChart {
+    constructor(canvas, emptyEl, options = {}) {
+      this.canvas = canvas;
+      this.emptyEl = emptyEl;
+      this.onReadout = options.onReadout || null;
+
+      this.candles = [];
+      this.ticker = {};
+      this.orders = [];
+      this.activeOrderSymbol = "";
+      this.account = {};
+      this.config = {};
+      this.viewKey = "";
+
+      this.visibleCount = 80;
+      this.rightOffset = 0;
+      this.maxCandles = 300;
+      this.pad = { top: 18, right: 78, bottom: 26, left: 10 };
+
+      this.hoverIndex = null;
+      this.hoverX = null;
+      this.hoverY = null;
+      this.dragging = false;
+      this.dragStartX = 0;
+      this.dragStartOffset = 0;
+      this.redrawPending = false;
+
+      this._bindEvents();
+    }
+
+    _bindEvents() {
+      this.canvas.addEventListener("wheel", (e) => {
+        if (!this.candles.length) return;
+        e.preventDefault();
+        const rect = this.canvas.getBoundingClientRect();
+        const plotW = Math.max(1, rect.width - this.pad.left - this.pad.right);
+        const relRatio = Math.max(0, Math.min(1, (e.clientX - rect.left - this.pad.left) / plotW));
+
+        const { start, count, total } = this.getVisibleRange();
+        const anchorIdx = start + relRatio * Math.max(1, count - 1);
+        const factor = e.deltaY < 0 ? 0.85 : 1.18;
+        const minVisible = Math.min(16, total);
+        const nextCount = Math.round(Math.max(minVisible, Math.min(total, count * factor)));
+        if (nextCount === count) return;
+
+        let nextStart = Math.round(anchorIdx - relRatio * Math.max(1, nextCount - 1));
+        nextStart = Math.max(0, Math.min(total - nextCount, nextStart));
+        this.visibleCount = nextCount;
+        this.rightOffset = Math.max(0, total - (nextStart + nextCount));
+        this.scheduleDraw();
+      }, { passive: false });
+
+      this.canvas.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || !this.candles.length) return;
+        this.dragging = true;
+        this.dragStartX = e.clientX;
+        this.dragStartOffset = this.rightOffset;
+        this.hoverIndex = null;
+        this.hoverX = null;
+        this.hoverY = null;
+        this.canvas.classList.add("dragging");
+      });
+
+      window.addEventListener("mousemove", (e) => {
+        if (!this.dragging || !this.candles.length) return;
+        const rect = this.canvas.getBoundingClientRect();
+        const plotW = Math.max(1, rect.width - this.pad.left - this.pad.right);
+        const { count, total } = this.getVisibleRange();
+        const stepX = plotW / Math.max(1, count);
+        const deltaBars = Math.round((e.clientX - this.dragStartX) / Math.max(2, stepX));
+        const maxOffset = Math.max(0, total - count);
+        const nextOffset = Math.max(0, Math.min(maxOffset, this.dragStartOffset + deltaBars));
+        if (nextOffset !== this.rightOffset) {
+          this.rightOffset = nextOffset;
+          this.scheduleDraw();
+        }
+      });
+
+      window.addEventListener("mouseup", () => {
+        if (!this.dragging) return;
+        this.dragging = false;
+        this.canvas.classList.remove("dragging");
+      });
+
+      this.canvas.addEventListener("mousemove", (e) => {
+        if (!this.candles.length || this.dragging) return;
+        const rect = this.canvas.getBoundingClientRect();
+        const plotW = Math.max(1, rect.width - this.pad.left - this.pad.right);
+        const relX = e.clientX - rect.left - this.pad.left;
+        const relY = e.clientY - rect.top;
+        if (
+          relX < 0 ||
+          relX > plotW ||
+          relY < this.pad.top ||
+          relY > rect.height - this.pad.bottom
+        ) {
+          if (this.hoverIndex !== null) {
+            this.hoverIndex = null;
+            this.hoverX = null;
+            this.hoverY = null;
+            this.scheduleDraw();
+          }
+          return;
+        }
+        const { start, count } = this.getVisibleRange();
+        const localIdx = Math.max(0, Math.min(count - 1, Math.floor((relX / plotW) * count)));
+        this.hoverIndex = start + localIdx;
+        this.hoverX = e.clientX - rect.left;
+        this.hoverY = relY;
+        this.scheduleDraw();
+      });
+
+      this.canvas.addEventListener("mouseleave", () => {
+        this.hoverIndex = null;
+        this.hoverX = null;
+        this.hoverY = null;
+        this.scheduleDraw();
+      });
+
+      this.canvas.addEventListener("dblclick", () => {
+        this.resetView();
+      });
+    }
+
+    getVisibleRange() {
+      const total = this.candles.length;
+      if (!total) return { start: 0, end: 0, count: 0, total: 0 };
+      const minVisible = Math.min(16, total);
+      const count = Math.max(minVisible, Math.min(this.visibleCount, total));
+      const maxOffset = Math.max(0, total - count);
+      const offset = Math.max(0, Math.min(this.rightOffset, maxOffset));
+      this.visibleCount = count;
+      this.rightOffset = offset;
+      const end = total - offset;
+      const start = Math.max(0, end - count);
+      return { start, end, count: end - start, total };
+    }
+
+    setData({ candles, ticker, orders, activeOrderSymbol, account, config }) {
+      const nextCandles = Array.isArray(candles) ? candles : [];
+      const nextKey = config
+        ? `${config.market || "spot"}:${config.symbol || ""}:${config.timeframe || ""}`
+        : "";
+      const prevLen = this.candles.length;
+      const prevLastTs = prevLen ? Number(this.candles[prevLen - 1].ts) : 0;
+      const newLastTs = nextCandles.length ? Number(nextCandles[nextCandles.length - 1].ts) : 0;
+
+      this.ticker = ticker || {};
+      this.orders = Array.isArray(orders) ? orders : [];
+      this.activeOrderSymbol = activeOrderSymbol || "";
+      this.account = account || {};
+      this.config = config || {};
+
+      if (nextKey !== this.viewKey) {
+        this.viewKey = nextKey;
+        this.candles = nextCandles;
+        this.resetView();
+        return;
+      }
+
+      if (prevLen > 0 && nextCandles.length > 0 && newLastTs > prevLastTs && this.rightOffset > 0) {
+        const added = nextCandles.filter((bar) => Number(bar.ts) > prevLastTs).length;
+        this.rightOffset += added;
+      }
+      this.candles = nextCandles;
+      this.scheduleDraw();
+    }
+
+    updateLiveCandle(candle, ticker, account) {
+      if (ticker) this.ticker = { ...this.ticker, ...ticker };
+      if (account) this.account = account;
+      if (candle && this.candles.length > 0) {
+        const last = this.candles[this.candles.length - 1];
+        if (Number(candle.ts) === Number(last.ts)) {
+          this.candles[this.candles.length - 1] = candle;
+        } else if (Number(candle.ts) > Number(last.ts)) {
+          this.candles.push(candle);
+          if (this.candles.length > this.maxCandles) {
+            this.candles = this.candles.slice(-this.maxCandles);
+          }
+          if (this.rightOffset > 0) {
+            this.rightOffset += 1;
+          }
+        }
+      }
+      this.scheduleDraw();
+    }
+
+    zoomIn() {
+      const total = this.candles.length;
+      if (!total) return;
+      const minVisible = Math.min(16, total);
+      this.visibleCount = Math.max(minVisible, Math.round(this.visibleCount * 0.78));
+      this.scheduleDraw();
+    }
+
+    zoomOut() {
+      const total = this.candles.length;
+      if (!total) return;
+      this.visibleCount = Math.min(total, Math.round(this.visibleCount * 1.28));
+      this.scheduleDraw();
+    }
+
+    resetView() {
+      const total = this.candles.length;
+      this.visibleCount = Math.min(80, Math.max(16, total || 80));
+      this.rightOffset = 0;
+      this.hoverIndex = null;
+      this.hoverX = null;
+      this.hoverY = null;
+      this.scheduleDraw();
+    }
+
+    scheduleDraw() {
+      if (this.redrawPending) return;
+      this.redrawPending = true;
+      requestAnimationFrame(() => {
+        this.redrawPending = false;
+        this.draw();
+      });
+    }
+
+    draw() {
+      if (!this.candles.length) {
+        this.emptyEl.classList.remove("hidden");
+        const { ctx, width, height } = setupCanvas(this.canvas);
+        ctx.clearRect(0, 0, width, height);
+        if (this.onReadout) this.onReadout(null, 0, 0);
+        return;
+      }
+      this.emptyEl.classList.add("hidden");
+
+      const { ctx, width, height } = setupCanvas(this.canvas);
+      ctx.fillStyle = THEME.bg;
+      ctx.fillRect(0, 0, width, height);
+
+      const pad = this.pad;
+      const plotW = Math.max(100, width - pad.left - pad.right);
+      const totalPlotH = Math.max(120, height - pad.top - pad.bottom);
+      const priceH = Math.floor(totalPlotH * 0.78);
+      const volGap = 12;
+      const volTop = pad.top + priceH + volGap;
+      const volH = Math.max(24, height - pad.bottom - volTop);
+
+      const { start, end, count, total } = this.getVisibleRange();
+      const visible = this.candles.slice(start, end);
+      if (!visible.length) return;
+
+      let minP = Infinity;
+      let maxP = -Infinity;
+      let maxVol = 0;
+      for (const c of visible) {
+        if (c.low < minP) minP = c.low;
+        if (c.high > maxP) maxP = c.high;
+        if (c.fast_ema !== null && c.fast_ema !== undefined) {
+          if (c.fast_ema < minP) minP = c.fast_ema;
+          if (c.fast_ema > maxP) maxP = c.fast_ema;
+        }
+        if (c.slow_ema !== null && c.slow_ema !== undefined) {
+          if (c.slow_ema < minP) minP = c.slow_ema;
+          if (c.slow_ema > maxP) maxP = c.slow_ema;
+        }
+        if (Number(c.volume || 0) > maxVol) maxVol = Number(c.volume || 0);
+      }
+
+      const lastBar = this.candles[this.candles.length - 1];
+      const livePrice = Number(this.ticker?.last || lastBar.close || 0);
+      const span = maxP - minP || Math.max(1e-6, maxP * 0.01);
+      minP -= span * 0.07;
+      maxP += span * 0.07;
+
+      const yOf = (p) => pad.top + ((maxP - p) / (maxP - minP)) * priceH;
+      const stepX = plotW / count;
+      const xOf = (localIdx) => pad.left + (localIdx + 0.5) * stepX;
+
+      const showDate = (visible[visible.length - 1].ts - visible[0].ts) > 36 * 3600 * 1000;
+
+      // 网格与价格刻度
+      ctx.font = "11px Consolas, monospace";
+      ctx.lineWidth = 1;
+      const priceRows = 5;
+      for (let r = 0; r <= priceRows; r++) {
+        const val = minP + ((maxP - minP) * r) / priceRows;
+        const y = Math.round(yOf(val)) + 0.5;
+        ctx.strokeStyle = THEME.grid;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(width - pad.right, y);
+        ctx.stroke();
+
+        ctx.fillStyle = THEME.muted;
+        ctx.fillText(fmtPrice(val), width - pad.right + 7, y + 4);
+      }
+
+      // 垂直时间网格与底部时间刻度
+      const tickCount = Math.min(6, Math.max(2, Math.floor(plotW / 115)));
+      let lastLabelRight = -Infinity;
+      for (let t = 0; t < tickCount; t++) {
+        const localIdx = Math.round((t / (tickCount - 1)) * (visible.length - 1));
+        const x = Math.round(xOf(localIdx)) + 0.5;
+        ctx.strokeStyle = THEME.grid;
+        ctx.beginPath();
+        ctx.moveTo(x, pad.top);
+        ctx.lineTo(x, height - pad.bottom);
+        ctx.stroke();
+
+        const label = fmtTimeLabel(visible[localIdx].ts, showDate);
+        const textW = ctx.measureText(label).width;
+        const drawX = Math.max(pad.left, Math.min(width - pad.right - textW, x - textW / 2));
+        if (drawX > lastLabelRight + 10) {
+          ctx.fillStyle = THEME.muted;
+          ctx.fillText(label, drawX, height - 8);
+          lastLabelRight = drawX + textW;
+        }
+      }
+
+      // 主图与成交量分隔线
+      const sepY = pad.top + priceH + Math.floor(volGap / 2) + 0.5;
+      ctx.strokeStyle = THEME.divider;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, sepY);
+      ctx.lineTo(width - pad.right, sepY);
+      ctx.stroke();
+
+      // 价格轴与画布右边缘分隔线
+      const axisX = Math.round(width - pad.right) + 0.5;
+      ctx.strokeStyle = THEME.divider;
+      ctx.beginPath();
+      ctx.moveTo(axisX, 0);
+      ctx.lineTo(axisX, height - pad.bottom);
+      ctx.stroke();
+
+      // 底部成交量柱
+      const bodyW = Math.max(2, Math.min(18, stepX * 0.68));
+      const volBase = volTop + volH;
+      if (maxVol > 0) {
+        for (let i = 0; i < visible.length; i++) {
+          const c = visible[i];
+          const x = xOf(i);
+          const vH = Math.max(1, (Number(c.volume || 0) / maxVol) * volH);
+          ctx.fillStyle = c.close >= c.open ? THEME.upVol : THEME.downVol;
+          ctx.fillRect(x - bodyW / 2, volBase - vH, bodyW, vH);
+        }
+      }
+
+      // 持仓成本与止盈止损参考线
+      const posVal = Number(this.account?.position_value || 0);
+      const entryPrice = Number(this.account?.avg_entry_price || 0);
+      if (posVal >= 5 && entryPrice > 0) {
+        const refLines = [{ price: entryPrice, label: "均价", color: THEME.blue }];
+        const slPct = Number(this.config?.stop_loss_pct || 0);
+        const tpPct = Number(this.config?.take_profit_pct || 0);
+        if (slPct > 0) {
+          refLines.push({ price: entryPrice * (1 - slPct / 100), label: "止损", color: THEME.down });
+        }
+        if (tpPct > 0) {
+          refLines.push({ price: entryPrice * (1 + tpPct / 100), label: "止盈", color: THEME.up });
+        }
+        for (const ref of refLines) {
+          if (ref.price < minP || ref.price > maxP) continue;
+          const ry = Math.round(yOf(ref.price)) + 0.5;
+          ctx.save();
+          ctx.strokeStyle = ref.color;
+          ctx.globalAlpha = 0.6;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(pad.left, ry);
+          ctx.lineTo(width - pad.right, ry);
+          ctx.stroke();
+          ctx.restore();
+          ctx.fillStyle = ref.color;
+          ctx.font = "10px Microsoft YaHei UI, sans-serif";
+          ctx.fillText(ref.label, pad.left + 4, ry - 4);
+        }
+      }
+
+      // 蜡烛图
+      for (let i = 0; i < visible.length; i++) {
+        const c = visible[i];
+        const x = Math.round(xOf(i)) + 0.5;
+        const isUp = c.close >= c.open;
+        const color = isUp ? THEME.up : THEME.down;
+
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, yOf(c.high));
+        ctx.lineTo(x, yOf(c.low));
+        ctx.stroke();
+
+        const yOpen = yOf(c.open);
+        const yClose = yOf(c.close);
+        const top = Math.min(yOpen, yClose);
+        const barH = Math.max(1.5, Math.abs(yClose - yOpen));
+        ctx.fillRect(x - bodyW / 2, top, bodyW, barH);
+      }
+
+      // 双均线
+      const drawEma = (key, color) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < visible.length; i++) {
+          const val = visible[i][key];
+          if (val === null || val === undefined) continue;
+          const x = xOf(i);
+          const y = yOf(val);
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        ctx.stroke();
+      };
+      drawEma("fast_ema", THEME.gold);
+      drawEma("slow_ema", THEME.blue);
+
+      // 成交买卖标记
+      if (this.activeOrderSymbol && this.orders.length) {
+        const barStepMs = visible.length >= 2 ? Math.abs(visible[1].ts - visible[0].ts) : 60000;
+        const minTs = visible[0].ts - barStepMs;
+        const maxTs = visible[visible.length - 1].ts + barStepMs;
+        for (const o of this.orders) {
+          if (o.symbol !== this.activeOrderSymbol) continue;
+          const oms = new Date(o.created_at.replace(" ", "T")).getTime();
+          if (Number.isNaN(oms) || oms < minTs || oms > maxTs) continue;
+          let nearest = 0;
+          let bestDiff = Infinity;
+          for (let i = 0; i < visible.length; i++) {
+            const diff = Math.abs(visible[i].ts - oms);
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              nearest = i;
+            }
+          }
+          const cx = xOf(nearest);
+          const bar = visible[nearest];
+          ctx.beginPath();
+          if (o.side === "BUY") {
+            const tipY = Math.min(pad.top + priceH - 10, yOf(bar.low) + 7);
+            ctx.moveTo(cx, tipY);
+            ctx.lineTo(cx - 5, tipY + 8);
+            ctx.lineTo(cx + 5, tipY + 8);
+            ctx.closePath();
+            ctx.fillStyle = THEME.up;
+          } else {
+            const tipY = Math.max(pad.top + 10, yOf(bar.high) - 7);
+            ctx.moveTo(cx, tipY);
+            ctx.lineTo(cx - 5, tipY - 8);
+            ctx.lineTo(cx + 5, tipY - 8);
+            ctx.closePath();
+            ctx.fillStyle = THEME.down;
+          }
+          ctx.fill();
+          ctx.strokeStyle = THEME.bg;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+
+      // 实时现价水平线与右轴标签
+      if (livePrice >= minP && livePrice <= maxP) {
+        const ly = Math.round(yOf(livePrice)) + 0.5;
+        const liveColor = lastBar.close >= lastBar.open ? THEME.up : THEME.down;
+        ctx.save();
+        ctx.strokeStyle = liveColor;
+        ctx.globalAlpha = 0.7;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(pad.left, ly);
+        ctx.lineTo(width - pad.right, ly);
+        ctx.stroke();
+        ctx.restore();
+        drawAxisTag(ctx, width - pad.right + 1, ly, pad.right - 2, fmtPrice(livePrice), liveColor, "#ffffff");
+      }
+
+      // 悬停十字准星与轴浮标
+      let readoutBar = lastBar;
+      if (
+        this.hoverIndex !== null &&
+        this.hoverIndex >= start &&
+        this.hoverIndex < end &&
+        this.candles[this.hoverIndex]
+      ) {
+        const localIdx = this.hoverIndex - start;
+        readoutBar = this.candles[this.hoverIndex];
+        const hx = Math.round(xOf(localIdx)) + 0.5;
+        const hy =
+          this.hoverY !== null && this.hoverY >= pad.top && this.hoverY <= pad.top + priceH
+            ? Math.round(this.hoverY) + 0.5
+            : Math.round(yOf(readoutBar.close)) + 0.5;
+
+        ctx.save();
+        ctx.strokeStyle = "rgba(228, 232, 241, 0.35)";
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hx, pad.top);
+        ctx.lineTo(hx, height - pad.bottom);
+        ctx.moveTo(pad.left, hy);
+        ctx.lineTo(width - pad.right, hy);
+        ctx.stroke();
+        ctx.restore();
+
+        const cursorPrice = maxP - ((hy - pad.top) / priceH) * (maxP - minP);
+        drawAxisTag(ctx, width - pad.right + 1, hy, pad.right - 2, fmtPrice(cursorPrice), THEME.hover, THEME.ink);
+
+        const timeText = fmtTimeLabel(readoutBar.ts, true);
+        ctx.font = "11px Consolas, monospace";
+        const tw = ctx.measureText(timeText).width + 12;
+        const tx = Math.max(pad.left, Math.min(width - pad.right - tw, hx - tw / 2));
+        ctx.fillStyle = THEME.hover;
+        ctx.fillRect(tx, height - pad.bottom + 2, tw, 18);
+        ctx.fillStyle = THEME.ink;
+        ctx.fillText(timeText, tx + 6, height - pad.bottom + 15);
+      }
+
+      if (this.onReadout) {
+        this.onReadout(readoutBar, total, count);
+      }
+    }
+  }
+
+  function drawLineChart(canvasId, emptyId, points, lineColor) {
+    const canvas = document.getElementById(canvasId);
+    const empty = document.getElementById(emptyId);
+    if (!canvas || !empty) return;
+    if (!points || points.length < 2) {
+      empty.classList.remove("hidden");
+      const { ctx, width, height } = setupCanvas(canvas);
+      ctx.clearRect(0, 0, width, height);
+      return;
+    }
+    empty.classList.add("hidden");
+
+    const { ctx, width, height } = setupCanvas(canvas);
+    ctx.fillStyle = THEME.panel;
+    ctx.fillRect(0, 0, width, height);
+
+    const pad = { top: 16, right: 72, bottom: 26, left: 12 };
+    const plotW = Math.max(100, width - pad.left - pad.right);
+    const plotH = Math.max(80, height - pad.top - pad.bottom);
+
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const p of points) {
+      if (p.value < minV) minV = p.value;
+      if (p.value > maxV) maxV = p.value;
+    }
+    const span = maxV - minV || 1;
+    minV -= span * 0.08;
+    maxV += span * 0.08;
+
+    const yOf = (v) => pad.top + ((maxV - v) / (maxV - minV)) * plotH;
+    const xOf = (i) => pad.left + (i / (points.length - 1)) * plotW;
+
+    ctx.strokeStyle = THEME.grid;
+    ctx.fillStyle = THEME.muted;
+    ctx.font = "11px Consolas, monospace";
+    ctx.lineWidth = 1;
+
+    for (let r = 0; r <= 4; r++) {
+      const val = minV + ((maxV - minV) * r) / 4;
+      const y = Math.round(yOf(val)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(width - pad.right, y);
+      ctx.stroke();
+      ctx.fillText(val.toFixed(2), width - pad.right + 7, y + 4);
+    }
+
+    ctx.fillText(points[0].time, pad.left, height - 7);
+    const lastLabel = points[points.length - 1].time;
+    const lw = ctx.measureText(lastLabel).width;
+    ctx.fillText(lastLabel, Math.max(pad.left, width - pad.right - lw), height - 7);
+
+    // 渐变填充
+    const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+    grad.addColorStop(0, `${lineColor}33`);
+    grad.addColorStop(1, `${lineColor}00`);
+    ctx.beginPath();
+    points.forEach((p, idx) => {
+      const x = xOf(idx);
+      const y = yOf(p.value);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(xOf(points.length - 1), pad.top + plotH);
+    ctx.lineTo(xOf(0), pad.top + plotH);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    points.forEach((p, idx) => {
+      const x = xOf(idx);
+      const y = yOf(p.value);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  window.BotCharts = {
+    KlineChart,
+    drawLineChart,
+    fmtPrice,
+    fmtVol,
+    fmtTimeLabel,
+  };
+})();
