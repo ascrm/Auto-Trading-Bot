@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   flexRender,
   getCoreRowModel,
@@ -11,6 +11,10 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
 import { cn } from "@/utils/cn";
 
+export interface ColumnAlignMeta {
+  align?: "left" | "right" | "center";
+}
+
 export interface VirtualDataTableProps<TData> {
   data: TData[];
   columns: ColumnDef<TData, unknown>[];
@@ -18,6 +22,7 @@ export interface VirtualDataTableProps<TData> {
   heightClassName?: string;
   emptyText?: string;
   selectedRowKey?: string | number | null;
+  resetSortKey?: string | number;
   getRowKey?: (row: TData, index: number) => string | number;
   onRowClick?: (row: TData, index: number) => void;
   className?: string;
@@ -26,16 +31,23 @@ export interface VirtualDataTableProps<TData> {
 export function VirtualDataTable<TData>({
   data,
   columns,
-  estimateSize = 32,
+  estimateSize = 38,
   heightClassName = "h-[420px]",
   emptyText = "暂无数据",
   selectedRowKey = null,
+  resetSortKey,
   getRowKey,
   onRowClick,
   className,
 }: VirtualDataTableProps<TData>) {
   const [sorting, setSorting] = useState<SortingState>([]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (resetSortKey !== undefined) {
+      setSorting([]);
+    }
+  }, [resetSortKey]);
 
   const table = useReactTable({
     data,
@@ -73,21 +85,22 @@ export function VirtualDataTable<TData>({
   return (
     <div
       className={cn(
-        "relative flex flex-col overflow-hidden rounded border border-line bg-panel",
+        "relative flex min-h-0 flex-col overflow-hidden rounded border border-line bg-panel",
         className
       )}
     >
       <div
         ref={scrollRef}
-        className={cn("w-full overflow-auto", heightClassName)}
+        className={cn("min-h-0 w-full flex-1 overflow-auto", heightClassName)}
       >
-        <table className="w-full min-w-max border-collapse text-left text-xs">
-          <thead className="sticky top-0 z-10 bg-elevated text-[11px] text-muted shadow-[0_1px_0_0_#242B35]">
+        <table className="w-full min-w-max border-collapse text-left text-[13px]">
+          <thead className="sticky top-0 z-10 bg-elevated text-xs text-muted shadow-[0_1px_0_0_#242B35]">
             {headerGroups.map((headerGroup) => (
               <tr key={headerGroup.id}>
                 {headerGroup.headers.map((header) => {
                   const canSort = header.column.getCanSort();
                   const sortDir = header.column.getIsSorted();
+                  const align = (header.column.columnDef.meta as ColumnAlignMeta | undefined)?.align;
                   return (
                     <th
                       key={header.id}
@@ -95,7 +108,9 @@ export function VirtualDataTable<TData>({
                         width: header.getSize() !== 150 ? header.getSize() : undefined,
                       }}
                       className={cn(
-                        "select-none whitespace-nowrap px-2.5 py-2 font-medium",
+                        "select-none whitespace-nowrap px-3 py-2.5 font-medium",
+                        align === "right" && "text-right",
+                        align === "center" && "text-center",
                         canSort && "cursor-pointer hover:text-ink"
                       )}
                       onClick={
@@ -104,7 +119,13 @@ export function VirtualDataTable<TData>({
                           : undefined
                       }
                     >
-                      <div className="inline-flex items-center gap-1">
+                      <div
+                        className={cn(
+                          "inline-flex items-center gap-1",
+                          align === "right" && "w-full justify-end",
+                          align === "center" && "w-full justify-center"
+                        )}
+                      >
                         {header.isPlaceholder
                           ? null
                           : flexRender(
@@ -132,7 +153,7 @@ export function VirtualDataTable<TData>({
               <tr>
                 <td
                   colSpan={colCount}
-                  className="py-12 text-center text-xs text-muted"
+                  className="py-12 text-center text-sm text-muted"
                 >
                   {emptyText}
                 </td>
@@ -172,17 +193,24 @@ export function VirtualDataTable<TData>({
                           : "hover:bg-hover/70"
                       )}
                     >
-                      {row.getVisibleCells().map((cell) => (
-                        <td
-                          key={cell.id}
-                          className="whitespace-nowrap px-2.5 py-1.5"
-                        >
-                          {flexRender(
-                            cell.column.columnDef.cell,
-                            cell.getContext()
-                          )}
-                        </td>
-                      ))}
+                      {row.getVisibleCells().map((cell) => {
+                        const align = (cell.column.columnDef.meta as ColumnAlignMeta | undefined)?.align;
+                        return (
+                          <td
+                            key={cell.id}
+                            className={cn(
+                              "whitespace-nowrap px-3 py-2",
+                              align === "right" && "text-right",
+                              align === "center" && "text-center"
+                            )}
+                          >
+                            {flexRender(
+                              cell.column.columnDef.cell,
+                              cell.getContext()
+                            )}
+                          </td>
+                        );
+                      })}
                     </tr>
                   );
                 })}

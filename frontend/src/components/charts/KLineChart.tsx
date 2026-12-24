@@ -26,6 +26,7 @@ import {
   calcSMA,
   toUtcSec,
 } from "@/utils/indicators";
+import { formatPrice, formatVolume } from "@/utils/format";
 
 export interface ChartPriceLine {
   price: number;
@@ -48,7 +49,7 @@ export interface KLineIndicatorsState {
 export interface KLineChartHandle {
   chart: IChartApi;
   candleSeries: ISeriesApi<"Candlestick">;
-  focusRange: (fromTsMs: number, toTsMs: number) => void;
+  focusRange: (fromTsMs: number, toTsMs: number, intervalMs?: number) => void;
 }
 
 interface KLineChartProps {
@@ -73,12 +74,28 @@ export function KLineChart({
   onChartReady,
 }: KLineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const legendRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const markerApiRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const indicatorSeriesRef = useRef<Array<ISeriesApi<"Line"> | ISeriesApi<"Histogram">>>([]);
+  const macdSeriesRef = useRef<Array<ISeriesApi<"Line"> | ISeriesApi<"Histogram">>>([]);
   const activePriceLinesRef = useRef<IPriceLine[]>([]);
+  const barsBySecRef = useRef<Map<number, KLineBar>>(new Map());
+  const latestBarRef = useRef<KLineBar | null>(null);
+  const lastFitTargetRef = useRef<string>("");
+
+  const renderLegend = (bar: KLineBar | null) => {
+    const node = legendRef.current;
+    if (!node) return;
+    if (!bar) {
+      node.textContent = `${symbol.replace("/", "").toUpperCase()} · ${interval}  O --  H --  L --  C --  V --`;
+      return;
+    }
+    const symLabel = symbol.replace("/", "").toUpperCase();
+    node.textContent = `${symLabel} · ${interval}  O ${formatPrice(bar.open)}  H ${formatPrice(bar.high)}  L ${formatPrice(bar.low)}  C ${formatPrice(bar.close)}  V ${formatVolume(bar.volume)}`;
+  };
 
   // 初始化图表实例与 ResizeObserver，卸载时彻底销毁防内存泄漏
   useEffect(() => {
@@ -86,11 +103,17 @@ export function KLineChart({
     if (!el) return;
 
     const chart = createChart(el, {
+      autoSize: true,
       layout: {
         background: { type: ColorType.Solid, color: "#0B0E11" },
         textColor: "#848E9C",
-        fontSize: 11,
+        fontSize: 12,
         fontFamily: '"JetBrains Mono", "Consolas", monospace',
+        panes: {
+          enableResize: true,
+          separatorColor: "#242B35",
+          separatorHoverColor: "rgba(41, 98, 255, 0.35)",
+        },
       },
       grid: {
         vertLines: { color: "#1A2029" },
@@ -103,7 +126,7 @@ export function KLineChart({
       },
       rightPriceScale: {
         borderColor: "#242B35",
-        scaleMargins: { top: 0.08, bottom: 0.24 },
+        scaleMargins: { top: 0.08, bottom: 0.22 },
       },
       timeScale: {
         borderColor: "#242B35",
@@ -126,9 +149,11 @@ export function KLineChart({
     const volSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: "volume" },
       priceScaleId: "vol",
+      priceLineVisible: false,
+      lastValueVisible: false,
     });
     chart.priceScale("vol").applyOptions({
-      scaleMargins: { top: 0.78, bottom: 0.0 },
+      scaleMargins: { top: 0.8, bottom: 0.0 },
     });
 
     const markerApi = createSeriesMarkers(candleSeries, []);
@@ -141,8 +166,8 @@ export function KLineChart({
     const handle: KLineChartHandle = {
       chart,
       candleSeries,
-      focusRange: (fromTsMs: number, toTsMs: number) => {
-        const pad = Math.max(3600_000 * 6, (toTsMs - fromTsMs) * 2);
+      focusRange: (fromTsMs: number, toTsMs: number, intervalMs?: number) => {
+        const pad = Math.max((intervalMs ?? 3_600_000) * 18, (toTsMs - fromTsMs) * 2);
         chart.timeScale().setVisibleRange({
           from: toUtcSec(fromTsMs - pad),
           to: toUtcSec(toTsMs + pad),
@@ -151,20 +176,26 @@ export function KLineChart({
     };
     onChartReady?.(handle);
 
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const { width, height } = entry.contentRect;
-        if (width > 0 && height > 0) {
-          chart.applyOptions({ width: Math.floor(width), height: Math.floor(height) });
-        }
+    chart.subscribeCrosshairMove((param) => {
+      if (!param.time) {
+        renderLegend(latestBarRef.current);
+        return;
+      }
+      const hovered = barsBySecRef.current.get(Number(param.time));
+      renderLegend(hovered ?? latestBarRef.current);
+    });
+
+    const rafId = window.requestAnimationFrame(() => {
+      if (!chart.autoSizeActive() && el.clientWidth > 0 && el.clientHeight > 0) {
+        chart.resize(Math.floor(el.clientWidth), Math.floor(el.clientHeight));
       }
     });
-    observer.observe(el);
 
     return () => {
+      window.cancelAnimationFrame(rafId);
       onChartReady?.(null);
-      observer.disconnect();
       indicatorSeriesRef.current = [];
+      macdSeriesRef.current = [];
       activePriceLinesRef.current = [];
       markerApiRef.current = null;
       candleSeriesRef.current = null;
@@ -183,13 +214,21 @@ export function KLineChart({
     const volSeries = volSeriesRef.current;
     if (!chart || !candleSeries || !volSeries) return;
 
-    const candleData = bars.map((b) => ({
-      time: toUtcSec(b.ts),
-      open: b.open,
-      high: b.high,
-      low: b.low,
-      close: b.close,
-    }));
+    const nextMap = new Map<number, KLineBar>();
+    const candleData = bars.map((b) => {
+      const t = toUtcSec(b.ts);
+      nextMap.set(t, b);
+      return {
+        time: t,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+      };
+    });
+    barsBySecRef.current = nextMap;
+    latestBarRef.current = bars.length > 0 ? bars[bars.length - 1] : null;
+    renderLegend(latestBarRef.current);
     candleSeries.setData(candleData);
 
     if (indicators.volume) {
@@ -201,11 +240,13 @@ export function KLineChart({
         }))
       );
       volSeries.applyOptions({ visible: true });
+      chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.08, bottom: 0.22 } });
     } else {
       volSeries.applyOptions({ visible: false });
+      chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.08, bottom: 0.08 } });
     }
 
-    // 清理旧指标序列
+    // 清理旧主图叠加指标序列
     for (const old of indicatorSeriesRef.current) {
       try {
         chart.removeSeries(old);
@@ -214,6 +255,16 @@ export function KLineChart({
       }
     }
     indicatorSeriesRef.current = [];
+
+    // 清理旧副图 MACD 序列
+    for (const old of macdSeriesRef.current) {
+      try {
+        chart.removeSeries(old);
+      } catch {
+        // 忽略已移除序列
+      }
+    }
+    macdSeriesRef.current = [];
 
     const addLine = (data: Array<{ time: UTCTimestamp; value: number }>, color: string, lineWidth: 1 | 2 = 1, style: LineStyle = LineStyle.Solid) => {
       if (!data.length) return;
@@ -248,27 +299,48 @@ export function KLineChart({
       addLine(dc.high, "#0ECB81", 1, LineStyle.Dotted);
       addLine(dc.low, "#F6465D", 1, LineStyle.Dotted);
     }
+
+    // MACD 使用 Lightweight Charts v5 独立副图 Pane，杜绝与成交量柱挤压
     if (indicators.macd) {
       const macd = calcMACD(bars);
-      chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.06, bottom: 0.34 } });
-      chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.68, bottom: 0.2 } });
-      const histS = chart.addSeries(HistogramSeries, { priceScaleId: "macd", priceLineVisible: false, lastValueVisible: false });
+      const histS = chart.addSeries(
+        HistogramSeries,
+        { priceLineVisible: false, lastValueVisible: false },
+        1
+      );
       histS.setData(macd.hist);
-      const difS = chart.addSeries(LineSeries, { color: "#F0B90B", lineWidth: 1, priceScaleId: "macd", priceLineVisible: false, lastValueVisible: false });
+      const difS = chart.addSeries(
+        LineSeries,
+        { color: "#F0B90B", lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+        1
+      );
       difS.setData(macd.dif);
-      const deaS = chart.addSeries(LineSeries, { color: "#2962FF", lineWidth: 1, priceScaleId: "macd", priceLineVisible: false, lastValueVisible: false });
+      const deaS = chart.addSeries(
+        LineSeries,
+        { color: "#2962FF", lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+        1
+      );
       deaS.setData(macd.dea);
-      chart.priceScale("macd").applyOptions({ scaleMargins: { top: 0.82, bottom: 0.02 } });
-      indicatorSeriesRef.current.push(histS, difS, deaS);
-    } else {
-      chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.08, bottom: 0.24 } });
-      chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.78, bottom: 0.0 } });
+      macdSeriesRef.current.push(histS, difS, deaS);
+      const panes = chart.panes();
+      panes[0]?.setStretchFactor(0.74);
+      panes[1]?.setStretchFactor(0.26);
+    } else if (chart.panes().length > 1) {
+      try {
+        chart.removePane(1);
+      } catch {
+        // 忽略空副图清理异常
+      }
     }
 
-    if (bars.length > 0) {
+    // 仅在切换标的/周期或首次加载数据时重置缩放，开关指标保留当前视角
+    const fitKey = `${symbol.replace("/", "").toUpperCase()}:${interval}`;
+    if (bars.length > 0 && lastFitTargetRef.current !== fitKey) {
+      lastFitTargetRef.current = fitKey;
       chart.timeScale().fitContent();
     }
-  }, [bars, indicators.ma, indicators.ema200, indicators.boll, indicators.dc20, indicators.volume, indicators.macd]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bars, symbol, interval, indicators.ma, indicators.ema200, indicators.boll, indicators.dc20, indicators.volume, indicators.macd]);
 
   // 买卖信号打标
   useEffect(() => {
@@ -345,6 +417,9 @@ export function KLineChart({
       const volSeries = volSeriesRef.current;
       if (!candleSeries) return;
       const t = toUtcSec(evt.bar.ts);
+      barsBySecRef.current.set(t, evt.bar);
+      latestBarRef.current = evt.bar;
+      renderLegend(evt.bar);
       candleSeries.update({
         time: t,
         open: evt.bar.open,
@@ -360,7 +435,16 @@ export function KLineChart({
         });
       }
     });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, symbol, interval, indicators.volume]);
 
-  return <div ref={containerRef} className="h-full w-full min-h-[180px]" />;
+  return (
+    <div className="relative h-full w-full min-h-[180px] overflow-hidden">
+      <div
+        ref={legendRef}
+        className="pointer-events-none absolute left-2.5 top-2 z-10 rounded bg-canvas/75 px-2 py-1 font-mono text-xs tabular-nums text-muted backdrop-blur-[2px]"
+      />
+      <div ref={containerRef} className="h-full w-full" />
+    </div>
+  );
 }

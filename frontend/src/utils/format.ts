@@ -92,6 +92,52 @@ export function normalizeBinanceSymbol(raw: string): string {
   return String(raw || "").replace("/", "").toUpperCase();
 }
 
+export function formatStrategyName(strategy: string | null | undefined): string {
+  switch (strategy) {
+    case "s1_donchian":
+      return "策略一 · 唐奇安";
+    case "s2a_squeeze_long":
+      return "策略二 2A · 轧空多";
+    case "s2b_exhaustion_short":
+      return "策略二 2B · 撤退空";
+    case "s2_oi_funding":
+      return "策略二 · OI异动";
+    case "manual":
+      return "手动交易";
+    default:
+      return strategy || "手动交易";
+  }
+}
+
+export function formatOrderSide(side: string | null | undefined): {
+  label: string;
+  variant: "up" | "down" | "muted" | "warn";
+} {
+  switch ((side || "").toUpperCase()) {
+    case "OPEN_LONG":
+      return { label: "开多", variant: "up" };
+    case "LONG":
+      return { label: "多单", variant: "up" };
+    case "BUY":
+      return { label: "买入", variant: "up" };
+    case "OPEN_SHORT":
+      return { label: "开空", variant: "down" };
+    case "SHORT":
+      return { label: "空单", variant: "down" };
+    case "SELL":
+      return { label: "卖出", variant: "down" };
+    case "CLOSE_LONG":
+      return { label: "平多", variant: "muted" };
+    case "CLOSE_SHORT":
+      return { label: "平空", variant: "muted" };
+    case "PARTIAL_LONG":
+    case "PARTIAL_SHORT":
+      return { label: "分批平仓", variant: "warn" };
+    default:
+      return { label: side || "--", variant: "muted" };
+  }
+}
+
 export function exportToCsv(filename: string, headers: string[], rows: Array<Array<string | number>>): void {
   const escapeCell = (cell: string | number) => {
     const str = String(cell ?? "");

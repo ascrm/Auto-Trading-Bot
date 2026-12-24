@@ -22,12 +22,13 @@ interface MarketState {
   setInterval: (interval: KLineInterval) => void;
   setWatchlist: (items: WatchlistItem[]) => void;
   upsertTickers: (batch: Record<string, TickerData>) => void;
+  clearTickers: () => void;
   setWsStatus: (status: WsConnectionStatus, latencyMs?: number | null) => void;
   markMessageReceived: (ts?: number) => void;
   setHealth: (health: HealthResponse | null) => void;
 }
 
-const DEFAULT_WATCHLIST: WatchlistItem[] = [
+export const DEFAULT_WATCHLIST: WatchlistItem[] = [
   { symbol: "BTCUSDT", market: "futures", label: "BTC 永续" },
   { symbol: "ETHUSDT", market: "futures", label: "ETH 永续" },
   { symbol: "SOLUSDT", market: "futures", label: "SOL 永续" },
@@ -55,6 +56,7 @@ export const useMarketStore = create<MarketState>()((set) => ({
     set((state) => ({
       tickers: { ...state.tickers, ...batch },
     })),
+  clearTickers: () => set({ tickers: {} }),
   setWsStatus: (wsStatus, latencyMs) =>
     set((state) => ({
       wsStatus,

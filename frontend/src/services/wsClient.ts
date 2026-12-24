@@ -18,6 +18,7 @@ class TradingWsClient {
   private backoffMs = 1000;
   private intentionallyClosed = false;
   private isMock = false;
+  private lastMessageTs = 0;
   private onReconnectCallback: (() => void) | null = null;
 
   // 高频数据内存缓冲，100ms 批量提交 Zustand
@@ -125,7 +126,7 @@ class TradingWsClient {
       const wasReconnect = this.backoffMs > 1000;
       this.backoffMs = 1000;
       useMarketStore.getState().setWsStatus("CONNECTED");
-      useMarketStore.getState().markMessageReceived();
+      this.lastMessageTs = Date.now();
 
       if (this.channels.size > 0) {
         this.send({ type: "SUBSCRIBE", channels: Array.from(this.channels) });
@@ -138,7 +139,7 @@ class TradingWsClient {
     };
 
     ws.onmessage = (evt: MessageEvent<string>) => {
-      useMarketStore.getState().markMessageReceived();
+      this.lastMessageTs = Date.now();
       let msg: WsServerMessage;
       try {
         msg = JSON.parse(evt.data) as WsServerMessage;
@@ -188,8 +189,8 @@ class TradingWsClient {
     this.staleTimer = window.setInterval(() => {
       if (this.isMock || this.intentionallyClosed) return;
       const market = useMarketStore.getState();
-      if (market.wsStatus === "CONNECTED" && market.lastMessageTs > 0) {
-        if (Date.now() - market.lastMessageTs > 6000) {
+      if (market.wsStatus === "CONNECTED" && this.lastMessageTs > 0) {
+        if (Date.now() - this.lastMessageTs > 6000) {
           market.setWsStatus("STALE");
         }
       }

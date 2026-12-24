@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { AlertTriangle, PauseCircle, RefreshCw, Search, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
@@ -8,6 +9,7 @@ import { KillSwitchModal } from "@/components/layout/KillSwitchModal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { eventBus } from "@/services/eventBus";
+import { switchMockMode } from "@/services/switchMockMode";
 import { wsClient } from "@/services/wsClient";
 import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
@@ -31,9 +33,10 @@ const INTERVAL_KEYS: Record<string, KLineInterval> = {
 };
 
 export function AppShell() {
+  const queryClient = useQueryClient();
   const location = useLocation();
   const mockMode = useSystemStore((s) => s.mockMode);
-  const setMockMode = useSystemStore((s) => s.setMockMode);
+  const setMockDisconnectMode = useSystemStore((s) => s.setMockDisconnectMode);
   const setCommandOpen = useSystemStore((s) => s.setCommandMenuOpen);
   const setKillOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
 
@@ -125,19 +128,19 @@ export function AppShell() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink">
-      <header className="flex h-11 shrink-0 items-center justify-between border-b border-line bg-panel px-3">
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-line bg-panel px-4">
         <div className="flex items-center gap-4 min-w-0">
           <div className="flex items-center gap-2 shrink-0">
             <span className="h-2.5 w-2.5 rounded-sm bg-accent" />
-            <span className="text-[13px] font-semibold tracking-tight">QuantTerminal</span>
+            <span className="text-sm font-semibold tracking-tight">QuantTerminal</span>
           </div>
-          <nav className="flex items-center gap-1 h-11">
+          <nav className="flex items-center gap-1 h-12">
             {NAV_ITEMS.map((item) => (
               <NavLink
                 key={item.to}
                 to={item.to}
                 className={({ isActive }) =>
-                  `flex h-11 items-center border-b-2 px-3 text-xs font-medium transition-colors ${
+                  `flex h-12 items-center border-b-2 px-3.5 text-sm font-medium transition-colors ${
                     isActive
                       ? "border-accent text-ink"
                       : "border-transparent text-muted hover:text-ink"
@@ -154,11 +157,11 @@ export function AppShell() {
           <button
             type="button"
             onClick={() => setCommandOpen(true)}
-            className="flex h-7 items-center gap-2 rounded border border-line bg-canvas px-2.5 text-xs text-muted hover:bg-hover hover:text-ink"
+            className="flex h-8 items-center gap-2 rounded border border-line bg-canvas px-3 text-xs text-muted hover:bg-hover hover:text-ink"
           >
-            <Search className="h-3 w-3" />
+            <Search className="h-3.5 w-3.5" />
             <span className="font-mono text-ink">{activeSymbol}</span>
-            <kbd className="rounded border border-line bg-panel px-1 py-0.5 text-[10px] font-mono">
+            <kbd className="rounded border border-line bg-panel px-1.5 py-0.5 text-[11px] font-mono">
               Ctrl K
             </kbd>
           </button>
@@ -174,19 +177,20 @@ export function AppShell() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <div className="flex items-center gap-1.5 rounded-full border border-line bg-canvas px-2.5 py-1 text-[11px] font-mono tabular-nums">
-            <span className={`h-1.5 w-1.5 rounded-full ${wsDotClass}`} />
+          <div className="flex items-center gap-1.5 rounded-full border border-line bg-canvas px-3 py-1 text-xs font-mono tabular-nums">
+            <span className={`h-2 w-2 rounded-full ${wsDotClass}`} />
             <span className={isDegraded ? "text-warn" : "text-ink"}>{wsText}</span>
           </div>
           <Button
             variant="ghost"
             size="sm"
+            disabled={isDegraded}
             onClick={() => {
               void controlStrategy({ action: "PAUSE" })
                 .then(() => toast.info("已暂停全部策略"))
                 .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "操作失败"));
             }}
-            title="暂停全部自动策略"
+            title={isDegraded ? "WebSocket 已断开，暂不可发送策略控制指令" : "暂停全部自动策略"}
           >
             <PauseCircle className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">暂停策略</span>
@@ -203,32 +207,46 @@ export function AppShell() {
         </div>
       </header>
 
-      {isDegraded && !mockMode ? (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-warn/40 bg-warn/10 px-4 py-1.5 text-xs text-warn">
+      {isDegraded ? (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-warn/40 bg-warn/10 px-4 py-2 text-sm text-warn">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>
               {wsStatus === "STALE"
-                ? "行情推送已超时，已自动锁定盘面下单按钮防止盲下。"
-                : "与后端 WebSocket 网关断开连接，已锁定下单按钮并正在自动重连..."}
+                ? "行情推送已超时，已自动锁定开仓与策略启动防止盲下。"
+                : "与后端 WebSocket 网关断开连接，已锁定开仓并正在自动重连…"}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <Button variant="warn" size="xs" onClick={() => wsClient.reconnectNow()}>
-              <RefreshCw className="h-3 w-3" /> 立即重连
-            </Button>
-            <Button
-              variant="outline"
-              size="xs"
-              className="border-warn/40 text-warn hover:bg-warn/15"
-              onClick={() => {
-                setMockMode(true);
-                wsClient.reconnectNow();
-                toast.info("已切至本地 Mock 模式，可独立预览全部功能");
-              }}
-            >
-              切换 Mock 演示
-            </Button>
+            {mockMode ? (
+              <Button
+                variant="warn"
+                size="xs"
+                onClick={() => {
+                  setMockDisconnectMode("ONLINE");
+                  toast.success("已恢复 Mock 模拟在线");
+                }}
+              >
+                <RefreshCw className="h-3 w-3" /> 恢复模拟在线
+              </Button>
+            ) : (
+              <>
+                <Button variant="warn" size="xs" onClick={() => wsClient.reconnectNow()}>
+                  <RefreshCw className="h-3 w-3" /> 立即重连
+                </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  className="border-warn/40 text-warn hover:bg-warn/15"
+                  onClick={() => {
+                    switchMockMode(true, queryClient);
+                    toast.info("已切至本地 Mock 模式，可独立预览全部功能");
+                  }}
+                >
+                  切换 Mock 演示
+                </Button>
+              </>
+            )}
           </div>
         </div>
       ) : null}

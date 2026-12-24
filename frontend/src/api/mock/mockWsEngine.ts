@@ -1,6 +1,7 @@
 import { createMockSnapshot, createMockTicker, generateMockKLines, INTERVAL_MS_MAP } from "./mockData";
 import { eventBus } from "@/services/eventBus";
 import { useMarketStore } from "@/stores/useMarketStore";
+import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import type { KLineBar, KLineInterval } from "@/types/market";
 import type { StrategyLogLevel } from "@/types/trading";
@@ -20,9 +21,21 @@ export class MockWsEngine {
 
   start(): void {
     if (this.timer !== null) return;
+    this.barCache.clear();
     const market = useMarketStore.getState();
     const trading = useTradingStore.getState();
-    trading.applySnapshot(createMockSnapshot());
+    const snap = createMockSnapshot();
+    market.clearTickers();
+    market.setWatchlist(snap.watchlist);
+    trading.applySnapshot(snap);
+
+    const initialBatch: Record<string, ReturnType<typeof createMockTicker>> = {};
+    for (const item of snap.watchlist) {
+      const sym = item.symbol.replace("/", "").toUpperCase();
+      initialBatch[sym] = createMockTicker(sym);
+    }
+    market.upsertTickers(initialBatch);
+
     market.setWsStatus("CONNECTED", 18);
     market.markMessageReceived();
 
@@ -50,8 +63,18 @@ export class MockWsEngine {
   }
 
   private step(): void {
-    this.tickCount += 1;
+    const disconnectMode = useSystemStore.getState().mockDisconnectMode;
     const market = useMarketStore.getState();
+    if (disconnectMode === "DISCONNECTED") {
+      market.setWsStatus("DISCONNECTED", null);
+      return;
+    }
+    if (disconnectMode === "STALE") {
+      market.setWsStatus("STALE", null);
+      return;
+    }
+
+    this.tickCount += 1;
     const trading = useTradingStore.getState();
     const now = Date.now();
     market.markMessageReceived(now);

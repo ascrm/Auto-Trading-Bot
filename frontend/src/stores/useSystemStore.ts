@@ -2,8 +2,11 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { RiskAlertItem } from "@/types/trading";
 
+export type MockDisconnectMode = "ONLINE" | "DISCONNECTED" | "STALE";
+
 interface SystemState {
   mockMode: boolean;
+  mockDisconnectMode: MockDisconnectMode;
   restBaseUrl: string;
   wsUrl: string;
   soundEnabled: boolean;
@@ -12,6 +15,7 @@ interface SystemState {
   killSwitchModalOpen: boolean;
   lastRiskAlert: RiskAlertItem | null;
   setMockMode: (enabled: boolean) => void;
+  setMockDisconnectMode: (mode: MockDisconnectMode) => void;
   setEndpoints: (restBaseUrl: string, wsUrl: string) => void;
   setSoundEnabled: (enabled: boolean) => void;
   setFatFingerUsd: (value: number) => void;
@@ -29,6 +33,7 @@ export const useSystemStore = create<SystemState>()(
   persist(
     (set) => ({
       mockMode: false,
+      mockDisconnectMode: "ONLINE",
       restBaseUrl: "",
       wsUrl: defaultWsUrl,
       soundEnabled: false,
@@ -37,6 +42,7 @@ export const useSystemStore = create<SystemState>()(
       killSwitchModalOpen: false,
       lastRiskAlert: null,
       setMockMode: (mockMode) => set({ mockMode }),
+      setMockDisconnectMode: (mockDisconnectMode) => set({ mockDisconnectMode }),
       setEndpoints: (restBaseUrl, wsUrl) => set({ restBaseUrl, wsUrl }),
       setSoundEnabled: (soundEnabled) => set({ soundEnabled }),
       setFatFingerUsd: (fatFingerUsd) => set({ fatFingerUsd }),

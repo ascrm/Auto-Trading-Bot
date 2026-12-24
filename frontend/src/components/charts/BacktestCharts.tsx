@@ -46,7 +46,7 @@ export function BacktestCharts({
     const baseText = {
       color: "#848E9C",
       fontFamily: '"JetBrains Mono", "Consolas", monospace',
-      fontSize: 11,
+      fontSize: 12,
     };
 
     if (tab === "monthly") {
@@ -57,7 +57,7 @@ export function BacktestCharts({
             text: "暂无月度收益数据",
             left: "center",
             top: "middle",
-            textStyle: { color: "#848E9C", fontSize: 12, fontWeight: "normal" },
+            textStyle: { color: "#848E9C", fontSize: 14, fontWeight: "normal" },
           },
         });
         return;
@@ -88,7 +88,7 @@ export function BacktestCharts({
             position: "top",
             backgroundColor: "#1C222B",
             borderColor: "#242B35",
-            textStyle: { color: "#EAECEF", fontSize: 11 },
+            textStyle: { color: "#EAECEF", fontSize: 12 },
             formatter: (params: { value?: [number, number, number] }) => {
               const v = params.value;
               if (!v) return "";
@@ -96,13 +96,9 @@ export function BacktestCharts({
               return `${label}<br/>月收益率: <b>${v[2] >= 0 ? "+" : ""}${v[2].toFixed(2)}%</b>`;
             },
           },
-          grid: { left: 56, right: 20, top: 20, bottom: 48 },
+          grid: { left: 56, right: 20, top: 36, bottom: 66 },
           xAxis: {
             type: "category",
-            name: "月份",
-            nameLocation: "middle",
-            nameGap: 26,
-            nameTextStyle: baseText,
             data: months.map((m) => `${m}月`),
             axisLabel: baseText,
             axisLine: { lineStyle: { color: "#242B35" } },
@@ -122,10 +118,11 @@ export function BacktestCharts({
             calculable: false,
             orient: "horizontal",
             left: "center",
-            bottom: 0,
+            bottom: 6,
+            text: [`+${Math.ceil(absMax)}%`, `-${Math.ceil(absMax)}%`],
             itemWidth: 10,
             itemHeight: 140,
-            textStyle: { color: "#848E9C", fontSize: 10 },
+            textStyle: { color: "#848E9C", fontSize: 11 },
             inRange: {
               color: ["#F6465D", "#3B1D24", "#1C222B", "#0E3325", "#0ECB81"],
             },
@@ -138,7 +135,7 @@ export function BacktestCharts({
               label: {
                 show: true,
                 color: "#EAECEF",
-                fontSize: 10,
+                fontSize: 11,
                 formatter: (p: { value?: [number, number, number] }) => {
                   const v = p.value?.[2];
                   if (v === undefined) return "";
@@ -162,7 +159,7 @@ export function BacktestCharts({
             text: "暂无单笔盈亏分布数据",
             left: "center",
             top: "middle",
-            textStyle: { color: "#848E9C", fontSize: 12, fontWeight: "normal" },
+            textStyle: { color: "#848E9C", fontSize: 14, fontWeight: "normal" },
           },
         });
         return;
@@ -176,14 +173,14 @@ export function BacktestCharts({
             axisPointer: { type: "shadow" },
             backgroundColor: "#1C222B",
             borderColor: "#242B35",
-            textStyle: { color: "#EAECEF", fontSize: 11 },
+            textStyle: { color: "#EAECEF", fontSize: 12 },
             formatter: (params: Array<{ name?: string; value?: number }>) => {
               const first = params[0];
               if (!first) return "";
               return `盈亏区间: ${first.name} USDT<br/>交易笔数: <b>${first.value ?? 0}</b>`;
             },
           },
-          grid: { left: 52, right: 20, top: 24, bottom: 52 },
+          grid: { left: 54, right: 20, top: 36, bottom: 54 },
           xAxis: {
             type: "category",
             name: "单笔盈亏区间 (USDT)",
@@ -231,7 +228,7 @@ export function BacktestCharts({
           text: "暂无持仓时长散点数据",
           left: "center",
           top: "middle",
-          textStyle: { color: "#848E9C", fontSize: 12, fontWeight: "normal" },
+          textStyle: { color: "#848E9C", fontSize: 14, fontWeight: "normal" },
         },
       });
       return;
@@ -244,14 +241,14 @@ export function BacktestCharts({
           trigger: "item",
           backgroundColor: "#1C222B",
           borderColor: "#242B35",
-          textStyle: { color: "#EAECEF", fontSize: 11 },
+          textStyle: { color: "#EAECEF", fontSize: 12 },
           formatter: (p: { value?: [number, number, string] }) => {
             const v = p.value;
             if (!v) return "";
             return `方向: ${v[2]}<br/>持仓时长: ${v[0].toFixed(2)} 小时<br/>净盈亏: <b>${v[1] >= 0 ? "+" : ""}${v[1].toFixed(2)} USDT</b>`;
           },
         },
-        grid: { left: 60, right: 24, top: 24, bottom: 48 },
+        grid: { left: 64, right: 24, top: 36, bottom: 50 },
         xAxis: {
           type: "value",
           name: "持仓时长 (小时)",
@@ -295,7 +292,7 @@ export function BacktestCharts({
             <TabsTrigger value="holding">持仓时长 vs 盈亏</TabsTrigger>
           </TabsList>
         </Tabs>
-        <span className="text-[11px] text-muted">
+        <span className="text-xs text-muted">
           {tab === "monthly" ? "单位: %" : tab === "pnl" ? "单位: USDT / 笔" : "横轴: 小时 · 纵轴: USDT"}
         </span>
       </div>

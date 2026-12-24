@@ -1,4 +1,5 @@
 import { Command } from "cmdk";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import {
   Activity,
@@ -12,16 +13,16 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { controlStrategy } from "@/api/endpoints";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { wsClient } from "@/services/wsClient";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { switchMockMode } from "@/services/switchMockMode";
 import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 
 export function CommandMenu() {
+  const queryClient = useQueryClient();
   const open = useSystemStore((s) => s.commandMenuOpen);
   const setOpen = useSystemStore((s) => s.setCommandMenuOpen);
   const mockMode = useSystemStore((s) => s.mockMode);
-  const setMockMode = useSystemStore((s) => s.setMockMode);
   const setKillOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
   const watchlist = useMarketStore((s) => s.watchlist);
   const setActiveInstrument = useMarketStore((s) => s.setActiveInstrument);
@@ -34,20 +35,23 @@ export function CommandMenu() {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="p-0 overflow-hidden w-[min(92vw,480px)]">
+      <DialogContent className="p-0 overflow-hidden w-[min(92vw,520px)]">
         <DialogTitle className="sr-only">全局命令面板</DialogTitle>
+        <DialogDescription className="sr-only">
+          搜索交易对、跳转页面或执行快捷指令
+        </DialogDescription>
         <Command className="bg-panel text-ink">
-          <div className="flex items-center gap-2 border-b border-line px-3">
+          <div className="flex items-center gap-2 border-b border-line px-3 pr-10">
             <Search className="h-3.5 w-3.5 text-muted" />
             <Command.Input
-              placeholder="搜索交易对、跳转页面或执行指令..."
-              className="flex h-10 w-full bg-transparent text-xs text-ink outline-none placeholder:text-muted"
+              placeholder="搜索交易对、跳转页面或执行指令…"
+              className="flex h-11 w-full bg-transparent text-sm text-ink outline-none placeholder:text-muted"
             />
           </div>
-          <Command.List className="max-h-72 overflow-y-auto p-1.5 text-xs">
+          <Command.List className="max-h-[420px] overflow-y-auto p-1.5 text-sm">
             <Command.Empty className="py-6 text-center text-muted">未找到匹配指令</Command.Empty>
 
-            <Command.Group heading="自选交易对" className="text-[10px] text-muted px-2 py-1">
+            <Command.Group heading="自选交易对" className="text-xs text-muted px-2 py-1">
               {watchlist.map((item) => (
                 <Command.Item
                   key={`${item.market}:${item.symbol}`}
@@ -58,17 +62,17 @@ export function CommandMenu() {
                       navigate("/terminal");
                     })
                   }
-                  className="flex cursor-pointer items-center justify-between rounded px-2 py-2 text-xs text-ink aria-selected:bg-hover"
+                  className="flex cursor-pointer items-center justify-between rounded px-2.5 py-2 text-sm text-ink aria-selected:bg-hover"
                 >
                   <span className="font-mono font-medium">{item.symbol.replace("/", "")}</span>
-                  <span className="text-[11px] text-muted">
+                  <span className="text-xs text-muted">
                     {item.market === "futures" ? "永续" : "现货"} {item.label ? `· ${item.label}` : ""}
                   </span>
                 </Command.Item>
               ))}
             </Command.Group>
 
-            <Command.Group heading="页面导航" className="text-[10px] text-muted px-2 py-1">
+            <Command.Group heading="页面导航" className="text-xs text-muted px-2 py-1">
               <Command.Item
                 value="盘面 交易 终端 terminal"
                 onSelect={() => run(() => navigate("/terminal"))}
@@ -99,14 +103,13 @@ export function CommandMenu() {
               </Command.Item>
             </Command.Group>
 
-            <Command.Group heading="快捷指令" className="text-[10px] text-muted px-2 py-1">
+            <Command.Group heading="快捷指令" className="text-xs text-muted px-2 py-1">
               <Command.Item
                 value="mock 演示 切换 数据源"
                 onSelect={() =>
                   run(() => {
                     const next = !mockMode;
-                    setMockMode(next);
-                    wsClient.reconnectNow();
+                    switchMockMode(next, queryClient);
                     toast.info(next ? "已切换至本地 Mock 演示模式" : "已切换至真实后端模式");
                   })
                 }

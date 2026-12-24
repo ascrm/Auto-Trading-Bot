@@ -11,17 +11,21 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 
 export function KillSwitchModal() {
   const open = useSystemStore((s) => s.killSwitchModalOpen);
   const setOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
+  const wsStatus = useMarketStore((s) => s.wsStatus);
   const mode = useTradingStore((s) => s.mode);
   const positions = useTradingStore((s) => s.positions);
   const openOrders = useTradingStore((s) => s.openOrders);
   const [confirmText, setConfirmText] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  const isWsDegraded = wsStatus === "DISCONNECTED" || wsStatus === "STALE";
 
   const isLive = mode === "LIVE";
   const canConfirm = !isLive || confirmText.trim().toUpperCase() === "KILL";
@@ -54,7 +58,7 @@ export function KillSwitchModal() {
           </DialogDescription>
         </DialogHeader>
 
-        <div className="mb-3 rounded border border-down/30 bg-down/10 p-3 text-xs text-ink space-y-1">
+        <div className="mb-3 rounded border border-down/30 bg-down/10 p-3 text-sm text-ink space-y-1">
           <div className="flex items-center gap-1.5 text-down font-medium">
             <AlertTriangle className="h-3.5 w-3.5" />
             即将影响的账户对象
@@ -66,9 +70,15 @@ export function KillSwitchModal() {
           </div>
         </div>
 
+        {isWsDegraded ? (
+          <div className="mb-3 rounded border border-warn/40 bg-warn/10 p-2.5 text-xs text-warn">
+            注意：当前 WebSocket 已断开，指令将通过 REST 应急提交，可能存在成交滑点与状态回报延迟。
+          </div>
+        ) : null}
+
         {isLive ? (
           <div className="mb-3 space-y-1.5">
-            <label className="text-xs text-muted">实盘模式请输入确认词 <span className="font-mono text-down font-semibold">KILL</span></label>
+            <label className="text-sm text-muted">实盘模式请输入确认词 <span className="font-mono text-down font-semibold">KILL</span></label>
             <Input
               value={confirmText}
               onChange={(e) => setConfirmText(e.target.value)}
@@ -81,7 +91,7 @@ export function KillSwitchModal() {
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={() => setOpen(false)}>取消</Button>
           <Button variant="sell" disabled={!canConfirm || submitting} onClick={handleKillAll}>
-            {submitting ? "执行中..." : "立即全平并停机"}
+            {submitting ? "执行中…" : "立即全平并停机"}
           </Button>
         </div>
       </DialogContent>

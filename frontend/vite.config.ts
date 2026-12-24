@@ -23,4 +23,20 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react-router-dom"],
+          "charts-lwc": ["lightweight-charts"],
+          "charts-echarts": ["echarts"],
+          "table-vendor": [
+            "@tanstack/react-query",
+            "@tanstack/react-table",
+            "@tanstack/react-virtual",
+          ],
+        },
+      },
+    },
+  },
 });

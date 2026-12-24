@@ -1,15 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Controller, useForm } from "react-hook-form";
+import { Controller, useForm, type FieldErrors } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import type { LogicalRange, MouseEventParams, Time } from "lightweight-charts";
 import {
+  AlertTriangle,
   BookOpen,
   ChevronLeft,
   ChevronRight,
   History,
   Play,
+  RefreshCw,
   Square,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -21,6 +23,7 @@ import {
   fetchBacktestStrategies,
   runBacktest,
 } from "@/api/endpoints";
+import { INTERVAL_MS_MAP } from "@/api/mock/mockData";
 import { BacktestCharts } from "@/components/charts/BacktestCharts";
 import {
   KLineChart,
@@ -51,15 +54,16 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { eventBus } from "@/services/eventBus";
+import { useBacktestStore } from "@/stores/useBacktestStore";
 import { useMarketStore } from "@/stores/useMarketStore";
 import type {
   BacktestProgress,
-  BacktestResult,
   BacktestTradeRecord,
 } from "@/types/backtest";
 import type { KLineInterval, MarketType } from "@/types/market";
 import {
   formatFullTime,
+  formatOrderSide,
   formatPct,
   formatPrice,
   formatQty,
@@ -73,20 +77,40 @@ import { cn } from "@/utils/cn";
 
 const backtestFormSchema = z.object({
   strategy: z.enum(["s1_donchian", "s2_oi_funding"]),
-  symbol: z.string().trim().min(3, "请输入交易对"),
+  symbol: z.string().trim().min(3, "请输入有效交易对（如 ETHUSDT）"),
   market: z.enum(["futures", "spot"]),
   timeframe: z.enum(["15m", "1h", "4h", "1d"]),
-  limit: z.coerce.number().int().min(220, "至少 220 根 K 线").max(5000, "最多 5000 根"),
-  days: z.coerce.number().int().min(2).max(28),
-  initialUsdt: z.coerce.number().min(10, "初始资金至少 10 USDT"),
-  feeRate: z.coerce.number().min(0).max(0.02),
-  slippageRate: z.coerce.number().min(0).max(0.02),
+  limit: z.coerce
+    .number({ invalid_type_error: "请输入有效数字" })
+    .int("K 线根数须为整数")
+    .min(220, "K 线根数须在 220–5000 之间")
+    .max(5000, "K 线根数须在 220–5000 之间"),
+  days: z.coerce
+    .number({ invalid_type_error: "请输入有效数字" })
+    .int("回测天数须为整数")
+    .min(2, "回测天数须在 2–28 之间")
+    .max(28, "回测天数须在 2–28 之间"),
+  initialUsdt: z.coerce
+    .number({ invalid_type_error: "请输入有效金额" })
+    .min(10, "初始资金至少 10 USDT"),
+  feeRate: z.coerce
+    .number({ invalid_type_error: "请输入有效数字" })
+    .min(0, "手续费率须在 0–0.02 之间")
+    .max(0.02, "手续费率须在 0–0.02 之间"),
+  slippageRate: z.coerce
+    .number({ invalid_type_error: "请输入有效数字" })
+    .min(0, "滑点率须在 0–0.02 之间")
+    .max(0.02, "滑点率须在 0–0.02 之间"),
   enableShort: z.boolean(),
   enable2a: z.boolean(),
   enable2b: z.boolean(),
 });
 
 type BacktestFormValues = z.infer<typeof backtestFormSchema>;
+
+function tradeRowKey(row: BacktestTradeRecord): string {
+  return `${row.ts}-${row.side}-${row.price}-${row.amount}`;
+}
 
 const TERM_GLOSSARY: Array<{ term: string; plain: string }> = [
   { term: "EMA200（200 周期指数均线）", plain: "把最近 200 根 K 线的收盘价算出一条“大趋势分界线”，越近的价格权重越大。价格在它上方偏多头，下方偏空头。" },
@@ -123,7 +147,7 @@ const FORM_FIELD_ROLES: Array<{ field: string; s1: string; s2: string }> = [
   {
     field: "K线根数 / 回测天数",
     s1: "填 K 线根数（220~5000）。注意：前 200 根要给 EMA200 预热“热身”，真正产生交易的是第 201 根之后。",
-    s2: "填回测天数（3/7/14/28 天）。系统自动拉取对应时长的 15m K 线及币安历史 OI / 主动买卖比。",
+    s2: "填回测天数（2~28 天）。系统自动拉取对应时长的 15m K 线及币安历史 OI / 主动买卖比。",
   },
   {
     field: "初始资金（USDT）",
@@ -149,12 +173,14 @@ function KpiCell({
   className?: string;
 }) {
   return (
-    <div className="flex flex-col justify-between rounded border border-line bg-elevated px-2.5 py-2">
-      <span className="text-[10px] text-muted">{label}</span>
-      <span className={cn("num mt-0.5 text-sm font-semibold text-ink", className)}>
+    <div className="flex flex-col justify-start rounded border border-line bg-elevated px-3 py-2.5">
+      <span className="text-xs text-muted whitespace-nowrap">{label}</span>
+      <span className={cn("num mt-1 text-base font-semibold leading-tight text-ink whitespace-nowrap", className)}>
         {value}
       </span>
-      {sub && <span className="num mt-0.5 text-[10px] text-muted">{sub}</span>}
+      <span className="num mt-1 min-h-[18px] text-xs text-muted whitespace-nowrap">
+        {sub ?? ""}
+      </span>
     </div>
   );
 }
@@ -163,13 +189,20 @@ export function BacktestPage() {
   const queryClient = useQueryClient();
   const watchlist = useMarketStore((s) => s.watchlist);
 
+  const result = useBacktestStore((s) => s.result);
+  const selectedTradeKey = useBacktestStore((s) => s.selectedTradeKey);
+  const selectedTradeTs = useBacktestStore((s) => s.selectedTradeTs);
+  const lastConfig = useBacktestStore((s) => s.lastConfig);
+  const setResult = useBacktestStore((s) => s.setResult);
+  const setSelectedTrade = useBacktestStore((s) => s.setSelectedTrade);
+  const setLastConfig = useBacktestStore((s) => s.setLastConfig);
+
   const [panelCollapsed, setPanelCollapsed] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<BacktestProgress | null>(null);
-  const [result, setResult] = useState<BacktestResult | null>(null);
-  const [selectedTradeKey, setSelectedTradeKey] = useState<string | null>(null);
+  const chartsContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [indicators, setIndicators] = useState<KLineIndicatorsState>({
     ma: false,
@@ -200,18 +233,24 @@ export function BacktestPage() {
   const form = useForm<BacktestFormValues>({
     resolver: zodResolver(backtestFormSchema),
     defaultValues: {
-      strategy: "s1_donchian",
-      symbol: "ETHUSDT",
-      market: "futures",
-      timeframe: "1h",
-      limit: 720,
-      days: 7,
-      initialUsdt: 500,
-      feeRate: 0.0005,
-      slippageRate: 0.0003,
-      enableShort: true,
-      enable2a: true,
-      enable2b: true,
+      strategy: (lastConfig?.strategy as "s1_donchian" | "s2_oi_funding" | undefined) ?? "s1_donchian",
+      symbol: (lastConfig?.symbol as string | undefined) ?? "ETHUSDT",
+      market: (lastConfig?.market as MarketType | undefined) ?? "futures",
+      timeframe:
+        lastConfig?.timeframe === "15m" ||
+        lastConfig?.timeframe === "1h" ||
+        lastConfig?.timeframe === "4h" ||
+        lastConfig?.timeframe === "1d"
+          ? lastConfig.timeframe
+          : "1h",
+      limit: lastConfig?.limit ?? 720,
+      days: lastConfig?.days ?? 7,
+      initialUsdt: lastConfig?.initialUsdt ?? 500,
+      feeRate: lastConfig?.feeRate ?? 0.0005,
+      slippageRate: lastConfig?.slippageRate ?? 0.0003,
+      enableShort: lastConfig?.enableShort ?? true,
+      enable2a: lastConfig?.enable2a ?? true,
+      enable2b: lastConfig?.enable2b ?? true,
     },
   });
 
@@ -235,6 +274,24 @@ export function BacktestPage() {
       }
     });
   }, []);
+
+  const eqBySec = useMemo(() => {
+    const map = new Map<number, number>();
+    if (!result?.equityCurve) return map;
+    for (const pt of result.equityCurve) {
+      map.set(Math.floor(pt.ts / 1000), pt.equity);
+    }
+    return map;
+  }, [result?.equityCurve]);
+
+  const klineCloseBySec = useMemo(() => {
+    const map = new Map<number, number>();
+    if (!result?.klines) return map;
+    for (const bar of result.klines) {
+      map.set(Math.floor(bar.ts / 1000), bar.close);
+    }
+    return map;
+  }, [result?.klines]);
 
   // K 线图与净值/回撤图双向严格同步（缩放、拖拽与十字光标联动，带防递归锁）
   useEffect(() => {
@@ -266,9 +323,7 @@ export function BacktestPage() {
         if (!param.time) {
           eChart.clearCrosshairPosition();
         } else {
-          const val = result?.equityCurve.find(
-            (pt) => Math.floor(pt.ts / 1000) === Number(param.time)
-          )?.equity;
+          const val = eqBySec.get(Number(param.time));
           if (val !== undefined) {
             eChart.setCrosshairPosition(val, param.time, equityHandle.equitySeries);
           }
@@ -287,11 +342,9 @@ export function BacktestPage() {
         if (!param.time) {
           kChart.clearCrosshairPosition();
         } else {
-          const bar = result?.klines.find(
-            (b) => Math.floor(b.ts / 1000) === Number(param.time)
-          );
-          if (bar) {
-            kChart.setCrosshairPosition(bar.close, param.time, klineHandle.candleSeries);
+          const close = klineCloseBySec.get(Number(param.time));
+          if (close !== undefined) {
+            kChart.setCrosshairPosition(close, param.time, klineHandle.candleSeries);
           }
         }
       } catch {
@@ -312,28 +365,38 @@ export function BacktestPage() {
       kChart.unsubscribeCrosshairMove(onKCrosshair);
       eChart.unsubscribeCrosshairMove(onECrosshair);
     };
-  }, [klineHandle, equityHandle, result]);
+  }, [klineHandle, equityHandle, eqBySec, klineCloseBySec]);
+
+  const onInvalid = (errors: FieldErrors<BacktestFormValues>) => {
+    const keys = Object.keys(errors) as Array<keyof BacktestFormValues>;
+    const firstKey = keys[0];
+    if (!firstKey) return;
+    const msg = errors[firstKey]?.message;
+    toast.error(typeof msg === "string" ? msg : "回测参数校验未通过，请检查标红字段");
+    form.setFocus(firstKey);
+  };
 
   const handleSubmit = form.handleSubmit(async (values) => {
     setIsRunning(true);
-    setSelectedTradeKey(null);
+    setSelectedTrade(null, null);
     setProgress({ jobId: "pending", progress: 5, stage: "正在提交回测任务", status: "RUNNING" });
+    const payload = {
+      strategy: values.strategy,
+      symbol: normalizeBinanceSymbol(values.symbol),
+      market: values.strategy === "s2_oi_funding" ? ("futures" as MarketType) : values.market,
+      timeframe:
+        values.strategy === "s2_oi_funding" ? ("15m" as KLineInterval) : values.timeframe,
+      limit: values.limit,
+      days: values.days,
+      initialUsdt: values.initialUsdt,
+      feeRate: values.feeRate,
+      slippageRate: values.slippageRate,
+      enableShort: values.enableShort,
+      enable2a: values.enable2a,
+      enable2b: values.enable2b,
+    };
+    setLastConfig(payload);
     try {
-      const payload = {
-        strategy: values.strategy,
-        symbol: normalizeBinanceSymbol(values.symbol),
-        market: values.strategy === "s2_oi_funding" ? ("futures" as MarketType) : values.market,
-        timeframe:
-          values.strategy === "s2_oi_funding" ? ("15m" as KLineInterval) : values.timeframe,
-        limit: values.limit,
-        days: values.days,
-        initialUsdt: values.initialUsdt,
-        feeRate: values.feeRate,
-        slippageRate: values.slippageRate,
-        enableShort: values.enableShort,
-        enable2a: values.enable2a,
-        enable2b: values.enable2b,
-      };
       const res = await runBacktest(payload);
       setResult(res);
       setActiveJobId(null);
@@ -347,7 +410,7 @@ export function BacktestPage() {
     } finally {
       setIsRunning(false);
     }
-  });
+  }, onInvalid);
 
   const handleCancel = async () => {
     if (!activeJobId || activeJobId === "pending") return;
@@ -363,7 +426,7 @@ export function BacktestPage() {
     try {
       const detail = await fetchBacktestDetail(runId);
       setResult(detail);
-      setSelectedTradeKey(null);
+      setSelectedTrade(null, null);
       toast.success(`已加载历史回测 #${runId.slice(0, 8)}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载历史失败");
@@ -375,7 +438,7 @@ export function BacktestPage() {
       {
         accessorKey: "ts",
         header: "时间",
-        size: 130,
+        size: 136,
         cell: ({ row }) => (
           <span className="num text-muted">{formatTime(row.original.ts, true)}</span>
         ),
@@ -383,48 +446,40 @@ export function BacktestPage() {
       {
         accessorKey: "side",
         header: "方向",
-        size: 100,
+        size: 88,
         cell: ({ row }) => {
-          const s = row.original.side;
-          const isLong = s.includes("LONG") || s === "BUY";
-          return (
-            <Badge variant={isLong ? "up" : "down"}>
-              {s === "OPEN_LONG"
-                ? "开多"
-                : s === "OPEN_SHORT"
-                  ? "开空"
-                  : s === "CLOSE_LONG"
-                    ? "平多"
-                    : s === "CLOSE_SHORT"
-                      ? "平空"
-                      : s}
-            </Badge>
-          );
+          const info = formatOrderSide(row.original.side);
+          return <Badge variant={info.variant}>{info.label}</Badge>;
         },
       },
       {
         accessorKey: "price",
         header: "成交价 (USDT)",
+        meta: { align: "right" },
         cell: ({ row }) => <span className="num">{formatPrice(row.original.price)}</span>,
       },
       {
         accessorKey: "amount",
         header: "数量",
+        meta: { align: "right" },
         cell: ({ row }) => <span className="num">{formatQty(row.original.amount)}</span>,
       },
       {
         accessorKey: "cost",
         header: "成交额 (USDT)",
+        meta: { align: "right" },
         cell: ({ row }) => <span className="num">{formatUsdt(row.original.cost)}</span>,
       },
       {
         accessorKey: "fee",
         header: "手续费 (USDT)",
+        meta: { align: "right" },
         cell: ({ row }) => <span className="num text-muted">{formatUsdt(row.original.fee, 4)}</span>,
       },
       {
         accessorKey: "pnl",
         header: "净盈亏 (USDT)",
+        meta: { align: "right" },
         cell: ({ row }) =>
           row.original.pnl === null ? (
             <span className="text-muted">--</span>
@@ -454,19 +509,20 @@ export function BacktestPage() {
   );
   const chartInterval = ((result?.config.timeframe as KLineInterval | undefined) ??
     form.getValues("timeframe")) as KLineInterval;
+  const errors = form.formState.errors;
 
   return (
-    <div className="flex h-[calc(100vh-44px)] min-h-0 overflow-hidden bg-canvas">
+    <div className="flex h-full min-h-0 overflow-hidden bg-canvas">
       {/* 左侧可折叠参数面板 */}
       <aside
         className={cn(
           "relative flex shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-150",
-          panelCollapsed ? "w-10" : "w-[300px]"
+          panelCollapsed ? "w-10" : "w-[320px]"
         )}
       >
-        <div className="flex h-10 items-center justify-between border-b border-line px-2.5">
+        <div className="flex h-11 items-center justify-between border-b border-line px-3">
           {!panelCollapsed && (
-            <span className="text-xs font-semibold text-ink">回测参数</span>
+            <span className="text-sm font-semibold text-ink">回测参数</span>
           )}
           <Button
             size="icon"
@@ -484,17 +540,29 @@ export function BacktestPage() {
 
         {!panelCollapsed && (
           <div className="flex-1 overflow-y-auto p-3">
-            <form onSubmit={handleSubmit} className="space-y-3">
+            {strategiesQuery.isError ? (
+              <div className="mb-3 flex items-center justify-between gap-2 rounded border border-down/40 bg-down/10 px-2.5 py-2 text-xs text-down">
+                <span className="flex items-center gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  策略说明加载失败
+                </span>
+                <Button size="xs" variant="outline" onClick={() => void strategiesQuery.refetch()}>
+                  重试
+                </Button>
+              </div>
+            ) : null}
+
+            <form onSubmit={handleSubmit} noValidate className="space-y-2.5">
               {/* 策略选择（严格 2 个主策略）+ 策略核心弹窗入口 */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-medium text-muted">交易策略</label>
+                  <label className="text-xs font-medium text-muted">交易策略</label>
                   <button
                     type="button"
                     onClick={() => setGuideOpen(true)}
-                    className="inline-flex items-center gap-1 rounded border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-[#7fa4ff] hover:bg-accent/20"
+                    className="inline-flex items-center gap-1 rounded border border-accent/40 bg-accent/10 px-2 py-0.5 text-xs font-medium text-[#7fa4ff] hover:bg-accent/20"
                   >
-                    <BookOpen className="h-3 w-3" />
+                    <BookOpen className="h-3.5 w-3.5" />
                     策略核心
                   </button>
                 </div>
@@ -518,16 +586,16 @@ export function BacktestPage() {
                   )}
                 />
                 {activeStrategyMeta && (
-                  <p className="text-[11px] leading-relaxed text-muted">
+                  <p className="text-xs leading-relaxed text-muted">
                     {activeStrategyMeta.summary}
                   </p>
                 )}
               </div>
 
               {/* 交易对（自选快速切换 + 自定义输入） */}
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-medium text-muted">交易对</label>
-                <div className="flex flex-wrap gap-1">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-muted">交易对</label>
+                <div className="flex flex-wrap gap-1.5">
                   {watchlist.map((item) => {
                     const sym = normalizeBinanceSymbol(item.symbol);
                     const active = normalizeBinanceSymbol(form.watch("symbol")) === sym;
@@ -535,9 +603,9 @@ export function BacktestPage() {
                       <button
                         key={sym}
                         type="button"
-                        onClick={() => form.setValue("symbol", sym)}
+                        onClick={() => form.setValue("symbol", sym, { shouldValidate: true })}
                         className={cn(
-                          "rounded border px-1.5 py-0.5 text-[10px] transition-colors",
+                          "rounded border px-2 py-0.5 text-xs transition-colors",
                           active
                             ? "border-accent bg-accent/20 text-ink"
                             : "border-line bg-canvas text-muted hover:text-ink"
@@ -550,20 +618,17 @@ export function BacktestPage() {
                 </div>
                 <Input
                   placeholder="例如 ETHUSDT"
-                  className="num uppercase"
+                  aria-invalid={Boolean(errors.symbol)}
+                  className={cn("num uppercase", errors.symbol && "border-down")}
                   {...form.register("symbol")}
                 />
-                {form.formState.errors.symbol && (
-                  <p className="text-[10px] text-down">
-                    {form.formState.errors.symbol.message}
-                  </p>
-                )}
+                <p className="min-h-[16px] text-xs text-down">{errors.symbol?.message ?? ""}</p>
               </div>
 
               {/* 市场与周期 */}
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-muted">市场</label>
+                  <label className="text-xs font-medium text-muted">市场</label>
                   <Controller
                     control={form.control}
                     name="market"
@@ -585,7 +650,7 @@ export function BacktestPage() {
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-muted">周期</label>
+                  <label className="text-xs font-medium text-muted">周期</label>
                   <Controller
                     control={form.control}
                     name="timeframe"
@@ -614,8 +679,8 @@ export function BacktestPage() {
               {isS2 ? (
                 <div className="space-y-2 rounded border border-line bg-canvas p-2.5">
                   <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-muted">
-                      回测天数（15m 合约 + 历史 OI）
+                    <label className="text-xs font-medium text-muted">
+                      回测天数（15m 合约 + 历史 OI，2–28 天）
                     </label>
                     <Controller
                       control={form.control}
@@ -637,9 +702,10 @@ export function BacktestPage() {
                         </Select>
                       )}
                     />
+                    <p className="min-h-[16px] text-xs text-down">{errors.days?.message ?? ""}</p>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-ink">2A 轧空加速做多</span>
+                    <span className="text-xs text-ink">2A 轧空加速做多</span>
                     <Controller
                       control={form.control}
                       name="enable2a"
@@ -652,7 +718,7 @@ export function BacktestPage() {
                     />
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-ink">2B 滞涨撤退做空</span>
+                    <span className="text-xs text-ink">2B 滞涨撤退做空</span>
                     <Controller
                       control={form.control}
                       name="enable2b"
@@ -668,19 +734,19 @@ export function BacktestPage() {
               ) : (
                 <div className="space-y-2 rounded border border-line bg-canvas p-2.5">
                   <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-muted">
-                      K 线根数（前 200 根用于 EMA200 预热）
+                    <label className="text-xs font-medium text-muted">
+                      K 线根数（220–5000，前 200 根预热）
                     </label>
                     <Input
                       type="number"
-                      className="num"
-                      min={220}
-                      max={5000}
+                      aria-invalid={Boolean(errors.limit)}
+                      className={cn("num", errors.limit && "border-down")}
                       {...form.register("limit")}
                     />
+                    <p className="min-h-[16px] text-xs text-down">{errors.limit?.message ?? ""}</p>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-ink">允许顺势做空</span>
+                    <span className="text-xs text-ink">允许顺势做空</span>
                     <Controller
                       control={form.control}
                       name="enableShort"
@@ -697,52 +763,54 @@ export function BacktestPage() {
 
               {/* 资金与成本 */}
               <div className="space-y-1">
-                <label className="text-[11px] font-medium text-muted">
-                  初始资金（USDT）
+                <label className="text-xs font-medium text-muted">
+                  初始资金（USDT，≥10）
                 </label>
                 <div className="relative">
                   <Input
                     type="number"
                     step="10"
-                    className="num pr-12"
+                    aria-invalid={Boolean(errors.initialUsdt)}
+                    className={cn("num pr-14", errors.initialUsdt && "border-down")}
                     {...form.register("initialUsdt")}
                   />
-                  <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-muted">
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted">
                     USDT
                   </span>
                 </div>
+                <p className="min-h-[16px] text-xs text-down">{errors.initialUsdt?.message ?? ""}</p>
               </div>
 
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-muted">手续费率</label>
+                  <label className="text-xs font-medium text-muted">手续费率 (0–0.02)</label>
                   <Input
                     type="number"
                     step="0.0001"
-                    className="num"
+                    aria-invalid={Boolean(errors.feeRate)}
+                    className={cn("num", errors.feeRate && "border-down")}
                     {...form.register("feeRate")}
                   />
+                  <p className="min-h-[16px] text-xs text-down">{errors.feeRate?.message ?? ""}</p>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-muted">滑点率</label>
+                  <label className="text-xs font-medium text-muted">滑点率 (0–0.02)</label>
                   <Input
                     type="number"
                     step="0.0001"
-                    className="num"
+                    aria-invalid={Boolean(errors.slippageRate)}
+                    className={cn("num", errors.slippageRate && "border-down")}
                     {...form.register("slippageRate")}
                   />
+                  <p className="min-h-[16px] text-xs text-down">{errors.slippageRate?.message ?? ""}</p>
                 </div>
               </div>
 
               {/* 运行 / 取消 + 进度条 */}
               <div className="flex gap-2 pt-1">
-                <Button
-                  type="submit"
-                  className="flex-1"
-                  disabled={isRunning}
-                >
+                <Button type="submit" className="flex-1" disabled={isRunning}>
                   <Play className="h-3.5 w-3.5" />
-                  {isRunning ? "回测计算中..." : "开始回测"}
+                  {isRunning ? "回测计算中…" : "开始回测"}
                 </Button>
                 {isRunning && activeJobId && activeJobId !== "pending" && (
                   <Button
@@ -759,7 +827,7 @@ export function BacktestPage() {
 
               {progress && (isRunning || progress.status === "FAILED") && (
                 <div className="space-y-1 rounded border border-line bg-canvas p-2">
-                  <div className="flex items-center justify-between text-[10px]">
+                  <div className="flex items-center justify-between text-xs">
                     <span
                       className={
                         progress.status === "FAILED" ? "text-down" : "text-muted"
@@ -784,61 +852,81 @@ export function BacktestPage() {
 
             {/* 历史回测列表 */}
             <div className="mt-5 border-t border-line pt-3">
-              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-muted">
-                <History className="h-3.5 w-3.5" />
-                历史回测记录
+              <div className="mb-2 flex items-center justify-between text-xs font-medium text-muted">
+                <span className="flex items-center gap-1.5">
+                  <History className="h-3.5 w-3.5" />
+                  历史回测记录
+                </span>
+                {historyQuery.isError ? (
+                  <button
+                    type="button"
+                    className="text-down hover:underline"
+                    onClick={() => void historyQuery.refetch()}
+                  >
+                    重试
+                  </button>
+                ) : null}
               </div>
-              <div className="space-y-1.5">
-                {historyQuery.data?.length ? (
-                  historyQuery.data.slice(0, 12).map((item) => (
-                    <button
-                      key={item.runId}
-                      type="button"
-                      onClick={() => handleLoadHistory(item.runId)}
-                      className={cn(
-                        "flex w-full flex-col gap-0.5 rounded border px-2 py-1.5 text-left transition-colors",
-                        result?.runId === item.runId
-                          ? "border-accent bg-accent/10"
-                          : "border-line bg-canvas hover:bg-hover"
-                      )}
-                    >
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span className="font-medium text-ink">
-                          {item.symbol} · {item.timeframe}
-                        </span>
-                        <span
-                          className={cn(
-                            "num font-semibold",
-                            pnlColorClass(item.metrics.totalReturnPct)
-                          )}
-                        >
-                          {formatPct(item.metrics.totalReturnPct)}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-[10px] text-muted">
-                        <span>
-                          {item.strategy === "s1_donchian" ? "策略一" : "策略二"} ·{" "}
-                          {item.metrics.tradeCount}笔
-                        </span>
-                        <span className="num">{formatTime(item.createdAtTs)}</span>
-                      </div>
-                    </button>
-                  ))
-                ) : (
-                  <p className="py-3 text-center text-[11px] text-muted">暂无历史回测</p>
-                )}
-              </div>
+              {historyQuery.isError ? (
+                <div className="flex items-center justify-between rounded border border-down/40 bg-down/10 px-2.5 py-2 text-xs text-down">
+                  <span>历史记录加载失败</span>
+                  <Button size="xs" variant="outline" onClick={() => void historyQuery.refetch()}>
+                    <RefreshCw className="h-3 w-3" />
+                  </Button>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {historyQuery.data?.length ? (
+                    historyQuery.data.slice(0, 12).map((item) => (
+                      <button
+                        key={item.runId}
+                        type="button"
+                        onClick={() => handleLoadHistory(item.runId)}
+                        className={cn(
+                          "flex w-full flex-col gap-0.5 rounded border px-2.5 py-2 text-left transition-colors",
+                          result?.runId === item.runId
+                            ? "border-accent bg-accent/10"
+                            : "border-line bg-canvas hover:bg-hover"
+                        )}
+                      >
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-ink">
+                            {item.symbol} · {item.timeframe}
+                          </span>
+                          <span
+                            className={cn(
+                              "num font-semibold",
+                              pnlColorClass(item.metrics.totalReturnPct)
+                            )}
+                          >
+                            {formatPct(item.metrics.totalReturnPct)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-xs text-muted">
+                          <span>
+                            {item.strategy === "s1_donchian" ? "策略一" : "策略二"} ·{" "}
+                            <span className="num">{item.metrics.tradeCount}</span>笔
+                          </span>
+                          <span className="num">{formatTime(item.createdAtTs)}</span>
+                        </div>
+                      </button>
+                    ))
+                  ) : (
+                    <p className="py-3 text-center text-xs text-muted">暂无历史回测</p>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}
       </aside>
 
-      {/* 右侧主分析区 */}
-      <main className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3">
+      {/* 右侧主分析区（各区块 shrink-0 保证纵向自然滚动不压扁图表） */}
+      <main className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
         {!result ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded border border-dashed border-line bg-panel/50 p-8 text-center">
-            <p className="text-sm font-medium text-ink">尚未执行回测</p>
-            <p className="max-w-md text-xs text-muted">
+            <p className="text-base font-medium text-ink">尚未执行回测</p>
+            <p className="max-w-md text-sm text-muted">
               在左侧选择交易策略、币种与初始资金（USDT），点击「开始回测」。可点击「策略核心」查看通俗易懂的指标与参数说明，回测完成后支持净值曲线动态生成与 K 线联动复盘。
             </p>
             <div className="flex gap-2">
@@ -850,10 +938,10 @@ export function BacktestPage() {
           </div>
         ) : (
           <>
-            {/* 9 格核心 KPI 条 */}
+            {/* 9 格核心 KPI 条（统一顶部对齐与水平基线，1440 下两行展示不折行） */}
             {metrics && (
-              <div className="space-y-1.5">
-                <div className="grid grid-cols-3 gap-2 xl:grid-cols-9">
+              <div className="shrink-0 space-y-2">
+                <div className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-5 2xl:grid-cols-9">
                   <KpiCell
                     label="总收益率"
                     value={formatPct(metrics.totalReturnPct)}
@@ -893,7 +981,7 @@ export function BacktestPage() {
                     sub={`平仓 ${metrics.closedTrades} 笔`}
                   />
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-panel px-3 py-1.5 text-[11px] text-muted">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-panel px-3 py-2 text-xs text-muted">
                   <div className="flex flex-wrap items-center gap-3 num">
                     <span>
                       本金 <strong className="text-ink">{formatUsdt(metrics.initialUsdt)} USDT</strong>
@@ -915,16 +1003,17 @@ export function BacktestPage() {
                       {metrics.startTime} ~ {metrics.endTime}
                     </span>
                   </div>
-                  {result.note && (
-                    <Badge variant="warn">{result.note}</Badge>
-                  )}
+                  {result.note && <Badge variant="warn">{result.note}</Badge>}
                 </div>
               </div>
             )}
 
             {/* 上下严格联动的 K 线图与净值/水下回撤图 */}
-            <div className="overflow-hidden rounded border border-line bg-panel">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-elevated px-3 py-1.5 text-[11px]">
+            <div
+              ref={chartsContainerRef}
+              className="shrink-0 overflow-hidden rounded border border-line bg-panel"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-elevated px-3 py-2 text-xs">
                 <div className="flex items-center gap-2">
                   <span className="font-semibold text-ink">
                     {chartSymbol} · {chartInterval}
@@ -939,6 +1028,7 @@ export function BacktestPage() {
                       ["ma", "MA"],
                       ["boll", "BOLL"],
                       ["volume", "VOL"],
+                      ["macd", "MACD"],
                       ["showMarkers", "买卖点"],
                     ] as const
                   ).map(([key, label]) => (
@@ -949,7 +1039,7 @@ export function BacktestPage() {
                         setIndicators((prev) => ({ ...prev, [key]: !prev[key] }))
                       }
                       className={cn(
-                        "rounded px-1.5 py-0.5 text-[10px] border transition-colors",
+                        "rounded px-2 py-0.5 text-xs border transition-colors",
                         indicators[key]
                           ? "border-accent bg-accent/15 text-ink"
                           : "border-transparent text-muted hover:text-ink"
@@ -961,7 +1051,7 @@ export function BacktestPage() {
                 </div>
               </div>
 
-              <div className="h-[310px] w-full border-b border-line">
+              <div className="h-[340px] w-full border-b border-line">
                 <KLineChart
                   symbol={chartSymbol}
                   interval={chartInterval}
@@ -973,7 +1063,7 @@ export function BacktestPage() {
                 />
               </div>
 
-              <div className="h-[255px] w-full">
+              <div className="h-[270px] w-full">
                 <SyncedEquityChart
                   equityCurve={result.equityCurve}
                   drawdownCurve={result.drawdownCurve}
@@ -985,40 +1075,44 @@ export function BacktestPage() {
             </div>
 
             {/* ECharts 3 Tab 诊断图 */}
-            <BacktestCharts
-              monthlyReturns={result.monthlyReturns}
-              pnlDistribution={result.pnlDistribution}
-              holdingScatter={result.holdingScatter}
-            />
+            <div className="shrink-0">
+              <BacktestCharts
+                monthlyReturns={result.monthlyReturns}
+                pnlDistribution={result.pnlDistribution}
+                holdingScatter={result.holdingScatter}
+              />
+            </div>
 
-            {/* 虚拟滚动成交明细表（点击行双向聚焦图表） */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] text-muted">
+            {/* 虚拟滚动成交明细表（点击行双向聚焦图表并滚入可视区） */}
+            <div className="shrink-0 space-y-1.5 pb-2">
+              <div className="flex items-center justify-between text-xs text-muted">
                 <span>
                   成交明细（共 <strong className="num text-ink">{result.trades.length}</strong>{" "}
                   笔 · 点击任意行在上方双图中定位该时刻）
                 </span>
-                {selectedTradeKey && (
-                  <span className="num">
-                    当前聚焦:{" "}
-                    {formatFullTime(
-                      result.trades.find(
-                        (t, idx) => `${t.ts}-${idx}` === selectedTradeKey
-                      )?.ts
-                    )}
+                {selectedTradeTs !== null && (
+                  <span className="num text-ink">
+                    当前聚焦: {formatFullTime(selectedTradeTs)}
                   </span>
                 )}
               </div>
               <VirtualDataTable
                 data={result.trades}
                 columns={tradeColumns}
-                heightClassName="h-[300px]"
-                getRowKey={(row, idx) => `${row.ts}-${idx}`}
+                heightClassName="h-[320px]"
+                resetSortKey={result.runId}
+                getRowKey={(row) => tradeRowKey(row)}
                 selectedRowKey={selectedTradeKey}
-                onRowClick={(row, idx) => {
-                  setSelectedTradeKey(`${row.ts}-${idx}`);
-                  klineHandle?.focusRange(row.ts, row.ts);
-                  equityHandle?.focusRange(row.ts, row.ts);
+                onRowClick={(row) => {
+                  const key = tradeRowKey(row);
+                  const stepMs = INTERVAL_MS_MAP[chartInterval];
+                  setSelectedTrade(key, row.ts);
+                  klineHandle?.focusRange(row.ts, row.ts, stepMs);
+                  equityHandle?.focusRange(row.ts, row.ts, stepMs);
+                  chartsContainerRef.current?.scrollIntoView({
+                    behavior: "smooth",
+                    block: "nearest",
+                  });
                 }}
                 emptyText="本次回测区间未触发交易信号"
               />
@@ -1037,14 +1131,14 @@ export function BacktestPage() {
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 text-xs">
+          <div className="space-y-4 text-sm">
             <section className="grid gap-2 md:grid-cols-2">
               <div className="rounded border border-line bg-canvas p-3">
                 <div className="mb-1 flex items-center gap-1.5 font-semibold text-ink">
                   <Badge variant="accent">策略一</Badge>
                   唐奇安通道突破 (1h)
                 </div>
-                <p className="leading-relaxed text-muted">
+                <p className="text-xs leading-relaxed text-muted">
                   核心思路：<strong className="text-ink">顺大势、做突破、截亏损、让利润奔跑</strong>。
                   只有价格站在长期均线（EMA200）同侧、趋势有劲（ADX14 &gt; 20）且放量冲破前 20 根高低点（DC20）才入场；出场用更灵敏的 DC10 加波动止损动态跟踪，不猜顶也不死扛。
                 </p>
@@ -1054,7 +1148,7 @@ export function BacktestPage() {
                   <Badge variant="warn">策略二</Badge>
                   OI + 资金费率异动 (15m)
                 </div>
-                <p className="leading-relaxed text-muted">
+                <p className="text-xs leading-relaxed text-muted">
                   核心思路：<strong className="text-ink">看钱往哪边急着跑</strong>。
                   2A 在资金涌入（OI 飙升）、买盘凶猛（5m 主动买卖比高）时顺势追轧空；2B 在币价暴涨后出现滞涨、OI 回落（主力撤退）且卖盘压制时做空，并配合 2R 分批止盈。
                 </p>
@@ -1064,20 +1158,20 @@ export function BacktestPage() {
             <section className="space-y-2">
               <h4 className="font-semibold text-ink">每个表单字段在策略里起什么作用？</h4>
               <div className="overflow-hidden rounded border border-line">
-                <table className="w-full border-collapse text-left text-[11px]">
+                <table className="w-full border-collapse text-left text-xs">
                   <thead className="bg-elevated text-muted">
                     <tr>
-                      <th className="w-32 px-2.5 py-2 font-medium">表单项</th>
-                      <th className="px-2.5 py-2 font-medium">策略一中的作用</th>
-                      <th className="px-2.5 py-2 font-medium">策略二中的作用</th>
+                      <th className="w-36 px-3 py-2 font-medium">表单项</th>
+                      <th className="px-3 py-2 font-medium">策略一中的作用</th>
+                      <th className="px-3 py-2 font-medium">策略二中的作用</th>
                     </tr>
                   </thead>
                   <tbody>
                     {FORM_FIELD_ROLES.map((item) => (
                       <tr key={item.field} className="border-t border-line/70">
-                        <td className="px-2.5 py-2 font-medium text-ink">{item.field}</td>
-                        <td className="px-2.5 py-2 text-muted leading-relaxed">{item.s1}</td>
-                        <td className="px-2.5 py-2 text-muted leading-relaxed">{item.s2}</td>
+                        <td className="px-3 py-2 font-medium text-ink">{item.field}</td>
+                        <td className="px-3 py-2 text-muted leading-relaxed">{item.s1}</td>
+                        <td className="px-3 py-2 text-muted leading-relaxed">{item.s2}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1091,10 +1185,10 @@ export function BacktestPage() {
                 {TERM_GLOSSARY.map((item) => (
                   <div
                     key={item.term}
-                    className="rounded border border-line bg-canvas px-3 py-2"
+                    className="rounded border border-line bg-canvas px-3 py-2.5"
                   >
-                    <div className="font-medium text-ink">{item.term}</div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                    <div className="text-xs font-medium text-ink">{item.term}</div>
+                    <p className="mt-1 text-xs leading-relaxed text-muted">
                       {item.plain}
                     </p>
                   </div>

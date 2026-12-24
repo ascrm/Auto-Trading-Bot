@@ -8,6 +8,7 @@ const config: Config = {
       colors: {
         canvas: "var(--bg-primary)",
         panel: "var(--bg-panel)",
+        elevated: "var(--bg-elevated)",
         hover: "var(--bg-hover)",
         line: "var(--border-base)",
         ink: "var(--text-primary)",

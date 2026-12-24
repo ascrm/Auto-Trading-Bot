@@ -4,7 +4,7 @@ import type {
   BacktestResult,
   BacktestStrategyMeta,
 } from "@/types/backtest";
-import type { KLineBar, KLineInterval, TickerData } from "@/types/market";
+import type { KLineBar, KLineInterval, SignalMarker, TickerData } from "@/types/market";
 import type {
   ClosedPnlRecord,
   FillRecord,
@@ -62,30 +62,76 @@ export function generateMockKLines(
   const now = Math.floor(Date.now() / stepMs) * stepMs;
   const rng = seededRandom(hashSymbol(sym) + stepMs);
 
-  const bars: KLineBar[] = [];
-  let price = base * 0.94;
+  const rawBars: Array<{ ts: number; open: number; high: number; low: number; close: number; volume: number }> = [];
+  let price = base * 0.96;
+  const volFactor =
+    interval === "1m"
+      ? 0.0018
+      : interval === "5m"
+        ? 0.003
+        : interval === "15m"
+          ? 0.005
+          : interval === "1h"
+            ? 0.0085
+            : interval === "4h"
+              ? 0.014
+              : 0.022;
+
   for (let i = limit - 1; i >= 0; i--) {
     const ts = now - i * stepMs;
-    const volScale = base * (interval === "1m" ? 0.0025 : interval === "5m" ? 0.004 : 0.009);
-    const drift = (rng() - 0.485) * volScale;
+    const volScale = base * volFactor;
+    const drift = (rng() - 0.49) * volScale;
     const open = price;
-    const close = Math.max(base * 0.3, open + drift);
-    const wickUp = rng() * volScale * 0.7;
-    const wickDown = rng() * volScale * 0.7;
+    const close = Math.max(base * 0.35, open + drift);
+    const wickUp = rng() * volScale * 0.65;
+    const wickDown = rng() * volScale * 0.65;
     const high = Math.max(open, close) + wickUp;
-    const low = Math.max(base * 0.25, Math.min(open, close) - wickDown);
+    const low = Math.max(base * 0.3, Math.min(open, close) - wickDown);
     const volume = (base > 1000 ? 120 : 8500) * (0.4 + rng() * 1.8);
-    bars.push({
-      ts,
-      open: Number(toDec(open).toFixed(base >= 1000 ? 2 : 4)),
-      high: Number(toDec(high).toFixed(base >= 1000 ? 2 : 4)),
-      low: Number(toDec(low).toFixed(base >= 1000 ? 2 : 4)),
-      close: Number(toDec(close).toFixed(base >= 1000 ? 2 : 4)),
-      volume: Number(toDec(volume).toFixed(2)),
-    });
+    rawBars.push({ ts, open, high, low, close, volume });
     price = close;
   }
-  return bars;
+
+  // 将所有周期末尾收盘价锚定至统一基准价，避免切换周期出现价位断层
+  const lastRawClose = rawBars[rawBars.length - 1]?.close || base;
+  const scale = lastRawClose > 0 ? base / lastRawClose : 1;
+  const digits = base >= 1000 ? 2 : 4;
+
+  return rawBars.map((b) => ({
+    ts: b.ts,
+    open: Number(toDec(b.open * scale).toFixed(digits)),
+    high: Number(toDec(b.high * scale).toFixed(digits)),
+    low: Number(toDec(b.low * scale).toFixed(digits)),
+    close: Number(toDec(b.close * scale).toFixed(digits)),
+    volume: Number(toDec(b.volume).toFixed(2)),
+  }));
+}
+
+export function generateMockTerminalMarkers(bars: KLineBar[]): SignalMarker[] {
+  if (bars.length < 40) return [];
+  const offsets = [
+    { idx: Math.max(10, bars.length - 95), side: "OPEN_LONG", reason: "突破 DC20 上沿" },
+    { idx: Math.max(18, bars.length - 74), side: "CLOSE_LONG", reason: "跌破 DC10 止盈" },
+    { idx: Math.max(26, bars.length - 52), side: "OPEN_SHORT", reason: "2B 滞涨撤退确认" },
+    { idx: Math.max(32, bars.length - 36), side: "CLOSE_SHORT", reason: "2R 分批止盈" },
+    { idx: Math.max(36, bars.length - 18), side: "OPEN_LONG", reason: "2A 轧空加速入场" },
+  ];
+  const seen = new Set<number>();
+  const out: SignalMarker[] = [];
+  for (const item of offsets) {
+    const b = bars[item.idx];
+    if (!b || seen.has(b.ts)) continue;
+    seen.add(b.ts);
+    out.push({
+      ts: b.ts,
+      side: item.side,
+      price: b.close,
+      quantity: 0.1,
+      pnl: item.side.startsWith("CLOSE_") ? 12.4 : null,
+      reason: item.reason,
+    });
+  }
+  return out;
 }
 
 export function createMockTicker(symbol: string, lastPrice?: number): TickerData {
@@ -265,7 +311,7 @@ export function generateMockBacktestResult(cfg: Partial<BacktestConfig>): Backte
   const symbol = (cfg.symbol || "ETHUSDT").replace("/", "").toUpperCase();
   const interval: KLineInterval = cfg.strategy === "s2_oi_funding" ? "15m" : (cfg.timeframe || "1h");
   const initialUsdt = Number(cfg.initialUsdt || 500);
-  const barCount = Math.min(480, Math.max(220, Number(cfg.limit || 320)));
+  const barCount = Math.min(5000, Math.max(220, Number(cfg.limit || 720)));
   const klines = generateMockKLines(symbol, interval, barCount);
   const rng = seededRandom(hashSymbol(symbol) + barCount);
 
@@ -417,29 +463,39 @@ function ensureMockLedger(): void {
 
   cachedFills = Array.from({ length: 5200 }, (_, i) => {
     const sym = symbols[i % symbols.length];
+    const strat = strats[i % strats.length];
     const base = BASE_PRICES[sym] ?? 100;
     const px = Number((base * (0.9 + rng() * 0.2)).toFixed(base >= 1000 ? 2 : 4));
     const qty = Number((0.1 + rng() * 2).toFixed(4));
     const quote = Number((px * qty).toFixed(2));
+    const side =
+      strat === "s2a_squeeze_long"
+        ? rng() > 0.45 ? "OPEN_LONG" : "CLOSE_LONG"
+        : strat === "s2b_exhaustion_short"
+          ? rng() > 0.45 ? "OPEN_SHORT" : "CLOSE_SHORT"
+          : rng() > 0.5
+            ? rng() > 0.45 ? "OPEN_LONG" : "CLOSE_LONG"
+            : rng() > 0.45 ? "OPEN_SHORT" : "CLOSE_SHORT";
     return {
       id: 5200 - i,
       order_id: 10000 - i,
       client_order_id: `b_mock_${5200 - i}`,
       symbol: sym,
-      side: rng() > 0.5 ? "OPEN_LONG" : "CLOSE_LONG",
+      side,
       price: px,
       quantity: qty,
       quote_amount: quote,
       role: rng() > 0.35 ? "TAKER" : "MAKER",
       fee: Number((quote * 0.0005).toFixed(4)),
       fee_asset: "USDT",
-      strategy: strats[i % strats.length],
+      strategy: strat,
       ts_ms: now - i * 180_000,
     };
   });
 
   cachedClosed = Array.from({ length: 800 }, (_, i) => {
     const sym = symbols[i % symbols.length];
+    const strat = strats[i % strats.length];
     const base = BASE_PRICES[sym] ?? 100;
     const entry = Number((base * (0.92 + rng() * 0.16)).toFixed(base >= 1000 ? 2 : 4));
     const gross = Number(((rng() - 0.42) * 45).toFixed(2));
@@ -447,11 +503,19 @@ function ensureMockLedger(): void {
     const net = Number((gross - fee).toFixed(2));
     const closeTs = now - i * 3600_000;
     const holdSec = Math.floor(1800 + rng() * 48_000);
+    const side =
+      strat === "s2a_squeeze_long"
+        ? "LONG"
+        : strat === "s2b_exhaustion_short"
+          ? "SHORT"
+          : rng() > 0.5
+            ? "LONG"
+            : "SHORT";
     return {
       id: 800 - i,
       symbol: sym,
-      side: rng() > 0.5 ? "LONG" : "SHORT",
-      strategy: strats[i % strats.length],
+      side,
+      strategy: strat,
       open_ts_ms: closeTs - holdSec * 1000,
       close_ts_ms: closeTs,
       hold_sec: holdSec,
@@ -512,6 +576,8 @@ export function getMockRecordsList(params: {
   symbol?: string;
   side?: string;
   strategy?: string;
+  startTs?: number;
+  endTs?: number;
   q?: string;
   page?: number;
   pageSize?: number;
@@ -531,6 +597,9 @@ export function getMockRecordsList(params: {
   else list = cachedTransfers ?? [];
 
   const filtered = list.filter((row) => {
+    const rowTs = "close_ts_ms" in row ? row.close_ts_ms : row.ts_ms;
+    if (params.startTs !== undefined && rowTs < params.startTs) return false;
+    if (params.endTs !== undefined && rowTs > params.endTs) return false;
     if ("symbol" in row && sym && row.symbol !== sym) return false;
     if ("side" in row && side && !row.side.toUpperCase().includes(side)) return false;
     if ("strategy" in row && strat && row.strategy !== strat) return false;

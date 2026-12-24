@@ -7,7 +7,6 @@ import time
 from typing import Any
 
 import aiohttp
-import ccxt.async_support as ccxt_async
 
 from binance_bot.config.settings import (
     EnvSettings,
@@ -50,7 +49,7 @@ class BinanceRestClient:
         self.futures_base = TESTNET_FUTURES_REST_BASE if use_testnet else FUTURES_REST_BASE
         self.rate_limiter = rate_limiter or BinanceRateLimiter()
         self._session: aiohttp.ClientSession | None = None
-        self._ccxt: ccxt_async.binance | None = None
+        self._ccxt: Any = None
         self._rules_cache: dict[str, SymbolRules] = {}
         self._rules_updated_at: float = 0.0
         self._logger = get_logger("execution.rest")
@@ -61,9 +60,11 @@ class BinanceRestClient:
             self._session = aiohttp.ClientSession(timeout=timeout)
         return self._session
 
-    def get_ccxt(self) -> ccxt_async.binance:
+    def get_ccxt(self) -> Any:
         """按需初始化异步 CCXT 客户端（保留与 ccxt 生态兼容）。"""
         if self._ccxt is None:
+            import ccxt.async_support as ccxt_async
+
             params: dict[str, Any] = {
                 "enableRateLimit": True,
                 "timeout": 15000,

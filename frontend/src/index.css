@@ -3,8 +3,10 @@
 @tailwind utilities;
 
 :root {
+  color-scheme: dark;
   --bg-primary: #0b0e11;
   --bg-panel: #14181f;
+  --bg-elevated: #1a2029;
   --bg-hover: #1c222b;
   --border-base: #242b35;
   --text-primary: #eaecef;
@@ -29,7 +31,11 @@ body,
   padding: 0;
   background-color: var(--bg-primary);
   color: var(--text-primary);
-  font-size: 13px;
+}
+
+body {
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 @keyframes flashUp {

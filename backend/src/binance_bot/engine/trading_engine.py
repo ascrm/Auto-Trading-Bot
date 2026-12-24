@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from datetime import datetime, timezone
@@ -117,6 +118,13 @@ class TradingEngine:
         self.s2_pool_updated_mono = 0.0
         self.last_snapshot_ts_mono = 0.0
         self.ws_private_state = "idle"
+        self._last_saved_risk_state: dict[str, Any] = {}
+        self._cached_today_pnl: float = 0.0
+        self._today_pnl_dirty: bool = True
+        self._today_pnl_utc_date: str = ""
+        self._last_published_account_fp: str = ""
+        self._last_account_pub_mono: float = 0.0
+        self._last_trade_pub_mono: dict[str, float] = {}
 
     def _build_broker(self, mode: str) -> ExecutionAdapter:
         if mode in ("TESTNET", "LIVE"):
@@ -209,6 +217,9 @@ class TradingEngine:
         }
         if isinstance(saved_risk, dict):
             self.risk_state.update(saved_risk)
+            self._last_saved_risk_state = dict(self.risk_state)
+        else:
+            self._last_saved_risk_state = {}
 
         saved_cd = await self.repo.get_state("cooldowns")
         now_ms = int(time.time() * 1000)
@@ -221,7 +232,10 @@ class TradingEngine:
         self.running = bool(saved_run) and not bool(self.risk_state.get("system_halted"))
 
     async def _save_risk_state(self) -> None:
+        if self.risk_state == self._last_saved_risk_state:
+            return
         await self.repo.set_state("risk_state", self.risk_state)
+        self._last_saved_risk_state = dict(self.risk_state)
 
     async def _record_cooldown(self, group: str, symbol: str, side: str, duration_ms: int) -> None:
         now_ms = int(time.time() * 1000)
@@ -234,10 +248,15 @@ class TradingEngine:
     async def _build_account_dto(self, snap: dict[str, Any] | None = None) -> dict[str, Any]:
         if snap is None:
             snap = await self.broker.fetch_account_snapshot(self._price_map_decimal())
-        summary = await self.repo.get_records_summary(
-            total_equity=float(snap["total_equity"]),
-            available_balance=float(snap["available_balance"]),
-        )
+        utc_today = self._utc_date_str()
+        if self._today_pnl_dirty or utc_today != self._today_pnl_utc_date:
+            summary = await self.repo.get_records_summary(
+                total_equity=float(snap["total_equity"]),
+                available_balance=float(snap["available_balance"]),
+            )
+            self._cached_today_pnl = float(summary["todayPnl"])
+            self._today_pnl_utc_date = utc_today
+            self._today_pnl_dirty = False
         now_ms = int(time.time() * 1000)
         payload = {
             "mode": self.mode,
@@ -247,7 +266,7 @@ class TradingEngine:
                 "usedMargin": round(float(snap["used_margin"]), 4),
                 "unrealizedPnl": round(float(snap["unrealized_pnl"]), 4),
                 "totalEquity": round(float(snap["total_equity"]), 4),
-                "todayPnl": round(float(summary["todayPnl"]), 4),
+                "todayPnl": round(self._cached_today_pnl, 4),
             },
             "positions": snap["positions"],
             "openOrders": snap["open_orders"],
@@ -293,9 +312,22 @@ class TradingEngine:
         }
         return payload
 
-    async def _publish_account_snapshot(self, snap: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _publish_account_snapshot(
+        self, snap: dict[str, Any] | None = None, *, force: bool = False
+    ) -> dict[str, Any]:
         dto = await self._build_account_dto(snap)
         self.last_account_snap = dto
+        fp_payload = {k: v for k, v in dto.items() if k != "serverTs"}
+        fp = json.dumps(fp_payload, sort_keys=True, ensure_ascii=False)
+        now_mono = time.monotonic()
+        if (
+            not force
+            and fp == self._last_published_account_fp
+            and (now_mono - self._last_account_pub_mono) < 5.0
+        ):
+            return dto
+        self._last_published_account_fp = fp
+        self._last_account_pub_mono = now_mono
         await self.bus.set_snapshot(SNAP_ACCOUNT, dto)
         await self.bus.publish(PUB_ACCOUNT, dto)
         return dto
@@ -309,7 +341,10 @@ class TradingEngine:
             tk["markPrice"] = mp_info.get("mark_price")
             tk["fundingRate"] = mp_info.get("funding_rate")
             tk["nextFundingTs"] = mp_info.get("next_funding_ms")
-        await self.bus.publish(PUB_TICKER, dict(tk))
+        now_mono = time.monotonic()
+        if now_mono - self._last_trade_pub_mono.get(raw_sym, 0.0) >= 0.1:
+            self._last_trade_pub_mono[raw_sym] = now_mono
+            await self.bus.publish(PUB_TICKER, dict(tk))
 
     async def _on_ws_ticker(self, market: str, raw_sym: str, ticker: dict[str, Any], event_ts: int) -> None:
         mp_info = self.mark_prices.get(raw_sym) or {}
@@ -387,7 +422,8 @@ class TradingEngine:
         ev_type = str(event.get("e") or "")
         if ev_type in ("ORDER_TRADE_UPDATE", "ACCOUNT_UPDATE", "ALGO_UPDATE"):
             self._logger.info("user_data_event", event_type=ev_type)
-            await self._publish_account_snapshot()
+            self._today_pnl_dirty = True
+            await self._publish_account_snapshot(force=True)
 
     async def _on_user_status(self, status: str) -> None:
         self.ws_private_state = status
@@ -441,7 +477,7 @@ class TradingEngine:
             on_alert=lambda code, lvl, msg: self.notifier.send(f"健康告警 {code}", msg),
         )
 
-        await self._publish_account_snapshot()
+        await self._publish_account_snapshot(force=True)
         await self._emit_log("INFO", f"异步交易引擎启动完成（模式 {self.mode}）")
 
         self._tasks = [
@@ -496,7 +532,8 @@ class TradingEngine:
         self.risk_state["kill_switch_triggered"] = False
         await self._save_risk_state()
         await self._emit_risk_alert("KILL_SWITCH", "CRITICAL", f"触发紧急熔断：{reason}，已暂停策略、撤全单并全平")
-        await self._publish_account_snapshot()
+        self._today_pnl_dirty = True
+        await self._publish_account_snapshot(force=True)
 
     async def _monitor_once(self) -> None:
         price_map = self._price_map_decimal()
@@ -504,6 +541,7 @@ class TradingEngine:
             filled = await self.broker.check_pending_orders(price_map)
             for res in filled:
                 if res.ok:
+                    self._today_pnl_dirty = True
                     await self._emit_log("ORDER", f"模拟限价单成交 {res.symbol} {res.side} @ {res.price}", symbol=res.symbol)
 
         snap = await self.broker.fetch_account_snapshot(price_map)
@@ -618,6 +656,7 @@ class TradingEngine:
                 await self.broker.update_position_fields(sym, updates)
 
         if changed:
+            self._today_pnl_dirty = True
             snap = await self.broker.fetch_account_snapshot(self._price_map_decimal())
             self.risk_state = evaluate_drawdown_guards(
                 self.config, self.risk_state, float(snap["total_equity"]), self._utc_date_str()
@@ -637,7 +676,7 @@ class TradingEngine:
                 drawdown_pct=float(self.risk_state.get("drawdown_pct") or 0.0),
                 position_count=len(snap["positions"]),
             )
-        await self._publish_account_snapshot(snap)
+        await self._publish_account_snapshot(snap, force=changed)
 
     async def _monitor_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -759,6 +798,7 @@ class TradingEngine:
             )
             res = await self.broker.place_order(req, D(sig.entry_price))
             if res.ok:
+                self._today_pnl_dirty = True
                 await self._emit_log("ORDER", f"[S1] 开{'多' if side == 'LONG' else '空'} {sym} @ {res.price}", symbol=sym)
                 if self.config.notify_on_fill:
                     await self.notifier.send("策略一开仓", f"{sym} {side} @ {res.price} 止损 {sig.stop_loss:.4f}")
@@ -915,6 +955,7 @@ class TradingEngine:
             )
             res = await self.broker.place_order(req, D(sig.entry_price))
             if res.ok:
+                self._today_pnl_dirty = True
                 await self._emit_log("ORDER", f"[{sig.strategy}] 开{'多' if side == 'LONG' else '空'} {sym} @ {res.price}", symbol=sym)
                 if self.config.notify_on_fill:
                     await self.notifier.send(f"策略二开仓 ({cd_group})", f"{sym} {side} @ {res.price}")
@@ -929,7 +970,7 @@ class TradingEngine:
         ticker_map = {t["symbol"]: t for t in all_tickers}
         await self._scan_s1_pool(ticker_map, force=force)
         await self._scan_s2_pool(all_tickers, ticker_map, force=force)
-        await self._publish_account_snapshot()
+        await self._publish_account_snapshot(force=True)
         return {"s1Pool": len(self.config.s1_pool), "s2Pool": len(self.s2_pool_cache)}
 
     async def _scanner_loop(self) -> None:
@@ -984,7 +1025,9 @@ class TradingEngine:
                     reason="手动下单",
                 )
                 res = await self.broker.place_order(req, mark)
-                await self._publish_account_snapshot()
+                if res.ok:
+                    self._today_pnl_dirty = True
+                await self._publish_account_snapshot(force=True)
                 if not res.ok:
                     return BusReply(cmd.cmd_id, False, error_code="ORDER_REJECTED", error_message=res.message)
                 await self._emit_log("ORDER", f"手动下单 {res.symbol} {res.side} @ {res.price}", symbol=res.symbol)
@@ -992,12 +1035,12 @@ class TradingEngine:
 
             if act == "CANCEL_ORDER":
                 ok = await self.broker.cancel_order(str(p.get("symbol") or ""), str(p["orderId"]))
-                await self._publish_account_snapshot()
+                await self._publish_account_snapshot(force=True)
                 return BusReply(cmd.cmd_id, ok, error_code="" if ok else "NOT_FOUND", error_message="" if ok else "未找到该委托")
 
             if act == "CANCEL_ALL_ORDERS":
                 cnt = await self.broker.cancel_all_orders(p.get("symbol"))
-                await self._publish_account_snapshot()
+                await self._publish_account_snapshot(force=True)
                 return BusReply(cmd.cmd_id, True, data={"canceled": cnt})
 
             if act == "CLOSE_POSITION":
@@ -1006,7 +1049,8 @@ class TradingEngine:
                     results = await self.broker.close_all_positions(price_map, "一键全平")
                     self.live_extremes.clear()
                     self.last_oi_check_mono.clear()
-                    await self._publish_account_snapshot()
+                    self._today_pnl_dirty = True
+                    await self._publish_account_snapshot(force=True)
                     return BusReply(cmd.cmd_id, True, data={"closed": sum(1 for r in results if r.ok)})
                 raw_sym = to_binance_symbol(str(p["symbol"]))
                 mark = price_map.get(raw_sym)
@@ -1017,7 +1061,8 @@ class TradingEngine:
                 if res.ok:
                     self.live_extremes.pop(raw_sym, None)
                     self.last_oi_check_mono.pop(raw_sym, None)
-                await self._publish_account_snapshot()
+                    self._today_pnl_dirty = True
+                await self._publish_account_snapshot(force=True)
                 return BusReply(
                     cmd.cmd_id,
                     res.ok,
@@ -1083,7 +1128,7 @@ class TradingEngine:
                 elif ctrl == "SCAN_ONCE":
                     res = await self._scan_once(force=True)
                     return BusReply(cmd.cmd_id, True, data=res)
-                dto = await self._publish_account_snapshot()
+                dto = await self._publish_account_snapshot(force=True)
                 return BusReply(cmd.cmd_id, True, data=dto)
 
             if act == "UPDATE_SETTINGS":
@@ -1102,7 +1147,7 @@ class TradingEngine:
                     self.market_ws.update_watchlist(new_cfg.watchlist)
                 if p.get("webhookUrl") is not None:
                     self.notifier.update_webhook(str(p["webhookUrl"]))
-                dto = await self._publish_account_snapshot()
+                dto = await self._publish_account_snapshot(force=True)
                 return BusReply(cmd.cmd_id, True, data=dto)
 
             if act == "SUBSCRIBE_CHANNEL":
@@ -1137,7 +1182,8 @@ class TradingEngine:
                     "kill_switch_triggered": False,
                 }
                 await self._save_risk_state()
-                dto = await self._publish_account_snapshot()
+                self._today_pnl_dirty = True
+                dto = await self._publish_account_snapshot(force=True)
                 return BusReply(cmd.cmd_id, True, data=dto)
 
             return BusReply(cmd.cmd_id, False, error_code="UNKNOWN_CMD", error_message=f"未知指令: {act}")

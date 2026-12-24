@@ -19,7 +19,7 @@ import { toUtcSec } from "@/utils/indicators";
 export interface SyncedEquityChartHandle {
   chart: IChartApi;
   equitySeries: ISeriesApi<"Line">;
-  focusRange: (fromTsMs: number, toTsMs: number) => void;
+  focusRange: (fromTsMs: number, toTsMs: number, intervalMs?: number) => void;
 }
 
 interface SyncedEquityChartProps {
@@ -187,10 +187,11 @@ export function SyncedEquityChart({
     if (!el) return;
 
     const chart = createChart(el, {
+      autoSize: true,
       layout: {
         background: { type: ColorType.Solid, color: "#0B0E11" },
         textColor: "#848E9C",
-        fontSize: 11,
+        fontSize: 12,
         fontFamily: '"JetBrains Mono", "Consolas", monospace',
       },
       grid: {
@@ -278,8 +279,8 @@ export function SyncedEquityChart({
     onChartReady?.({
       chart,
       equitySeries,
-      focusRange: (fromTsMs: number, toTsMs: number) => {
-        const pad = Math.max(3600_000 * 6, (toTsMs - fromTsMs) * 2);
+      focusRange: (fromTsMs: number, toTsMs: number, intervalMs?: number) => {
+        const pad = Math.max((intervalMs ?? 3_600_000) * 18, (toTsMs - fromTsMs) * 2);
         chart.timeScale().setVisibleRange({
           from: toUtcSec(fromTsMs - pad),
           to: toUtcSec(toTsMs + pad),
@@ -339,7 +340,7 @@ export function SyncedEquityChart({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-elevated px-3 py-1.5 text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-elevated px-3 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-3">
           <span className="font-medium text-ink">净值曲线（USDT）& 水下回撤（%）</span>
           <span className="inline-flex items-center gap-1 text-muted">
@@ -387,7 +388,7 @@ export function SyncedEquityChart({
         </div>
       </div>
 
-      <div ref={containerRef} className="min-h-[210px] flex-1 w-full" />
+      <div ref={containerRef} className="min-h-0 flex-1 w-full overflow-hidden" />
     </div>
   );
 }

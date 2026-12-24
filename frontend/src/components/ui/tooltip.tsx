@@ -17,7 +17,7 @@ export function TooltipContent({
     <TooltipPrimitive.Portal>
       <TooltipPrimitive.Content
         sideOffset={sideOffset}
-        className={`z-50 rounded border border-line bg-panel px-2.5 py-1.5 text-[11px] text-ink shadow-lg ${className}`}
+        className={`z-50 rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-ink shadow-lg ${className}`}
       >
         {children}
       </TooltipPrimitive.Content>

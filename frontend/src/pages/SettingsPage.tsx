@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { Controller, useForm } from "react-hook-form";
+import { Controller, useForm, type FieldErrors } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   Bell,
+  Eye,
+  EyeOff,
   KeyRound,
   RefreshCw,
   Save,
@@ -30,12 +32,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { switchMockMode } from "@/services/switchMockMode";
 import { wsClient } from "@/services/wsClient";
 import { useMarketStore } from "@/stores/useMarketStore";
-import { useSystemStore } from "@/stores/useSystemStore";
+import { useSystemStore, type MockDisconnectMode } from "@/stores/useSystemStore";
 import type { TestConnectionResponse } from "@/types/ledger";
 import type { TradingMode } from "@/types/trading";
-import { formatFullTime } from "@/utils/format";
+import { formatFullTime, formatVolume } from "@/utils/format";
 import { cn } from "@/utils/cn";
 
 type SectionId = "account" | "strategy_risk" | "notify" | "system";
@@ -49,26 +52,66 @@ const settingsSchema = z.object({
   testnetApiKey: z.string(),
   testnetApiSecret: z.string(),
   notifyWebhookUrl: z.string(),
-  paper_initial_usdt: z.coerce.number().min(10),
-  leverage: z.coerce.number().int().min(1).max(10),
-  risk_per_trade_pct: z.coerce.number().min(0.2).max(10),
-  max_notional_equity_ratio: z.coerce.number().min(0.1).max(3),
-  max_concurrent_positions: z.coerce.number().int().min(1).max(10),
-  daily_max_loss_pct: z.coerce.number().min(1).max(30),
-  max_drawdown_pct: z.coerce.number().min(5).max(60),
-  max_single_order_usdt: z.coerce.number().min(10),
-  fat_finger_confirm_usdt: z.coerce.number().min(0),
-  fee_rate: z.coerce.number().min(0).max(0.02),
-  slippage_rate: z.coerce.number().min(0).max(0.02),
+  paper_initial_usdt: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(10, "模拟盘初始本金至少 10 USDT"),
+  leverage: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .int("杠杆须为整数")
+    .min(1, "杠杆范围 1–10x")
+    .max(10, "杠杆范围 1–10x"),
+  risk_per_trade_pct: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(0.2, "单笔风险比例范围 0.2–10%")
+    .max(10, "单笔风险比例范围 0.2–10%"),
+  max_notional_equity_ratio: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(0.1, "仓位/净值比范围 0.1–3")
+    .max(3, "仓位/净值比范围 0.1–3"),
+  max_concurrent_positions: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .int("须为整数")
+    .min(1, "持仓数范围 1–10")
+    .max(10, "持仓数范围 1–10"),
+  daily_max_loss_pct: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(1, "单日最大亏损范围 1–30%")
+    .max(30, "单日最大亏损范围 1–30%"),
+  max_drawdown_pct: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(5, "最大回撤急停范围 5–60%")
+    .max(60, "最大回撤急停范围 5–60%"),
+  max_single_order_usdt: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(10, "单笔名义上限至少 10 USDT"),
+  fat_finger_confirm_usdt: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(0, "胖手指阈值不能为负数"),
+  fee_rate: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(0, "手续费率范围 0–0.02")
+    .max(0.02, "手续费率范围 0–0.02"),
+  slippage_rate: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(0, "滑点率范围 0–0.02")
+    .max(0.02, "滑点率范围 0–0.02"),
   enable_s1_donchian: z.boolean(),
   s1_enable_short: z.boolean(),
-  s1_min_quote_volume: z.coerce.number().min(0),
+  s1_min_quote_volume: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(0, "成交额不能为负数"),
   enable_s2a_squeeze_long: z.boolean(),
   enable_s2b_exhaustion_short: z.boolean(),
-  s2_min_quote_volume: z.coerce.number().min(0),
+  s2_min_quote_volume: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .min(0, "成交额不能为负数"),
   include_watchlist_in_scan: z.boolean(),
   s1_pool_text: z.string(),
-  poll_interval_sec: z.coerce.number().int().min(10).max(300),
+  poll_interval_sec: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .int("须为整数")
+    .min(10, "扫描间隔范围 10–300 秒")
+    .max(300, "扫描间隔范围 10–300 秒"),
   notify_on_fill: z.boolean(),
   notify_on_stop_loss: z.boolean(),
   notify_on_disconnect: z.boolean(),
@@ -78,11 +121,42 @@ const settingsSchema = z.object({
 
 type SettingsFormValues = z.infer<typeof settingsSchema>;
 
-const NAV_ITEMS: Array<{ id: SectionId; label: string; icon: typeof KeyRound }> = [
-  { id: "account", label: "环境与账户", icon: KeyRound },
-  { id: "strategy_risk", label: "策略与风控护栏", icon: ShieldAlert },
-  { id: "notify", label: "通知与告警", icon: Bell },
-  { id: "system", label: "系统与诊断", icon: Activity },
+const FIELD_SECTION_MAP: Partial<Record<keyof SettingsFormValues, SectionId>> = {
+  mode: "account",
+  confirmLiveText: "account",
+  proxy: "account",
+  apiKey: "account",
+  apiSecret: "account",
+  testnetApiKey: "account",
+  testnetApiSecret: "account",
+  notifyWebhookUrl: "notify",
+};
+
+const NAV_ITEMS: Array<{ id: SectionId; label: string; subtitle: string; icon: typeof KeyRound }> = [
+  {
+    id: "account",
+    label: "环境与账户",
+    subtitle: "密钥与代理均以脱敏占位符回显；留空或未修改时保存将保留原值。",
+    icon: KeyRound,
+  },
+  {
+    id: "strategy_risk",
+    label: "策略与风控护栏",
+    subtitle: "配置双策略开关、候选池门槛与全局硬性风控熔断阈值。",
+    icon: ShieldAlert,
+  },
+  {
+    id: "notify",
+    label: "通知与告警",
+    subtitle: "配置告警 Webhook 推送通道及各类事件的提醒开关。",
+    icon: Bell,
+  },
+  {
+    id: "system",
+    label: "系统与诊断",
+    subtitle: "管理前端网关地址、Mock 离线演示模式、断线演练与心跳诊断。",
+    icon: Activity,
+  },
 ];
 
 export function SettingsPage() {
@@ -90,13 +164,20 @@ export function SettingsPage() {
   const [section, setSection] = useState<SectionId>("account");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [showWebhook, setShowWebhook] = useState(false);
   const [testResult, setTestResult] = useState<TestConnectionResponse | null>(null);
+  const [endpointErrors, setEndpointErrors] = useState<{
+    rest?: string;
+    ws?: string;
+    fatFinger?: string;
+  }>({});
 
   const mockMode = useSystemStore((s) => s.mockMode);
+  const mockDisconnectMode = useSystemStore((s) => s.mockDisconnectMode);
   const restBaseUrl = useSystemStore((s) => s.restBaseUrl);
   const wsUrl = useSystemStore((s) => s.wsUrl);
   const fatFingerUsd = useSystemStore((s) => s.fatFingerUsd);
-  const setMockMode = useSystemStore((s) => s.setMockMode);
+  const setMockDisconnectMode = useSystemStore((s) => s.setMockDisconnectMode);
   const setEndpoints = useSystemStore((s) => s.setEndpoints);
   const setFatFingerUsd = useSystemStore((s) => s.setFatFingerUsd);
   const setSoundEnabled = useSystemStore((s) => s.setSoundEnabled);
@@ -127,24 +208,24 @@ export function SettingsPage() {
       notifyWebhookUrl: "",
       paper_initial_usdt: 500,
       leverage: 3,
-      risk_per_trade_pct: 1.5,
-      max_notional_equity_ratio: 3,
+      risk_per_trade_pct: 2,
+      max_notional_equity_ratio: 0.8,
       max_concurrent_positions: 3,
-      daily_max_loss_pct: 5,
-      max_drawdown_pct: 15,
+      daily_max_loss_pct: 6,
+      max_drawdown_pct: 20,
       max_single_order_usdt: 500,
       fat_finger_confirm_usdt: 200,
       fee_rate: 0.0005,
-      slippage_rate: 0.0003,
+      slippage_rate: 0.0008,
       enable_s1_donchian: true,
       s1_enable_short: true,
-      s1_min_quote_volume: 10_000_000,
+      s1_min_quote_volume: 100_000_000,
       enable_s2a_squeeze_long: true,
       enable_s2b_exhaustion_short: true,
-      s2_min_quote_volume: 5_000_000,
+      s2_min_quote_volume: 30_000_000,
       include_watchlist_in_scan: true,
       s1_pool_text: "BTCUSDT,ETHUSDT,SOLUSDT",
-      poll_interval_sec: 10,
+      poll_interval_sec: 30,
       notify_on_fill: true,
       notify_on_stop_loss: true,
       notify_on_disconnect: true,
@@ -194,12 +275,40 @@ export function SettingsPage() {
     });
   }, [settingsQuery.data, form]);
 
+  // 存在未保存修改时提示浏览器防误关
+  useEffect(() => {
+    if (!form.formState.isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [form.formState.isDirty]);
+
   const watchMode = form.watch("mode") as TradingMode;
+  const watchS1Vol = form.watch("s1_min_quote_volume");
+  const watchS2Vol = form.watch("s2_min_quote_volume");
   const originalMode = settingsQuery.data?.mode ?? "PAPER";
   const needsLiveConfirm = watchMode === "LIVE" && originalMode !== "LIVE";
+  const errors = form.formState.errors;
+
+  const onInvalid = (fieldErrors: FieldErrors<SettingsFormValues>) => {
+    const keys = Object.keys(fieldErrors) as Array<keyof SettingsFormValues>;
+    const firstKey = keys[0];
+    if (!firstKey) return;
+    const targetSection = FIELD_SECTION_MAP[firstKey] ?? "strategy_risk";
+    setSection(targetSection);
+    const msg = fieldErrors[firstKey]?.message;
+    toast.error(typeof msg === "string" ? `配置项有误：${msg}` : "存在非法配置项，请检查标红字段");
+    window.setTimeout(() => {
+      form.setFocus(firstKey);
+    }, 30);
+  };
 
   const handleSave = form.handleSubmit(async (values) => {
     if (needsLiveConfirm && values.confirmLiveText.trim().toUpperCase() !== "LIVE") {
+      setSection("account");
       toast.error("切换到实盘 LIVE 模式前，请在确认框中输入 LIVE");
       return;
     }
@@ -253,13 +362,14 @@ export function SettingsPage() {
       setFatFingerUsd(values.fat_finger_confirm_usdt);
       setLocalFatFinger(String(values.fat_finger_confirm_usdt));
       queryClient.setQueryData(["settings"], saved);
+      form.reset(values);
       toast.success("配置已保存并下发");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "保存配置失败");
     } finally {
       setSaving(false);
     }
-  });
+  }, onInvalid);
 
   const handleTestConnection = async () => {
     setTesting(true);
@@ -279,11 +389,31 @@ export function SettingsPage() {
   };
 
   const handleApplyClientEndpoints = () => {
+    const rest = localRest.trim();
+    const ws = localWs.trim();
     const ff = Number(localFatFinger);
-    setEndpoints(localRest.trim(), localWs.trim());
-    if (Number.isFinite(ff) && ff > 0) setFatFingerUsd(ff);
+    const nextErrors: { rest?: string; ws?: string; fatFinger?: string } = {};
+
+    if (rest && !/^https?:\/\//i.test(rest)) {
+      nextErrors.rest = "REST URL 须以 http:// 或 https:// 开头（或留空）";
+    }
+    if (!/^wss?:\/\//i.test(ws)) {
+      nextErrors.ws = "WebSocket URL 须以 ws:// 或 wss:// 开头";
+    }
+    if (!Number.isFinite(ff) || ff <= 0) {
+      nextErrors.fatFinger = "胖手指确认阈值须为大于 0 的数字";
+    }
+
+    setEndpointErrors(nextErrors);
+    if (nextErrors.rest || nextErrors.ws || nextErrors.fatFinger) {
+      toast.error(nextErrors.ws ?? nextErrors.rest ?? nextErrors.fatFinger ?? "参数有误");
+      return;
+    }
+
+    setEndpoints(rest, ws);
+    setFatFingerUsd(ff);
     wsClient.reconnectNow();
-    toast.success("前端网关地址已更新并触发重连");
+    toast.success("前端网关地址与本地阈值已更新并触发重连");
   };
 
   const handleRefreshHealth = async () => {
@@ -293,6 +423,20 @@ export function SettingsPage() {
       toast.success(`健康状态: ${h.status}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "拉取健康状态失败");
+    }
+  };
+
+  const handleMockDisconnect = (mode: MockDisconnectMode) => {
+    setMockDisconnectMode(mode);
+    if (mode === "ONLINE") {
+      useMarketStore.getState().setWsStatus("CONNECTED", 18);
+      toast.success("已恢复 Mock 模拟在线");
+    } else if (mode === "DISCONNECTED") {
+      useMarketStore.getState().setWsStatus("DISCONNECTED", null);
+      toast.warning("已模拟 WS 断开，盘面开仓与策略启动已锁定");
+    } else {
+      useMarketStore.getState().setWsStatus("STALE", null);
+      toast.warning("已模拟 WS 行情超时（STALE）");
     }
   };
 
@@ -311,10 +455,10 @@ export function SettingsPage() {
     label: string,
     desc?: string
   ) => (
-    <div className="flex items-center justify-between gap-4 rounded border border-line bg-canvas px-3 py-2">
+    <div className="flex items-center justify-between gap-4 rounded border border-line bg-canvas px-3 py-2.5">
       <div>
-        <div className="text-xs font-medium text-ink">{label}</div>
-        {desc && <div className="text-[11px] text-muted">{desc}</div>}
+        <div className="text-sm font-medium text-ink">{label}</div>
+        {desc && <div className="text-xs text-muted">{desc}</div>}
       </div>
       <Controller
         control={form.control}
@@ -326,45 +470,84 @@ export function SettingsPage() {
     </div>
   );
 
+  const numField = (
+    name:
+      | "paper_initial_usdt"
+      | "leverage"
+      | "risk_per_trade_pct"
+      | "max_notional_equity_ratio"
+      | "max_concurrent_positions"
+      | "daily_max_loss_pct"
+      | "max_drawdown_pct"
+      | "max_single_order_usdt"
+      | "fat_finger_confirm_usdt"
+      | "fee_rate"
+      | "slippage_rate"
+      | "s1_min_quote_volume"
+      | "s2_min_quote_volume"
+      | "poll_interval_sec",
+    label: string,
+    opts?: { step?: string; hint?: string }
+  ) => {
+    const errMsg = errors[name]?.message;
+    return (
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2">
+          <label className="text-xs text-muted">{label}</label>
+          {opts?.hint ? <span className="num text-xs text-muted/80">{opts.hint}</span> : null}
+        </div>
+        <Input
+          type="number"
+          step={opts?.step}
+          aria-invalid={Boolean(errMsg)}
+          className={cn("num", errMsg && "border-down")}
+          {...form.register(name)}
+        />
+        <p className="min-h-[16px] text-xs text-down">{errMsg ?? ""}</p>
+      </div>
+    );
+  };
+
+  const activeNav = NAV_ITEMS.find((i) => i.id === section);
+
   return (
-    <div className="flex h-[calc(100vh-44px)] min-h-0 overflow-hidden bg-canvas">
+    <div className="flex h-full min-h-0 overflow-hidden bg-canvas">
       {/* 左侧 4 区导航 */}
-      <nav className="flex w-[210px] shrink-0 flex-col gap-1 border-r border-line bg-panel p-2.5">
-        <div className="px-2 py-1 text-[11px] font-semibold text-muted">系统设置</div>
+      <nav className="flex w-[228px] shrink-0 flex-col gap-1 border-r border-line bg-panel p-2.5">
+        <div className="px-2 py-1 text-xs font-semibold text-muted">系统设置</div>
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             type="button"
             onClick={() => setSection(id)}
             className={cn(
-              "flex items-center gap-2 rounded px-2.5 py-2 text-left text-xs font-medium transition-colors",
+              "flex items-center gap-2 rounded px-3 py-2 text-left text-sm font-medium transition-colors",
               section === id
                 ? "bg-accent/15 text-ink border border-accent/40"
                 : "text-muted border border-transparent hover:bg-hover hover:text-ink"
             )}
           >
-            <Icon className="h-3.5 w-3.5" />
+            <Icon className="h-4 w-4" />
             {label}
           </button>
         ))}
       </nav>
 
-      {/* 右侧表单内容 */}
-      <main className="flex-1 overflow-y-auto p-4">
-        <form onSubmit={handleSave} className="mx-auto max-w-4xl space-y-4">
-          <div className="flex items-center justify-between border-b border-line pb-3">
+      {/* 右侧表单内容（放宽至 max-w-6xl 适配宽屏） */}
+      <main className="flex-1 overflow-y-auto p-4 lg:p-6">
+        <form onSubmit={handleSave} noValidate className="mx-auto max-w-6xl space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
             <div>
-              <h2 className="text-sm font-semibold text-ink">
-                {NAV_ITEMS.find((i) => i.id === section)?.label}
-              </h2>
-              <p className="text-[11px] text-muted">
-                密钥与 Webhook 地址均以脱敏占位符回显；未修改时保存将保留原值。
-              </p>
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-semibold text-ink">{activeNav?.label}</h2>
+                {form.formState.isDirty ? <Badge variant="warn">有未保存变更</Badge> : null}
+              </div>
+              <p className="text-xs text-muted">{activeNav?.subtitle}</p>
             </div>
             {section !== "system" && (
               <Button type="submit" disabled={saving || settingsQuery.isLoading}>
                 <Save className="h-3.5 w-3.5" />
-                {saving ? "保存中..." : "保存设置"}
+                {saving ? "保存中…" : "保存设置"}
               </Button>
             )}
           </div>
@@ -373,7 +556,7 @@ export function SettingsPage() {
             <div className="space-y-4">
               <div className="grid gap-3 rounded border border-line bg-panel p-4 md:grid-cols-2">
                 <div className="space-y-1.5">
-                  <label className="text-[11px] font-medium text-muted">运行环境</label>
+                  <label className="text-xs font-medium text-muted">运行环境</label>
                   <Controller
                     control={form.control}
                     name="mode"
@@ -393,7 +576,7 @@ export function SettingsPage() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-[11px] font-medium text-muted">HTTP 代理地址</label>
+                  <label className="text-xs font-medium text-muted">HTTP 代理地址</label>
                   <Input
                     placeholder="如 http://127.0.0.1:7890"
                     className="num"
@@ -403,10 +586,10 @@ export function SettingsPage() {
 
                 {needsLiveConfirm && (
                   <div className="space-y-1.5 rounded border border-down/50 bg-down/10 p-3 md:col-span-2">
-                    <div className="text-xs font-medium text-down">
+                    <div className="text-sm font-medium text-down">
                       危险操作：正在切换到实盘（LIVE）模式
                     </div>
-                    <p className="text-[11px] text-muted">
+                    <p className="text-xs text-muted">
                       请输入大写 <strong className="num text-ink">LIVE</strong> 确认切换。切换前请先完成测试连接并确认风控护栏阈值。
                     </p>
                     <Input
@@ -418,34 +601,36 @@ export function SettingsPage() {
                 )}
 
                 <div className="space-y-1.5">
-                  <label className="text-[11px] font-medium text-muted">
-                    测试网 API Key
-                  </label>
-                  <Input className="num" {...form.register("testnetApiKey")} />
+                  <label className="text-xs font-medium text-muted">测试网 API Key</label>
+                  <Input
+                    placeholder="未配置（留空保持原值）"
+                    className="num"
+                    {...form.register("testnetApiKey")}
+                  />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-[11px] font-medium text-muted">
-                    测试网 API Secret
-                  </label>
+                  <label className="text-xs font-medium text-muted">测试网 API Secret</label>
                   <Input
                     type="password"
+                    placeholder="未配置（留空保持原值）"
                     className="num"
                     {...form.register("testnetApiSecret")}
                   />
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-[11px] font-medium text-muted">
-                    实盘 API Key
-                  </label>
-                  <Input className="num" {...form.register("apiKey")} />
+                  <label className="text-xs font-medium text-muted">实盘 API Key</label>
+                  <Input
+                    placeholder="未配置（留空保持原值）"
+                    className="num"
+                    {...form.register("apiKey")}
+                  />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-[11px] font-medium text-muted">
-                    实盘 API Secret
-                  </label>
+                  <label className="text-xs font-medium text-muted">实盘 API Secret</label>
                   <Input
                     type="password"
+                    placeholder="未配置（留空保持原值）"
                     className="num"
                     {...form.register("apiSecret")}
                   />
@@ -455,8 +640,8 @@ export function SettingsPage() {
               <div className="rounded border border-line bg-panel p-4">
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="text-xs font-semibold text-ink">连通性自检</div>
-                    <p className="text-[11px] text-muted">
+                    <div className="text-sm font-semibold text-ink">连通性自检</div>
+                    <p className="text-xs text-muted">
                       验证代理、币安 RTT、时钟偏移、API 鉴权及通知 Webhook 状态。
                     </p>
                   </div>
@@ -467,7 +652,7 @@ export function SettingsPage() {
                     disabled={testing}
                   >
                     <Wifi className="h-3.5 w-3.5" />
-                    {testing ? "检测中..." : "测试连接"}
+                    {testing ? "检测中…" : "测试连接"}
                   </Button>
                 </div>
 
@@ -501,7 +686,7 @@ export function SettingsPage() {
                       </span>
                     </div>
                     {testResult.messages.length > 0 && (
-                      <ul className="list-inside list-disc space-y-0.5 text-[11px] text-muted">
+                      <ul className="list-inside list-disc space-y-0.5 text-xs text-muted">
                         {testResult.messages.map((m, idx) => (
                           <li key={idx}>{m}</li>
                         ))}
@@ -515,31 +700,28 @@ export function SettingsPage() {
 
           {section === "strategy_risk" && (
             <div className="space-y-4">
-              <div className="space-y-2 rounded border border-line bg-panel p-4">
-                <h3 className="text-xs font-semibold text-ink">双策略运行开关与扫描池</h3>
+              <div className="space-y-3 rounded border border-line bg-panel p-4">
+                <h3 className="text-sm font-semibold text-ink">双策略运行开关与扫描池</h3>
                 <div className="grid gap-2 md:grid-cols-2">
                   {switchField("enable_s1_donchian", "策略一 · 唐奇安通道突破 (1h)")}
                   {switchField("s1_enable_short", "策略一 · 允许顺势做空")}
                   {switchField("enable_s2a_squeeze_long", "策略二 2A · 轧空加速做多 (15m)")}
                   {switchField("enable_s2b_exhaustion_short", "策略二 2B · 滞涨撤退做空 (15m)")}
-                  {switchField("include_watchlist_in_scan", "将自选币列表加入扫描范围")}
-                </div>
-                <div className="grid gap-3 pt-2 md:grid-cols-3">
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">策略一最小成交额 (USDT)</label>
-                    <Input type="number" className="num" {...form.register("s1_min_quote_volume")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">策略二最小成交额 (USDT)</label>
-                    <Input type="number" className="num" {...form.register("s2_min_quote_volume")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">扫描轮询间隔 (秒)</label>
-                    <Input type="number" className="num" {...form.register("poll_interval_sec")} />
+                  <div className="md:col-span-2">
+                    {switchField("include_watchlist_in_scan", "将自选币列表加入扫描范围")}
                   </div>
                 </div>
-                <div className="space-y-1 pt-1">
-                  <label className="text-[11px] text-muted">
+                <div className="grid gap-3 pt-1 md:grid-cols-3">
+                  {numField("s1_min_quote_volume", "策略一最小成交额 (USDT)", {
+                    hint: `≈ ${formatVolume(watchS1Vol)} USDT`,
+                  })}
+                  {numField("s2_min_quote_volume", "策略二最小成交额 (USDT)", {
+                    hint: `≈ ${formatVolume(watchS2Vol)} USDT`,
+                  })}
+                  {numField("poll_interval_sec", "扫描轮询间隔 (10–300 秒)")}
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs text-muted">
                     策略一候选币池（逗号分隔，如 BTCUSDT,ETHUSDT,SOLUSDT）
                   </label>
                   <Input className="num uppercase" {...form.register("s1_pool_text")} />
@@ -547,52 +729,19 @@ export function SettingsPage() {
               </div>
 
               <div className="space-y-3 rounded border border-line bg-panel p-4">
-                <h3 className="text-xs font-semibold text-ink">资金与风控护栏（硬限制）</h3>
-                <div className="grid gap-3 md:grid-cols-3">
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">模拟盘初始本金 (USDT)</label>
-                    <Input type="number" className="num" {...form.register("paper_initial_usdt")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">默认逐仓杠杆 (x)</label>
-                    <Input type="number" className="num" {...form.register("leverage")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">单笔风险比例 (%)</label>
-                    <Input type="number" step="0.1" className="num" {...form.register("risk_per_trade_pct")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">最大名义仓位/净值比</label>
-                    <Input type="number" step="0.1" className="num" {...form.register("max_notional_equity_ratio")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">最大同时持仓数</label>
-                    <Input type="number" className="num" {...form.register("max_concurrent_positions")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">单日最大亏损熔断 (%)</label>
-                    <Input type="number" step="0.5" className="num" {...form.register("daily_max_loss_pct")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">总最大回撤急停 (%)</label>
-                    <Input type="number" step="0.5" className="num" {...form.register("max_drawdown_pct")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">单笔名义上限 (USDT)</label>
-                    <Input type="number" className="num" {...form.register("max_single_order_usdt")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">胖手指二次确认阈值 (USDT)</label>
-                    <Input type="number" className="num" {...form.register("fat_finger_confirm_usdt")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">模拟手续费率</label>
-                    <Input type="number" step="0.0001" className="num" {...form.register("fee_rate")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-muted">模拟滑点率</label>
-                    <Input type="number" step="0.0001" className="num" {...form.register("slippage_rate")} />
-                  </div>
+                <h3 className="text-sm font-semibold text-ink">资金与风控护栏（硬限制）</h3>
+                <div className="grid gap-x-4 gap-y-2 md:grid-cols-3 xl:grid-cols-4">
+                  {numField("paper_initial_usdt", "模拟盘初始本金 (USDT, ≥10)")}
+                  {numField("leverage", "默认逐仓杠杆 (1–10x)")}
+                  {numField("risk_per_trade_pct", "单笔风险比例 (0.2–10%)", { step: "0.1" })}
+                  {numField("max_notional_equity_ratio", "最大仓位/净值比 (0.1–3)", { step: "0.1" })}
+                  {numField("max_concurrent_positions", "最大同时持仓数 (1–10)")}
+                  {numField("daily_max_loss_pct", "单日最大亏损熔断 (1–30%)", { step: "0.5" })}
+                  {numField("max_drawdown_pct", "总最大回撤急停 (5–60%)", { step: "0.5" })}
+                  {numField("max_single_order_usdt", "单笔名义上限 (USDT, ≥10)")}
+                  {numField("fat_finger_confirm_usdt", "胖手指确认阈值 (USDT, ≥0)")}
+                  {numField("fee_rate", "模拟手续费率 (0–0.02)", { step: "0.0001" })}
+                  {numField("slippage_rate", "模拟滑点率 (0–0.02)", { step: "0.0001" })}
                 </div>
               </div>
             </div>
@@ -601,22 +750,34 @@ export function SettingsPage() {
           {section === "notify" && (
             <div className="space-y-3 rounded border border-line bg-panel p-4">
               <div className="space-y-1.5">
-                <label className="text-[11px] font-medium text-muted">
+                <label className="text-xs font-medium text-muted">
                   告警 Webhook 地址（钉钉 / 飞书 / Telegram / 企业微信）
                 </label>
-                <Input
-                  type="password"
-                  className="num"
-                  placeholder="https://..."
-                  {...form.register("notifyWebhookUrl")}
-                />
+                <div className="relative">
+                  <Input
+                    type={showWebhook ? "text" : "password"}
+                    className="num pr-10"
+                    placeholder="https://…（留空保持原值）"
+                    {...form.register("notifyWebhookUrl")}
+                  />
+                  <button
+                    type="button"
+                    aria-label={showWebhook ? "隐藏 Webhook 地址" : "显示 Webhook 地址"}
+                    onClick={() => setShowWebhook((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink"
+                  >
+                    {showWebhook ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               <div className="grid gap-2 md:grid-cols-2">
                 {switchField("notify_on_fill", "成交通知", "策略或手动成交时发送提醒")}
                 {switchField("notify_on_stop_loss", "止损 / 熔断通知", "触发止损或日亏熔断时立刻推送")}
                 {switchField("notify_on_disconnect", "断线告警", "行情流或引擎心跳断开时通知")}
                 {switchField("notify_on_error", "系统异常通知", "下单拒绝或未捕获异常时通知")}
-                {switchField("notify_sound", "浏览器提示音", "严重告警时播放本地提示音")}
+                <div className="md:col-span-2">
+                  {switchField("notify_sound", "浏览器提示音", "严重告警时播放本地提示音")}
+                </div>
               </div>
             </div>
           )}
@@ -624,57 +785,103 @@ export function SettingsPage() {
           {section === "system" && (
             <div className="space-y-4">
               <div className="space-y-3 rounded border border-line bg-panel p-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="text-xs font-semibold text-ink">前端 Mock 离线调试模式</div>
-                    <p className="text-[11px] text-muted">
-                      开启后无需启动后端或 Redis，所有盘面、回测与账本数据均走本地高保真仿真。
+                    <div className="text-sm font-semibold text-ink">前端 Mock 离线调试模式</div>
+                    <p className="text-xs text-muted">
+                      开启后无需启动后端或 Redis，切换时将自动清理旧缓存并重置自选币与行情基准价。
                     </p>
                   </div>
                   <Switch
                     checked={mockMode}
                     onCheckedChange={(checked) => {
-                      setMockMode(checked);
-                      wsClient.reconnectNow();
+                      switchMockMode(checked, queryClient);
                       toast.info(checked ? "已切换至 Mock 仿真模式" : "已切回真实后端模式");
                     }}
                   />
                 </div>
 
-                <div className="grid gap-3 pt-2 md:grid-cols-2">
+                {mockMode ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-warn/40 bg-warn/10 px-3 py-2.5">
+                    <div>
+                      <div className="text-xs font-medium text-warn">模拟断线演练（Mock 专用）</div>
+                      <div className="text-xs text-muted">
+                        可在无后端环境下验证顶部断线横幅、盘面开仓锁定与 REST 应急提醒。
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          ["ONLINE", "正常在线"],
+                          ["DISCONNECTED", "模拟 WS 断开"],
+                          ["STALE", "模拟 WS 超时"],
+                        ] as const
+                      ).map(([modeKey, label]) => (
+                        <Button
+                          key={modeKey}
+                          type="button"
+                          size="xs"
+                          variant={mockDisconnectMode === modeKey ? "warn" : "outline"}
+                          onClick={() => handleMockDisconnect(modeKey)}
+                        >
+                          {label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="grid gap-3 pt-1 md:grid-cols-3">
                   <div className="space-y-1">
-                    <label className="text-[11px] text-muted">
+                    <label className="text-xs text-muted">
                       REST Base URL（留空走 Vite 代理）
                     </label>
                     <Input
                       value={localRest}
-                      onChange={(e) => setLocalRest(e.target.value)}
+                      onChange={(e) => {
+                        setLocalRest(e.target.value);
+                        if (endpointErrors.rest) setEndpointErrors((p) => ({ ...p, rest: undefined }));
+                      }}
                       placeholder="留空或如 http://127.0.0.1:8000"
-                      className="num"
+                      aria-invalid={Boolean(endpointErrors.rest)}
+                      className={cn("num", endpointErrors.rest && "border-down")}
                     />
+                    <p className="min-h-[16px] text-xs text-down">{endpointErrors.rest ?? ""}</p>
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[11px] text-muted">WebSocket URL</label>
+                    <label className="text-xs text-muted">WebSocket URL</label>
                     <Input
                       value={localWs}
-                      onChange={(e) => setLocalWs(e.target.value)}
+                      onChange={(e) => {
+                        setLocalWs(e.target.value);
+                        if (endpointErrors.ws) setEndpointErrors((p) => ({ ...p, ws: undefined }));
+                      }}
                       placeholder="ws://127.0.0.1:8000/ws"
-                      className="num"
+                      aria-invalid={Boolean(endpointErrors.ws)}
+                      className={cn("num", endpointErrors.ws && "border-down")}
                     />
+                    <p className="min-h-[16px] text-xs text-down">{endpointErrors.ws ?? ""}</p>
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[11px] text-muted">
-                      本地胖手指确认阈值 (USDT)
+                    <label className="text-xs text-muted">
+                      本地胖手指确认阈值 (USDT, &gt;0)
                     </label>
                     <Input
                       type="number"
                       value={localFatFinger}
-                      onChange={(e) => setLocalFatFinger(e.target.value)}
-                      className="num"
+                      onChange={(e) => {
+                        setLocalFatFinger(e.target.value);
+                        if (endpointErrors.fatFinger) {
+                          setEndpointErrors((p) => ({ ...p, fatFinger: undefined }));
+                        }
+                      }}
+                      aria-invalid={Boolean(endpointErrors.fatFinger)}
+                      className={cn("num", endpointErrors.fatFinger && "border-down")}
                     />
+                    <p className="min-h-[16px] text-xs text-down">{endpointErrors.fatFinger ?? ""}</p>
                   </div>
                 </div>
-                <div className="pt-1">
+                <div>
                   <Button
                     type="button"
                     variant="secondary"
@@ -688,7 +895,7 @@ export function SettingsPage() {
 
               <div className="space-y-3 rounded border border-line bg-panel p-4">
                 <div className="flex items-center justify-between">
-                  <div className="text-xs font-semibold text-ink">服务与心跳诊断</div>
+                  <div className="text-sm font-semibold text-ink">服务与心跳诊断</div>
                   <Button
                     type="button"
                     variant="outline"
@@ -699,9 +906,9 @@ export function SettingsPage() {
                     立即检测
                   </Button>
                 </div>
-                <div className="grid gap-2 text-xs md:grid-cols-3">
+                <div className="grid gap-2 text-sm md:grid-cols-3">
                   <div className="rounded border border-line bg-canvas p-2.5">
-                    <div className="text-[10px] text-muted">前端 WS 状态</div>
+                    <div className="text-xs text-muted">前端 WS 状态</div>
                     <div className="mt-1">
                       <Badge
                         variant={
@@ -717,26 +924,26 @@ export function SettingsPage() {
                     </div>
                   </div>
                   <div className="rounded border border-line bg-canvas p-2.5">
-                    <div className="text-[10px] text-muted">后端引擎心跳</div>
+                    <div className="text-xs text-muted">后端引擎心跳</div>
                     <div className="mt-1 flex items-center gap-2">
                       <Badge variant={health?.engineAlive ? "up" : "down"}>
                         {health?.engineAlive ? "ALIVE" : "OFFLINE"}
                       </Badge>
-                      <span className="num text-[10px] text-muted">
+                      <span className="num text-xs text-muted">
                         {formatFullTime(health?.lastEngineHeartbeatTs)}
                       </span>
                     </div>
                   </div>
                   <div className="rounded border border-line bg-canvas p-2.5">
-                    <div className="text-[10px] text-muted">行情流 / 私有流</div>
-                    <div className="num mt-1 text-[11px] text-ink">
+                    <div className="text-xs text-muted">行情流 / 私有流</div>
+                    <div className="num mt-1 text-xs text-ink">
                       Spot: {health?.wsSpot ?? "--"} · Fut: {health?.wsFutures ?? "--"} · Priv:{" "}
                       {health?.wsPrivate ?? "--"}
                     </div>
                   </div>
                   <div className="rounded border border-line bg-canvas p-2.5 md:col-span-3">
-                    <div className="text-[10px] text-muted">后端基础设施（只读）</div>
-                    <div className="num mt-1 text-[11px] text-muted">
+                    <div className="text-xs text-muted">后端基础设施（只读）</div>
+                    <div className="num mt-1 text-xs text-muted">
                       Redis: {settingsQuery.data?.redisUrl ?? "--"} · Gateway:{" "}
                       {settingsQuery.data?.gatewayHost ?? "--"}:
                       {settingsQuery.data?.gatewayPort ?? "--"}
