@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "binance-trading-backend"
+version = "1.0.0"
+description = "Async dual-process Binance Futures trading engine and FastAPI gateway"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "aiohttp>=3.11.0",
+    "ccxt>=4.4.0",
+    "redis>=5.2.0",
+    "aiosqlite>=0.20.0",
+    "pyarrow>=18.0.0",
+    "duckdb>=1.2.0",
+    "structlog>=24.4.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.6.0",
+    "mypy>=1.13.0",
+]
+
+[project.scripts]
+binance-engine = "binance_bot.engine.runner:main"
+binance-gateway = "binance_bot.gateway.app:main"
+binance-launcher = "binance_bot.launcher:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

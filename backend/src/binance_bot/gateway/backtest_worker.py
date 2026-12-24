@@ -1,0 +1,396 @@
+"""基于 ProcessPoolExecutor 的独立进程回测工作池（兼容 Windows spawn）。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+import uuid
+from collections import defaultdict
+from concurrent.futures import Future, ProcessPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import redis as sync_redis
+
+from binance_bot.bus.base import PUB_BACKTEST
+from binance_bot.config.settings import BotConfig, MARKET_DIR, normalize_market, normalize_symbol, to_binance_symbol
+from binance_bot.core.backtest import simulate_s1_backtest, simulate_s2_backtest
+from binance_bot.data.market_store import TIMEFRAME_MS, MarketDataStore
+from binance_bot.data.repository import TradingRepository
+from binance_bot.execution.binance_rest import BinanceRestClient
+from binance_bot.logging_setup import get_logger
+
+
+def _publish_progress_sync(redis_url: str, job_id: str, pct: int, stage: str, status: str = "RUNNING") -> None:
+    try:
+        client = sync_redis.from_url(redis_url, decode_responses=True, socket_timeout=2.0)
+        try:
+            client.publish(
+                PUB_BACKTEST,
+                json.dumps({"jobId": job_id, "progress": pct, "stage": stage, "status": status}, ensure_ascii=False),
+            )
+        finally:
+            client.close()
+    except Exception:
+        return
+
+
+def _compute_advanced_stats(
+    equity_curve: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    candles: list[dict[str, Any]],
+    initial_usdt: float,
+    timeframe: str,
+) -> dict[str, Any]:
+    """补充年化收益、夏普、索提诺、水下回撤序列、月度收益热力图与盈亏分布。"""
+    step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
+    periods_per_year = max(1.0, (365.0 * 86_400_000.0) / float(step_ms))
+
+    drawdown_curve: list[dict[str, Any]] = []
+    returns: list[float] = []
+    peak = initial_usdt
+    base_close = float(candles[0]["close"]) if candles else 0.0
+    candle_close_map = {int(c["ts"]): float(c["close"]) for c in candles}
+
+    eq_out: list[dict[str, Any]] = []
+    for idx, pt in enumerate(equity_curve):
+        eq = float(pt["equity"])
+        ts = int(pt.get("ts") or 0)
+        if eq > peak:
+            peak = eq
+        dd_pct = max(0.0, (peak - eq) / peak * 100.0) if peak > 0 else 0.0
+        drawdown_curve.append({"ts": ts, "time": pt["time"], "drawdownPct": round(-dd_pct, 4)})
+        if idx > 0:
+            prev_eq = float(equity_curve[idx - 1]["equity"])
+            if prev_eq > 0:
+                returns.append((eq - prev_eq) / prev_eq)
+        bm = None
+        if base_close > 0 and ts in candle_close_map:
+            bm = round(initial_usdt * (candle_close_map[ts] / base_close), 4)
+        eq_out.append({"ts": ts, "time": pt["time"], "equity": round(eq, 4), "benchmark": bm})
+
+    final_eq = float(equity_curve[-1]["equity"]) if equity_curve else initial_usdt
+    bars = len(equity_curve)
+    years = max(1.0 / 365.0, (bars * step_ms) / (365.0 * 86_400_000.0))
+    if initial_usdt > 0 and final_eq > 0:
+        ann_ret = ((final_eq / initial_usdt) ** (1.0 / years) - 1.0) * 100.0
+        ann_ret = max(-99.99, min(9999.0, ann_ret))
+    else:
+        ann_ret = -100.0
+
+    sharpe = 0.0
+    sortino = 0.0
+    if len(returns) >= 2:
+        mean_r = sum(returns) / len(returns)
+        var_r = sum((r - mean_r) ** 2 for r in returns) / len(returns)
+        std_r = math.sqrt(var_r)
+        if std_r > 0:
+            sharpe = (mean_r / std_r) * math.sqrt(periods_per_year)
+        downside = [min(0.0, r) for r in returns]
+        down_var = sum(d * d for d in downside) / len(downside)
+        down_std = math.sqrt(down_var)
+        if down_std > 0:
+            sortino = (mean_r / down_std) * math.sqrt(periods_per_year)
+
+    # 月度收益热力图
+    month_bounds: dict[str, list[float]] = defaultdict(list)
+    for pt in eq_out:
+        ts = int(pt["ts"])
+        if ts <= 0:
+            continue
+        dt = datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc)
+        mk = f"{dt.year:04d}-{dt.month:02d}"
+        month_bounds[mk].append(float(pt["equity"]))
+    monthly_returns = []
+    for mk in sorted(month_bounds):
+        vals = month_bounds[mk]
+        if vals and vals[0] > 0:
+            ret_pct = (vals[-1] - vals[0]) / vals[0] * 100.0
+            monthly_returns.append({"month": mk, "returnPct": round(ret_pct, 2)})
+
+    # 单笔盈亏直方图与持仓时长散点
+    chrono_trades = list(reversed(trades))
+    closed_pnls: list[float] = []
+    holding_scatter: list[dict[str, Any]] = []
+    open_ts_by_side: list[int] = []
+    for t in chrono_trades:
+        side = str(t.get("side") or "")
+        if side.startswith("OPEN_"):
+            open_ts_by_side.append(int(t.get("ts") or 0))
+        elif t.get("pnl") is not None:
+            pnl_val = float(t["pnl"])
+            closed_pnls.append(pnl_val)
+            close_ts = int(t.get("ts") or 0)
+            open_ts = open_ts_by_side[0] if open_ts_by_side else close_ts
+            if side.startswith("CLOSE_") and open_ts_by_side:
+                open_ts_by_side.pop(0)
+            hold_hours = max(0.0, (close_ts - open_ts) / 3_600_000.0)
+            holding_scatter.append({"hours": round(hold_hours, 2), "pnl": round(pnl_val, 4), "side": side})
+
+    pnl_dist: list[dict[str, Any]] = []
+    if closed_pnls:
+        min_p = min(closed_pnls)
+        max_p = max(closed_pnls)
+        buckets = 10
+        span = max_p - min_p
+        if span <= 0:
+            pnl_dist.append({"range": f"{min_p:.1f}", "count": len(closed_pnls)})
+        else:
+            step = span / buckets
+            counts = [0] * buckets
+            for p in closed_pnls:
+                idx = min(buckets - 1, int((p - min_p) / step))
+                counts[idx] += 1
+            for i, c in enumerate(counts):
+                lo = min_p + i * step
+                hi = lo + step
+                pnl_dist.append({"range": f"{lo:.1f}~{hi:.1f}", "count": c})
+
+    return {
+        "annualizedReturnPct": round(ann_ret, 2),
+        "sharpeRatio": round(sharpe, 2),
+        "sortinoRatio": round(sortino, 2),
+        "equityCurve": eq_out,
+        "drawdownCurve": drawdown_curve,
+        "monthlyReturns": monthly_returns,
+        "pnlDistribution": pnl_dist,
+        "holdingScatter": holding_scatter,
+    }
+
+
+def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """模块顶层可序列化回测任务函数（Windows spawn 安全），在独立进程中执行。"""
+    job_id = str(payload["job_id"])
+    run_id = str(payload["run_id"])
+    redis_url = str(payload["redis_url"])
+    market_dir = Path(str(payload["market_dir"]))
+    cfg = BotConfig.model_validate(payload["config"])
+
+    strategy = str(payload["strategy"])
+    symbol = str(payload["symbol"])
+    market = str(payload["market"])
+    timeframe = str(payload["timeframe"])
+    start_ms = int(payload["start_ms"])
+    end_ms = int(payload["end_ms"])
+    initial_usdt = float(payload["initial_usdt"])
+    enable_short = bool(payload.get("enable_short", True))
+
+    store = MarketDataStore(market_dir=market_dir)
+    candles = store.load_klines(symbol, timeframe, start_ms, end_ms, market=market)
+    if not candles:
+        raise ValueError(f"本地数据湖未找到 {symbol} ({market}/{timeframe}) K线数据")
+
+    def _on_progress(frac: float) -> None:
+        pct = 20 + int(max(0.0, min(1.0, frac)) * 70)
+        _publish_progress_sync(redis_url, job_id, pct, "事件驱动回放中")
+
+    if strategy == "s1_donchian":
+        raw_res = simulate_s1_backtest(
+            candles=candles,
+            symbol=symbol,
+            timeframe=timeframe,
+            initial_usdt=initial_usdt,
+            cfg=cfg,
+            enable_short=enable_short,
+            progress_cb=_on_progress,
+        )
+    else:
+        oi_hist, ratio_hist, fund_hist = store.load_derivatives(
+            symbol, start_ms - 2 * 3600 * 1000, end_ms
+        )
+        raw_res = simulate_s2_backtest(
+            candles_15m=candles,
+            oi_hist=oi_hist,
+            taker_ratio_hist=ratio_hist,
+            funding_hist=fund_hist,
+            symbol=symbol,
+            sub_strategy=strategy,
+            initial_usdt=initial_usdt,
+            cfg=cfg,
+            progress_cb=_on_progress,
+        )
+
+    _publish_progress_sync(redis_url, job_id, 92, "计算高级绩效指标")
+    summary = raw_res["summary"]
+    trades = raw_res["trades"]
+    adv = _compute_advanced_stats(raw_res["equity_curve"], trades, candles, initial_usdt, timeframe)
+    slippage_loss = sum(float(t.get("cost") or 0.0) * float(cfg.slippage_rate) for t in trades)
+
+    markers = [
+        {
+            "ts": int(t.get("ts") or 0),
+            "side": str(t.get("side") or ""),
+            "price": float(t.get("price") or 0.0),
+            "quantity": float(t.get("amount") or 0.0),
+            "pnl": t.get("pnl"),
+            "reason": str(t.get("reason") or ""),
+        }
+        for t in reversed(trades)
+    ]
+
+    result = {
+        "runId": run_id,
+        "jobId": job_id,
+        "status": "DONE",
+        "config": payload["request_meta"],
+        "metrics": {
+            "initialUsdt": float(summary["initial_usdt"]),
+            "finalEquity": float(summary["final_equity"]),
+            "totalReturnPct": float(summary["total_return_pct"]),
+            "annualizedReturnPct": adv["annualizedReturnPct"],
+            "buyAndHoldPct": float(summary["buy_and_hold_pct"]),
+            "maxDrawdownPct": float(summary["max_drawdown_pct"]),
+            "sharpeRatio": adv["sharpeRatio"],
+            "sortinoRatio": adv["sortinoRatio"],
+            "winRatePct": float(summary["win_rate_pct"]),
+            "profitFactor": float(summary["profit_factor"]),
+            "maxConsecutiveLosses": int(summary["max_consecutive_losses"]),
+            "tradeCount": int(summary["trade_count"]),
+            "closedTrades": int(summary["closed_trades"]),
+            "winTrades": int(summary["win_trades"]),
+            "lossTrades": int(summary["loss_trades"]),
+            "totalFees": float(summary["total_fees"]),
+            "slippageLoss": round(slippage_loss, 4),
+            "fundingPnl": float(summary["funding_pnl"]),
+            "barCount": int(summary["bar_count"]),
+            "startTime": str(summary["start_time"]),
+            "endTime": str(summary["end_time"]),
+            "oiPoints": summary.get("oi_points"),
+            "ratioPoints": summary.get("ratio_points"),
+        },
+        "klines": candles[-1500:],
+        "markers": markers,
+        "equityCurve": adv["equityCurve"],
+        "drawdownCurve": adv["drawdownCurve"],
+        "monthlyReturns": adv["monthlyReturns"],
+        "pnlDistribution": adv["pnlDistribution"],
+        "holdingScatter": adv["holdingScatter"],
+        "trades": trades,
+        "note": str(summary.get("note") or ""),
+        "createdAtTs": int(time.time() * 1000),
+    }
+    _publish_progress_sync(redis_url, job_id, 100, "回测完成", status="DONE")
+    return result
+
+
+class BacktestManager:
+    """网关侧托管的异步回测进程池管理器。"""
+
+    def __init__(
+        self,
+        *,
+        redis_url: str,
+        rest: BinanceRestClient,
+        store: MarketDataStore,
+        repo: TradingRepository,
+        max_workers: int = 2,
+    ) -> None:
+        self.redis_url = redis_url
+        self.rest = rest
+        self.store = store
+        self.repo = repo
+        self._executor = ProcessPoolExecutor(max_workers=max_workers)
+        self._jobs: dict[str, Future[dict[str, Any]]] = {}
+        self._logger = get_logger("gateway.backtest")
+
+    def shutdown(self) -> None:
+        for fut in self._jobs.values():
+            fut.cancel()
+        self._jobs.clear()
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def cancel(self, job_id: str) -> bool:
+        fut = self._jobs.get(job_id)
+        if fut is None:
+            return False
+        canceled = fut.cancel()
+        if canceled:
+            self._jobs.pop(job_id, None)
+            _publish_progress_sync(self.redis_url, job_id, 0, "回测已取消", status="CANCELED")
+        return canceled
+
+    async def run(self, req: dict[str, Any], base_cfg: BotConfig) -> dict[str, Any]:
+        """先在协程中增量同步缺失行情数据，再提交子进程池执行 CPU 回测。"""
+        job_id = uuid.uuid4().hex[:16]
+        run_id = f"bt_{int(time.time())}_{job_id[:6]}"
+
+        strategy = str(req.get("strategy") or "s1_donchian").strip()
+        if strategy == "s2_oi_funding":
+            e2a = bool(req.get("enable2a", True))
+            e2b = bool(req.get("enable2b", True))
+            if e2a and e2b:
+                strategy = "s2_both"
+            elif e2a:
+                strategy = "s2a_squeeze_long"
+            elif e2b:
+                strategy = "s2b_exhaustion_short"
+            else:
+                raise ValueError("策略二至少需勾选 2A 或 2B 中的一个子策略")
+
+        symbol = to_binance_symbol(normalize_symbol(str(req.get("symbol") or "ETHUSDT")))
+        market = "futures" if strategy != "s1_donchian" else normalize_market(str(req.get("market") or "futures"))
+        timeframe = "15m" if strategy != "s1_donchian" else str(req.get("timeframe") or "1h")
+        initial_usdt = float(req.get("initialUsdt") or base_cfg.paper_initial_usdt)
+
+        cfg = base_cfg.model_copy(
+            update={
+                "fee_rate": float(req["feeRate"]) if req.get("feeRate") is not None else base_cfg.fee_rate,
+                "slippage_rate": float(req["slippageRate"]) if req.get("slippageRate") is not None else base_cfg.slippage_rate,
+            }
+        )
+
+        end_ms = int(req.get("endTs") or int(time.time() * 1000))
+        if strategy == "s1_donchian":
+            limit = max(220, min(int(req.get("limit") or 720), 5000))
+            step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
+            start_ms = int(req["startTs"]) if req.get("startTs") else (end_ms - limit * step_ms)
+            _publish_progress_sync(self.redis_url, job_id, 5, "增量同步历史 K 线")
+            await self.store.sync_klines(self.rest, symbol, timeframe, start_ms, end_ms, market=market)
+        else:
+            days = max(2, min(int(req.get("days") or 7), 28))
+            eval_start_ms = int(req["startTs"]) if req.get("startTs") else (end_ms - days * 86_400_000)
+            start_ms = eval_start_ms - 86_400_000
+            deriv_start = eval_start_ms - 2 * 3_600_000
+            _publish_progress_sync(self.redis_url, job_id, 5, "增量同步 15m K 线与衍生品数据")
+            await self.store.sync_klines(self.rest, symbol, "15m", start_ms, end_ms, market="futures")
+            await self.store.sync_derivatives(self.rest, symbol, deriv_start, end_ms)
+
+        payload = {
+            "job_id": job_id,
+            "run_id": run_id,
+            "redis_url": self.redis_url,
+            "market_dir": str(MARKET_DIR),
+            "config": cfg.model_dump(mode="json"),
+            "strategy": strategy,
+            "symbol": symbol,
+            "market": market,
+            "timeframe": timeframe,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "initial_usdt": initial_usdt,
+            "enable_short": bool(req.get("enableShort", cfg.s1_enable_short)),
+            "request_meta": req,
+        }
+        loop = asyncio.get_running_loop()
+        std_fut = self._executor.submit(execute_backtest_job, payload)
+        self._jobs[job_id] = std_fut
+        try:
+            result = await asyncio.wrap_future(std_fut, loop=loop)
+        finally:
+            self._jobs.pop(job_id, None)
+
+        await self.repo.save_backtest_run(
+            run_id=run_id,
+            strategy=strategy,
+            symbol=symbol,
+            market=market,
+            timeframe=timeframe,
+            config=req,
+            metrics=result["metrics"],
+            result=result,
+            created_at_ms=result["createdAtTs"],
+        )
+        return result

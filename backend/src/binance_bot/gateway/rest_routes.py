@@ -1,0 +1,417 @@
+"""FastAPI /api/v1/* REST 路由（完整对齐 FRONTEND_SPEC 与 BACKEND_SPEC）。"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any, Literal
+
+from fastapi import APIRouter, Query, Request
+
+from binance_bot.bus.base import SNAP_ACCOUNT, SNAP_HEALTH
+from binance_bot.config.schemas import (
+    BacktestRunRequest,
+    ClosePositionRequest,
+    PlaceOrderRequest,
+    SettingsUpdateRequest,
+    StrategyControlRequest,
+)
+from binance_bot.config.settings import (
+    is_masked_secret,
+    load_config,
+    load_env_settings,
+    mask_secret,
+    save_config,
+    to_binance_symbol,
+    update_env_file,
+    validate_config,
+)
+from binance_bot.data.market_store import TIMEFRAME_MS
+from binance_bot.engine.notifier import AlertNotifier
+from binance_bot.execution.binance_broker import BinanceBroker
+from binance_bot.execution.rate_limiter import BinanceRateLimiter
+
+router = APIRouter(prefix="/api/v1")
+
+
+class ApiError(Exception):
+    """统一业务异常，序列化为 {code, message, detail}。"""
+
+    def __init__(
+        self, status_code: int, code: str, message: str, detail: dict[str, Any] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.detail = detail or {}
+
+
+def _state(request: Request) -> Any:
+    return request.app.state
+
+
+@router.get("/system/health")
+async def get_health(request: Request) -> dict[str, Any]:
+    bus = _state(request).bus
+    now_ms = int(time.time() * 1000)
+    env = load_env_settings()
+    snap = await bus.get_snapshot(SNAP_HEALTH)
+    if not snap:
+        return {
+            "status": "DISCONNECTED",
+            "mode": env.run_mode,
+            "serverTs": now_ms,
+            "binanceRttMs": None,
+            "clockDriftMs": None,
+            "wsSpot": "idle",
+            "wsFutures": "idle",
+            "wsPrivate": "idle",
+            "engineAlive": False,
+            "lastEngineHeartbeatTs": 0,
+        }
+    hb = int(snap.get("lastEngineHeartbeatTs") or 0)
+    engine_alive = hb > 0 and (now_ms - hb) < 10_000
+    status = snap.get("status", "DISCONNECTED") if engine_alive else "DISCONNECTED"
+    return {**snap, "status": status, "serverTs": now_ms, "engineAlive": engine_alive}
+
+
+@router.get("/market/klines")
+async def get_klines(
+    request: Request,
+    symbol: str = Query("BTCUSDT"),
+    interval: str = Query("15m"),
+    limit: int = Query(500, ge=10, le=1500),
+    market: Literal["spot", "futures"] = Query("futures"),
+) -> list[dict[str, Any]]:
+    st = _state(request)
+    if interval not in TIMEFRAME_MS:
+        raise ApiError(400, "INVALID_INTERVAL", f"不支持的周期: {interval}")
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - (limit + 5) * TIMEFRAME_MS[interval]
+    try:
+        bars = await st.market_store.sync_klines(
+            st.rest, to_binance_symbol(symbol), interval, start_ms, now_ms, market=market
+        )
+        return bars[-limit:]
+    except Exception as exc:
+        raise ApiError(502, "MARKET_FETCH_FAILED", f"拉取 K 线失败: {exc}") from exc
+
+
+@router.get("/trading/snapshot")
+async def get_trading_snapshot(request: Request) -> dict[str, Any]:
+    st = _state(request)
+    snap = await st.bus.get_snapshot(SNAP_ACCOUNT)
+    if snap is not None:
+        return snap
+    cfg = load_config()
+    summary = await st.repo.get_records_summary(cfg.paper_initial_usdt, cfg.paper_initial_usdt)
+    return {
+        "mode": cfg.mode,
+        "balance": {
+            "walletBalance": cfg.paper_initial_usdt,
+            "availableBalance": cfg.paper_initial_usdt,
+            "usedMargin": 0.0,
+            "unrealizedPnl": 0.0,
+            "totalEquity": cfg.paper_initial_usdt,
+            "todayPnl": summary["todayPnl"],
+        },
+        "positions": [],
+        "openOrders": [],
+        "strategies": [],
+        "killSwitchState": {
+            "peakEquity": cfg.paper_initial_usdt,
+            "dailyStartEquity": cfg.paper_initial_usdt,
+            "dailyLossPct": 0.0,
+            "drawdownPct": 0.0,
+            "dailyBreakerActive": False,
+            "systemHalted": False,
+            "haltReason": "引擎尚未就绪或未连接",
+        },
+        "watchlist": cfg.watchlist,
+        "activeSymbol": cfg.symbol,
+        "activeMarket": cfg.market,
+        "serverTs": int(time.time() * 1000),
+    }
+
+
+async def _send_engine_cmd(request: Request, action: str, payload: dict[str, Any] | None = None, timeout: float = 8.0) -> dict[str, Any]:
+    try:
+        reply = await _state(request).bus.send_command(action, payload, timeout=timeout)
+    except TimeoutError as exc:
+        raise ApiError(504, "ENGINE_TIMEOUT", str(exc)) from exc
+    if not reply.ok:
+        raise ApiError(400, reply.error_code or "ENGINE_REJECTED", reply.error_message or "引擎拒绝请求")
+    return reply.data
+
+
+@router.post("/trading/orders")
+async def place_order(body: PlaceOrderRequest, request: Request) -> dict[str, Any]:
+    return await _send_engine_cmd(request, "PLACE_ORDER", body.model_dump())
+
+
+@router.delete("/trading/orders/{order_id}")
+async def cancel_order(
+    order_id: str, request: Request, symbol: str = Query("")
+) -> dict[str, Any]:
+    return await _send_engine_cmd(request, "CANCEL_ORDER", {"orderId": order_id, "symbol": symbol})
+
+
+@router.delete("/trading/orders")
+async def cancel_all_orders(request: Request, symbol: str | None = Query(None)) -> dict[str, Any]:
+    return await _send_engine_cmd(request, "CANCEL_ALL_ORDERS", {"symbol": symbol})
+
+
+@router.post("/trading/positions/close")
+async def close_positions(body: ClosePositionRequest, request: Request) -> dict[str, Any]:
+    return await _send_engine_cmd(request, "CLOSE_POSITION", body.model_dump())
+
+
+@router.post("/strategy/control")
+async def control_strategy(body: StrategyControlRequest, request: Request) -> dict[str, Any]:
+    timeout = 30.0 if body.action == "SCAN_ONCE" else 8.0
+    return await _send_engine_cmd(request, "STRATEGY_CONTROL", body.model_dump(), timeout=timeout)
+
+
+@router.get("/backtest/strategies")
+async def list_backtest_strategies() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "s1_donchian",
+            "name": "策略一 · 唐奇安通道突破 (1h)",
+            "timeframe": "1h",
+            "markets": ["futures", "spot"],
+            "summary": "顺大势、做突破：在 EMA200 同侧放量突破前 20 根高低点（DC20）且 ADX14>20 时入场，用 DC10+ATR 动态追踪止盈。",
+            "paramsSchema": [
+                {"key": "market", "label": "市场", "type": "select", "options": ["futures", "spot"], "default": "futures"},
+                {"key": "timeframe", "label": "周期", "type": "select", "options": ["15m", "1h", "4h"], "default": "1h"},
+                {"key": "limit", "label": "K线根数", "type": "number", "min": 220, "max": 5000, "default": 720},
+                {"key": "enableShort", "label": "允许做空", "type": "boolean", "default": True},
+            ],
+            "terms": [
+                {"term": "EMA200", "desc": "最近 200 根 K 线的加权均价，区分长期强弱趋势"},
+                {"term": "DC20 / DC10", "desc": "不含当前 K 线的前 20/10 根最高与最低价通道"},
+                {"term": "ADX14", "desc": "趋势强度打分（>20 过滤震荡横盘）"},
+                {"term": "ATR14", "desc": "近 14 根平均波动幅度，用于动态止损与防追高"},
+            ],
+        },
+        {
+            "id": "s2_oi_funding",
+            "name": "策略二 · OI+资金费率异动 (15m)",
+            "timeframe": "15m",
+            "markets": ["futures"],
+            "summary": "盯合约资金异动：2A 捕捉 OI 激增+买盘占优的轧空做多，2B 捕捉暴涨>=25% 后滞涨撤退确认做空。",
+            "paramsSchema": [
+                {"key": "days", "label": "回测天数", "type": "select", "options": [3, 7, 14, 28], "default": 7},
+                {"key": "enable2a", "label": "2A 轧空做多", "type": "boolean", "default": True},
+                {"key": "enable2b", "label": "2B 撤退做空", "type": "boolean", "default": True},
+            ],
+            "terms": [
+                {"term": "OI", "desc": "未平仓合约量，飙升代表新资金押注进场，回落代表主力撤退"},
+                {"term": "5m 主动买卖比", "desc": "主动买入/卖出成交额比值，>1.3 买盘强劲，<0.8 卖盘涌现"},
+                {"term": "资金费率", "desc": "多空定期互付利息，极端负费率时做空极易被抽干"},
+                {"term": "2R 分批止盈", "desc": "盈利达初始风险 2 倍时先平 50% 并将止损移至保本"},
+            ],
+        },
+    ]
+
+
+@router.post("/backtest/run")
+async def run_backtest(body: BacktestRunRequest, request: Request) -> dict[str, Any]:
+    st = _state(request)
+    cfg = load_config()
+    try:
+        return await st.backtest_manager.run(body.model_dump(), cfg)
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_BACKTEST_PARAMS", str(exc)) from exc
+    except Exception as exc:
+        raise ApiError(500, "BACKTEST_FAILED", f"回测执行失败: {exc}") from exc
+
+
+@router.post("/backtest/cancel/{job_id}")
+async def cancel_backtest(job_id: str, request: Request) -> dict[str, Any]:
+    ok = _state(request).backtest_manager.cancel(job_id)
+    return {"canceled": ok, "jobId": job_id}
+
+
+@router.get("/backtest/history")
+async def list_backtest_history(request: Request, limit: int = Query(50, ge=1, le=200)) -> list[dict[str, Any]]:
+    return await _state(request).repo.list_backtest_runs(limit=limit)
+
+
+@router.get("/backtest/history/{run_id}")
+async def get_backtest_detail(run_id: str, request: Request) -> dict[str, Any]:
+    result = await _state(request).repo.get_backtest_run(run_id)
+    if result is None:
+        raise ApiError(404, "RUN_NOT_FOUND", f"未找到回测记录: {run_id}")
+    return result
+
+
+@router.get("/records/summary")
+async def records_summary(request: Request) -> dict[str, Any]:
+    st = _state(request)
+    snap = await st.bus.get_snapshot(SNAP_ACCOUNT)
+    if snap and snap.get("balance"):
+        total_eq = float(snap["balance"].get("totalEquity") or 0.0)
+        avail = float(snap["balance"].get("availableBalance") or 0.0)
+    else:
+        cfg = load_config()
+        total_eq = cfg.paper_initial_usdt
+        avail = cfg.paper_initial_usdt
+    return await st.repo.get_records_summary(total_equity=total_eq, available_balance=avail)
+
+
+@router.get("/records/list")
+async def records_list(
+    request: Request,
+    tab: Literal["fills", "closed_pnl", "funding", "transfers"] = Query("fills"),
+    symbol: str | None = Query(None),
+    side: str | None = Query(None),
+    strategy: str | None = Query(None),
+    startTs: int | None = Query(None),
+    endTs: int | None = Query(None),
+    q: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(100, ge=1, le=500),
+) -> dict[str, Any]:
+    total, items = await _state(request).repo.query_records(
+        tab=tab,
+        symbol=symbol,
+        side=side,
+        strategy=strategy,
+        start_ts=startTs,
+        end_ts=endTs,
+        keyword=q,
+        page=page,
+        page_size=pageSize,
+    )
+    return {"tab": tab, "total": total, "page": page, "pageSize": pageSize, "items": items}
+
+
+@router.get("/settings")
+async def get_settings() -> dict[str, Any]:
+    env = load_env_settings()
+    cfg = load_config()
+    return {
+        "mode": cfg.mode,
+        "config": cfg.model_dump(mode="json"),
+        "apiKeyMasked": mask_secret(env.binance_api_key),
+        "apiSecretMasked": mask_secret(env.binance_api_secret),
+        "testnetApiKeyMasked": mask_secret(env.binance_testnet_api_key),
+        "testnetApiSecretMasked": mask_secret(env.binance_testnet_api_secret),
+        "proxy": env.effective_proxy,
+        "notifyWebhookUrlMasked": mask_secret(env.notify_webhook_url),
+        "redisUrl": env.redis_url,
+        "gatewayHost": env.gateway_host,
+        "gatewayPort": env.gateway_port,
+    }
+
+
+@router.put("/settings")
+async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict[str, Any]:
+    current_cfg = load_config()
+    env = load_env_settings()
+
+    merged = current_cfg.model_dump(mode="json")
+    if body.config:
+        merged.update(body.config)
+    if body.mode:
+        if body.mode == "LIVE" and current_cfg.mode != "LIVE":
+            if (body.confirmLiveText or "").strip().upper() != "LIVE":
+                raise ApiError(400, "LIVE_CONFIRM_REQUIRED", "切换实盘模式须输入确认词 LIVE")
+        merged["mode"] = body.mode
+
+    try:
+        new_cfg = validate_config(merged)
+    except Exception as exc:
+        raise ApiError(400, "INVALID_CONFIG", str(exc)) from exc
+
+    env_updates: dict[str, str] = {}
+    if body.apiKey is not None and not is_masked_secret(body.apiKey):
+        env_updates["BINANCE_API_KEY"] = body.apiKey.strip()
+    if body.apiSecret is not None and not is_masked_secret(body.apiSecret):
+        env_updates["BINANCE_API_SECRET"] = body.apiSecret.strip()
+    if body.testnetApiKey is not None and not is_masked_secret(body.testnetApiKey):
+        env_updates["BINANCE_TESTNET_API_KEY"] = body.testnetApiKey.strip()
+    if body.testnetApiSecret is not None and not is_masked_secret(body.testnetApiSecret):
+        env_updates["BINANCE_TESTNET_API_SECRET"] = body.testnetApiSecret.strip()
+    if body.proxy is not None:
+        env_updates["BINANCE_PROXY"] = body.proxy.strip()
+        env_updates["HTTPS_PROXY"] = body.proxy.strip()
+    if body.notifyWebhookUrl is not None and not is_masked_secret(body.notifyWebhookUrl):
+        env_updates["NOTIFY_WEBHOOK_URL"] = body.notifyWebhookUrl.strip()
+    if body.mode:
+        env_updates["RUN_MODE"] = body.mode
+
+    if env_updates:
+        await asyncio.to_thread(update_env_file, env_updates)
+    await asyncio.to_thread(save_config, new_cfg)
+
+    webhook_to_push = env_updates.get("NOTIFY_WEBHOOK_URL", env.notify_webhook_url)
+    try:
+        await _state(request).bus.send_command(
+            "UPDATE_SETTINGS",
+            {"config": new_cfg.model_dump(mode="json"), "webhookUrl": webhook_to_push},
+            timeout=5.0,
+        )
+    except Exception:
+        # 引擎未启动时仍允许先落盘保存配置
+        pass
+    return await get_settings()
+
+
+@router.post("/settings/test-connection")
+async def test_connection(request: Request) -> dict[str, Any]:
+    st = _state(request)
+    env = load_env_settings()
+    cfg = load_config()
+    messages: list[str] = []
+    rtt_ms: float | None = None
+    drift_ms: float | None = None
+    api_auth_ok: bool | None = None
+    webhook_ok: bool | None = None
+
+    try:
+        server_ms, rtt = await st.rest.fetch_server_time_ms()
+        rtt_ms = round(rtt, 2)
+        drift_ms = round(float(int(time.time() * 1000) - server_ms), 2)
+        messages.append(f"币安公共接口连通正常（RTT {rtt_ms}ms，时钟偏移 {drift_ms:+.0f}ms）")
+    except Exception as exc:
+        messages.append(f"币安公共接口失败: {exc}")
+
+    if cfg.mode in ("TESTNET", "LIVE"):
+        temp_broker = BinanceBroker(
+            env=env,
+            mode=cfg.mode,
+            repository=st.repo,
+            rest_client=st.rest,
+            rate_limiter=BinanceRateLimiter(),
+            leverage=cfg.leverage,
+        )
+        try:
+            api_auth_ok = await temp_broker.test_auth()
+            messages.append(f"{cfg.mode} API 密钥鉴权通过")
+        except Exception as exc:
+            api_auth_ok = False
+            messages.append(f"{cfg.mode} API 密钥鉴权失败: {exc}")
+        finally:
+            await temp_broker.close()
+
+    if env.notify_webhook_url:
+        notifier = AlertNotifier(env.notify_webhook_url, env.effective_proxy or None)
+        try:
+            webhook_ok = await notifier.send("连通性测试", "来自量化交易终端的测试消息")
+            messages.append("Webhook 通知测试成功" if webhook_ok else "Webhook 通知发送失败")
+        finally:
+            await notifier.close()
+
+    ok = rtt_ms is not None and (api_auth_ok is not False)
+    return {
+        "ok": ok,
+        "proxy": env.effective_proxy,
+        "binanceRttMs": rtt_ms,
+        "clockDriftMs": drift_ms,
+        "apiAuthOk": api_auth_ok,
+        "webhookOk": webhook_ok,
+        "messages": messages,
+    }

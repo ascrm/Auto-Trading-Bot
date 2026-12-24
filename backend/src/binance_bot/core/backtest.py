@@ -1,0 +1,686 @@
+from collections import Counter
+from collections.abc import Callable
+from datetime import datetime, timezone
+
+from binance_bot.config import BotConfig
+from binance_bot.core.risk import calc_position_sizing, check_funding_rate_filter, evaluate_drawdown_guards
+from binance_bot.core.strategy import (
+    S1_COOLDOWN_MS,
+    S2B_COOLDOWN_MS,
+    calc_atr,
+    compute_chart_indicators,
+    evaluate_position_exit,
+    evaluate_s1_entry,
+    evaluate_s1_trailing_sl,
+    evaluate_s2a_entry,
+    evaluate_s2b_entry,
+)
+
+
+def _fmt_ts(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d %H:%M")
+
+
+def _utc_date(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _short_reject_label(reason: str) -> str:
+    if "OI 增幅不足" in reason:
+        return "OI增幅不足"
+    if "15m 涨幅" in reason:
+        return "15m涨幅不符"
+    if "近 12 根新高" in reason:
+        return "未破3h新高"
+    if "主动买卖比" in reason:
+        return "买卖比不达标"
+    if "24h 涨幅/成交额" in reason:
+        return "24h涨幅/量不足"
+    if "前 4 根低点" in reason:
+        return "未破4根低点"
+    if "回落" in reason:
+        return "高点回落不符"
+    if "资金费率" in reason:
+        return "资金费率拦截"
+    if "OI 历史数据不足" in reason:
+        return "OI数据不足"
+    return reason[:12]
+
+
+def _finalize_summary(
+    symbol: str,
+    strategy: str,
+    timeframe: str,
+    candles: list[dict],
+    start_idx: int,
+    end_idx: int,
+    initial_usdt: float,
+    final_equity: float,
+    max_drawdown_pct: float,
+    total_fees: float,
+    funding_pnl: float,
+    trades: list[dict],
+    equity_curve: list[dict],
+    closed_pnls: list[float],
+    open_position: dict | None,
+    oi_points: int | None = None,
+    ratio_points: int | None = None,
+    note: str = "",
+) -> dict:
+    base_price = float(candles[start_idx]["close"])
+    final_price = float(candles[end_idx]["close"])
+    total_return_pct = (final_equity - initial_usdt) / initial_usdt * 100.0
+    buy_and_hold_pct = (final_price - base_price) / base_price * 100.0 if base_price > 0 else 0.0
+
+    win_trades = sum(1 for p in closed_pnls if p >= 0)
+    loss_trades = sum(1 for p in closed_pnls if p < 0)
+    closed_count = len(closed_pnls)
+    win_rate_pct = (win_trades / closed_count * 100.0) if closed_count > 0 else 0.0
+
+    gross_win = sum(p for p in closed_pnls if p > 0)
+    gross_loss = abs(sum(p for p in closed_pnls if p < 0))
+    if gross_loss > 0:
+        profit_factor = round(gross_win / gross_loss, 2)
+    else:
+        profit_factor = 99.99 if gross_win > 0 else 0.0
+
+    max_consec_losses = 0
+    cur_losses = 0
+    for p in closed_pnls:
+        if p < 0:
+            cur_losses += 1
+            if cur_losses > max_consec_losses:
+                max_consec_losses = cur_losses
+        else:
+            cur_losses = 0
+
+    return {
+        "summary": {
+            "symbol": symbol,
+            "strategy": strategy,
+            "timeframe": timeframe,
+            "bar_count": max(0, end_idx - start_idx + 1),
+            "start_time": _fmt_ts(int(candles[start_idx]["ts"])),
+            "end_time": _fmt_ts(int(candles[end_idx]["ts"])),
+            "initial_usdt": round(initial_usdt, 2),
+            "final_equity": round(final_equity, 2),
+            "total_return_pct": round(total_return_pct, 2),
+            "buy_and_hold_pct": round(buy_and_hold_pct, 2),
+            "max_drawdown_pct": round(max_drawdown_pct, 2),
+            "win_rate_pct": round(win_rate_pct, 2),
+            "profit_factor": profit_factor,
+            "max_consecutive_losses": max_consec_losses,
+            "trade_count": len(trades),
+            "closed_trades": closed_count,
+            "win_trades": win_trades,
+            "loss_trades": loss_trades,
+            "total_fees": round(total_fees, 4),
+            "funding_pnl": round(funding_pnl, 4),
+            "open_position_qty": round(float(open_position["qty"]), 6) if open_position else 0.0,
+            "oi_points": oi_points,
+            "ratio_points": ratio_points,
+            "note": note,
+        },
+        "equity_curve": equity_curve,
+        "trades": list(reversed(trades)),
+    }
+
+
+def _apply_slippage(price: float, side: str, is_open: bool, slippage_rate: float) -> float:
+    if is_open:
+        return price * (1.0 + slippage_rate) if side == "LONG" else price * (1.0 - slippage_rate)
+    return price * (1.0 - slippage_rate) if side == "LONG" else price * (1.0 + slippage_rate)
+
+
+def _unrealized_pnl(pos: dict | None, price: float) -> float:
+    if not pos:
+        return 0.0
+    qty = float(pos["qty"])
+    entry = float(pos["entry_price"])
+    return (price - entry) * qty if pos["side"] == "LONG" else (entry - price) * qty
+
+
+def simulate_s1_backtest(
+    candles: list[dict],
+    symbol: str,
+    timeframe: str,
+    initial_usdt: float,
+    cfg: BotConfig,
+    enable_short: bool = True,
+    progress_cb: Callable[[float], None] | None = None,
+) -> dict:
+    """策略一历史回测：与实盘共用唐奇安指标、以损定仓、滑点手续费与两级回撤风控。"""
+    if initial_usdt < 10.0:
+        raise ValueError("初始资金不能低于 10 USDT")
+    if len(candles) < 210:
+        raise ValueError("策略一回测至少需要 210 根历史 K 线预热 EMA200")
+
+    ind = compute_chart_indicators(candles)
+    cash = float(initial_usdt)
+    pos: dict | None = None
+    risk_state = {
+        "peak_equity": cash,
+        "daily_start_equity": cash,
+        "daily_utc_date": "",
+        "system_halted": False,
+        "halt_reason": "",
+    }
+    cooldowns: dict[str, int] = {}
+    peak_equity = cash
+    max_drawdown_pct = 0.0
+    total_fees = 0.0
+    trades: list[dict] = []
+    closed_pnls: list[float] = []
+    equity_curve: list[dict] = []
+
+    start_idx = 200
+    end_idx = len(candles) - 2
+    fee_rate = float(cfg.fee_rate)
+    slip = float(cfg.slippage_rate)
+
+    def _close_pos(bar_ts: int, raw_price: float, reason: str, is_sl: bool) -> None:
+        nonlocal cash, pos, total_fees
+        if pos is None:
+            return
+        fill_price = _apply_slippage(raw_price, pos["side"], False, slip)
+        qty = float(pos["qty"])
+        gross = qty * fill_price
+        fee = gross * fee_rate
+        upnl = _unrealized_pnl(pos, fill_price)
+        net_pnl = upnl - fee - float(pos.get("entry_fee_share") or 0.0)
+        cash += upnl - fee
+        total_fees += fee
+        closed_pnls.append(net_pnl)
+        side_label = "CLOSE_LONG" if pos["side"] == "LONG" else "CLOSE_SHORT"
+        trades.append(
+            {
+                "ts": bar_ts,
+                "time": _fmt_ts(bar_ts),
+                "side": side_label,
+                "price": fill_price,
+                "amount": qty,
+                "cost": gross,
+                "fee": fee,
+                "pnl": net_pnl,
+                "reason": reason,
+            }
+        )
+        if is_sl:
+            cooldowns[f"s1:{symbol}:{pos['side']}"] = bar_ts + S1_COOLDOWN_MS
+        pos = None
+
+    total_steps = max(1, end_idx - start_idx + 1)
+    last_reported = -1.0
+    for i in range(start_idx, end_idx + 1):
+        bar = candles[i]
+        ts = int(bar["ts"])
+        bar_open = float(bar["open"])
+        high = float(bar["high"])
+        low = float(bar["low"])
+        close = float(bar["close"])
+
+        if pos is not None:
+            # 先按当前 K 线极值校验硬止损，跳空开盘按开盘价成交
+            sl_price = float(pos["stop_loss"])
+            hit_sl = (pos["side"] == "LONG" and low <= sl_price) or (
+                pos["side"] == "SHORT" and high >= sl_price
+            )
+            if hit_sl:
+                is_loss = (sl_price < pos["entry_price"]) if pos["side"] == "LONG" else (sl_price > pos["entry_price"])
+                fill_ref = min(bar_open, sl_price) if pos["side"] == "LONG" else max(bar_open, sl_price)
+                _close_pos(ts, fill_ref, "触发止损" if is_loss else "触发保本/追踪止盈", is_loss)
+            else:
+                pos["peak_price"] = max(float(pos["peak_price"]), high)
+                pos["trough_price"] = min(float(pos["trough_price"]), low)
+                dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=i, indicators=ind)
+                if dec.action == "UPDATE_SL" and dec.new_sl is not None:
+                    pos["stop_loss"] = dec.new_sl
+
+        equity = cash + _unrealized_pnl(pos, close)
+        risk_state = evaluate_drawdown_guards(cfg, risk_state, equity, _utc_date(ts))
+        if risk_state["kill_switch_triggered"]:
+            if pos is not None:
+                _close_pos(ts, close, "触发峰值最大回撤熔断全平", False)
+            risk_state["system_halted"] = True
+            equity = cash
+
+        if (
+            pos is None
+            and not risk_state["system_halted"]
+            and not risk_state["daily_breaker_active"]
+        ):
+            sig = evaluate_s1_entry(symbol, candles, enable_short=enable_short, bar_idx=i, indicators=ind)
+            if sig.action in ("OPEN_LONG", "OPEN_SHORT"):
+                side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
+                cd_key = f"s1:{symbol}:{side}"
+                if ts >= int(cooldowns.get(cd_key) or 0):
+                    fill_price = _apply_slippage(sig.entry_price, side, True, slip)
+                    ok, notional, margin, _ = calc_position_sizing(
+                        total_equity=equity,
+                        entry_price=fill_price,
+                        stop_loss_price=sig.stop_loss,
+                        cfg=cfg,
+                        available_margin=cash,
+                    )
+                    if ok:
+                        qty = notional / fill_price
+                        fee = notional * fee_rate
+                        cash -= fee
+                        total_fees += fee
+                        pos = {
+                            "strategy": "s1_donchian",
+                            "symbol": symbol,
+                            "side": side,
+                            "entry_price": fill_price,
+                            "qty": qty,
+                            "margin": margin,
+                            "stop_loss": sig.stop_loss,
+                            "init_stop_loss": sig.stop_loss,
+                            "peak_price": fill_price,
+                            "trough_price": fill_price,
+                            "entry_fee_share": fee,
+                            "opened_at_ms": ts,
+                        }
+                        trades.append(
+                            {
+                                "ts": ts,
+                                "time": _fmt_ts(ts),
+                                "side": sig.action,
+                                "price": fill_price,
+                                "amount": qty,
+                                "cost": notional,
+                                "fee": fee,
+                                "pnl": None,
+                                "reason": sig.reason,
+                            }
+                        )
+
+        equity = cash + _unrealized_pnl(pos, close)
+        if equity > peak_equity:
+            peak_equity = equity
+        if peak_equity > 0:
+            dd = (peak_equity - equity) / peak_equity * 100.0
+            if dd > max_drawdown_pct:
+                max_drawdown_pct = dd
+        equity_curve.append({"ts": ts, "time": _fmt_ts(ts), "equity": round(equity, 4)})
+        if progress_cb is not None:
+            pct = (i - start_idx + 1) / total_steps
+            if pct - last_reported >= 0.05 or pct >= 1.0:
+                last_reported = pct
+                progress_cb(pct)
+
+    final_equity = cash + _unrealized_pnl(pos, float(candles[end_idx]["close"]))
+    start_t = _fmt_ts(int(candles[start_idx]["ts"]))
+    end_t = _fmt_ts(int(candles[end_idx]["ts"]))
+    bars = max(0, end_idx - start_idx + 1)
+    if trades:
+        note = f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 {timeframe} K线 · 触发 {len(trades)} 笔成交"
+    else:
+        note = f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 {timeframe} K线 · 未触发唐奇安突破信号"
+    return _finalize_summary(
+        symbol=symbol,
+        strategy="s1_donchian",
+        timeframe=timeframe,
+        candles=candles,
+        start_idx=start_idx,
+        end_idx=end_idx,
+        initial_usdt=initial_usdt,
+        final_equity=final_equity,
+        max_drawdown_pct=max_drawdown_pct,
+        total_fees=total_fees,
+        funding_pnl=0.0,
+        trades=trades,
+        equity_curve=equity_curve,
+        closed_pnls=closed_pnls,
+        open_position=pos,
+        note=note,
+    )
+
+
+def simulate_s2_backtest(
+    candles_15m: list[dict],
+    oi_hist: list[dict],
+    taker_ratio_hist: list[dict],
+    funding_hist: list[dict],
+    symbol: str,
+    sub_strategy: str,
+    initial_usdt: float,
+    cfg: BotConfig,
+    progress_cb: Callable[[float], None] | None = None,
+) -> dict:
+    """策略二历史回测：严格按时间戳向前对齐 OI、主动买卖比与资金费率结算。"""
+    if initial_usdt < 10.0:
+        raise ValueError("初始资金不能低于 10 USDT")
+    if len(candles_15m) < 120:
+        raise ValueError("策略二回测至少需要 120 根 15m 历史 K 线")
+
+    oi_sorted = sorted(oi_hist, key=lambda x: int(x["ts"]))
+    ratio_sorted = sorted(taker_ratio_hist, key=lambda x: int(x["ts"]))
+    fund_sorted = sorted(funding_hist, key=lambda x: int(x["ts"]))
+    atr_series = calc_atr(candles_15m, 14)
+
+    cash = float(initial_usdt)
+    pos: dict | None = None
+    risk_state = {
+        "peak_equity": cash,
+        "daily_start_equity": cash,
+        "daily_utc_date": "",
+        "system_halted": False,
+        "halt_reason": "",
+    }
+    cooldowns: dict[str, int] = {}
+    peak_equity = cash
+    max_drawdown_pct = 0.0
+    total_fees = 0.0
+    funding_pnl = 0.0
+    trades: list[dict] = []
+    closed_pnls: list[float] = []
+    equity_curve: list[dict] = []
+    reject_counts: Counter = Counter()
+
+    oi_ptr = 0
+    oi_vals: list[float] = []
+    ratio_ptr = 0
+    ratio_vals: list[float] = []
+    fund_ptr = 0
+    cur_funding_rate = 0.0
+
+    start_idx = 96
+    end_idx = len(candles_15m) - 2
+    fee_rate = float(cfg.fee_rate)
+    slip = float(cfg.slippage_rate)
+    run_2a = sub_strategy in ("s2a_squeeze_long", "s2_both")
+    run_2b = sub_strategy in ("s2b_exhaustion_short", "s2_both")
+
+    def _close_part(bar_ts: int, raw_price: float, ratio: float, reason: str, is_sl: bool) -> None:
+        nonlocal cash, pos, total_fees
+        if pos is None:
+            return
+        fill_price = _apply_slippage(raw_price, pos["side"], False, slip)
+        full_qty = float(pos["qty"])
+        close_qty = full_qty * ratio
+        gross = close_qty * fill_price
+        fee = gross * fee_rate
+        upnl = (
+            (fill_price - pos["entry_price"]) * close_qty
+            if pos["side"] == "LONG"
+            else (pos["entry_price"] - fill_price) * close_qty
+        )
+        entry_fee_part = float(pos.get("entry_fee_share") or 0.0) * ratio
+        net_pnl = upnl - fee - entry_fee_part
+        cash += upnl - fee
+        total_fees += fee
+        closed_pnls.append(net_pnl)
+
+        if ratio >= 0.999:
+            side_label = "CLOSE_LONG" if pos["side"] == "LONG" else "CLOSE_SHORT"
+        else:
+            side_label = "PARTIAL_SHORT" if pos["side"] == "SHORT" else "PARTIAL_LONG"
+
+        trades.append(
+            {
+                "ts": bar_ts,
+                "time": _fmt_ts(bar_ts),
+                "side": side_label,
+                "price": fill_price,
+                "amount": close_qty,
+                "cost": gross,
+                "fee": fee,
+                "pnl": net_pnl,
+                "reason": reason,
+            }
+        )
+        if ratio >= 0.999:
+            if is_sl and pos["strategy"] == "s2b_exhaustion_short":
+                cooldowns[f"s2b:{symbol}:SHORT"] = bar_ts + S2B_COOLDOWN_MS
+            pos = None
+        else:
+            pos["qty"] = full_qty - close_qty
+            pos["entry_fee_share"] = float(pos.get("entry_fee_share") or 0.0) - entry_fee_part
+            pos["partial_closed"] = True
+
+    total_steps = max(1, end_idx - start_idx + 1)
+    last_reported = -1.0
+    for i in range(end_idx + 1):
+        bar = candles_15m[i]
+        ts = int(bar["ts"])
+        bar_close_ts = ts + 15 * 60 * 1000
+        bar_open = float(bar["open"])
+        high = float(bar["high"])
+        low = float(bar["low"])
+        close = float(bar["close"])
+
+        while oi_ptr < len(oi_sorted) and int(oi_sorted[oi_ptr]["ts"]) <= bar_close_ts:
+            oi_vals.append(float(oi_sorted[oi_ptr]["value"]))
+            oi_ptr += 1
+        while ratio_ptr < len(ratio_sorted) and int(ratio_sorted[ratio_ptr]["ts"]) <= bar_close_ts:
+            ratio_vals.append(float(ratio_sorted[ratio_ptr]["ratio"]))
+            ratio_ptr += 1
+        while fund_ptr < len(fund_sorted) and int(fund_sorted[fund_ptr]["ts"]) <= bar_close_ts:
+            cur_funding_rate = float(fund_sorted[fund_ptr]["rate"])
+            if pos is not None and i >= start_idx:
+                notional_now = float(pos["qty"]) * close
+                fee_amt = notional_now * cur_funding_rate
+                delta = -fee_amt if pos["side"] == "LONG" else fee_amt
+                cash += delta
+                funding_pnl += delta
+            fund_ptr += 1
+
+        if i < start_idx:
+            continue
+
+        latest_oi = oi_vals[-1] if oi_vals else None
+        if pos is not None:
+            if latest_oi is not None:
+                pos["peak_oi"] = max(float(pos.get("peak_oi") or 0.0), latest_oi)
+
+            prev_peak = float(pos["peak_price"])
+            prev_trough = float(pos["trough_price"])
+            prev_activated = bool(pos.get("trailing_activated"))
+
+            # 先评估出场再更新当根 K 线极值，避免破坏同根 K 线先后顺序判定
+            dec = evaluate_position_exit(
+                pos,
+                current_price=close,
+                now_ms=bar_close_ts,
+                current_oi=latest_oi,
+                bar_high=high,
+                bar_low=low,
+            )
+            if dec.action == "CLOSE_ALL":
+                if dec.reason.startswith("触发") and float(pos["stop_loss"]) > 0:
+                    sl_val = float(pos["stop_loss"])
+                    exit_raw = min(bar_open, sl_val) if pos["side"] == "LONG" else max(bar_open, sl_val)
+                elif "追踪止盈" in dec.reason:
+                    if prev_activated:
+                        cb = float(pos.get("trailing_callback_pct") or 0.0)
+                        trig = (
+                            min(bar_open, prev_peak * (1.0 - cb / 100.0))
+                            if pos["side"] == "LONG"
+                            else max(bar_open, prev_trough * (1.0 + cb / 100.0))
+                        )
+                        exit_raw = max(low, min(high, trig))
+                    else:
+                        exit_raw = close
+                else:
+                    exit_raw = close
+                _close_part(ts, exit_raw, 1.0, dec.reason, dec.is_stop_loss)
+            elif dec.action == "PARTIAL_CLOSE_50":
+                target_px = float(pos["entry_price"]) - 2.0 * abs(
+                    float(pos["entry_price"]) - float(pos["init_stop_loss"])
+                )
+                exit_raw = max(low, min(high, min(bar_open, target_px)))
+                if dec.new_sl is not None:
+                    pos["stop_loss"] = dec.new_sl
+                _close_part(ts, exit_raw, 0.5, dec.reason, False)
+                if pos is not None:
+                    pos["trough_price"] = min(float(pos["trough_price"]), low)
+                    act = float(pos.get("trailing_activation") or 0.0)
+                    if act > 0 and pos["trough_price"] <= act:
+                        pos["trailing_activated"] = True
+
+            if pos is not None:
+                pos["peak_price"] = max(float(pos["peak_price"]), high)
+                pos["trough_price"] = min(float(pos["trough_price"]), low)
+                act = float(pos.get("trailing_activation") or 0.0)
+                if act > 0:
+                    if pos["side"] == "LONG" and pos["peak_price"] >= act:
+                        pos["trailing_activated"] = True
+                    elif (
+                        pos["side"] == "SHORT"
+                        and (pos["strategy"] != "s2b_exhaustion_short" or pos.get("partial_closed"))
+                        and pos["trough_price"] <= act
+                    ):
+                        pos["trailing_activated"] = True
+
+        equity = cash + _unrealized_pnl(pos, close)
+        risk_state = evaluate_drawdown_guards(cfg, risk_state, equity, _utc_date(ts))
+        if risk_state["kill_switch_triggered"]:
+            if pos is not None:
+                _close_part(ts, close, 1.0, "触发峰值最大回撤熔断全平", False)
+            risk_state["system_halted"] = True
+            equity = cash
+
+        if (
+            pos is None
+            and not risk_state["system_halted"]
+            and not risk_state["daily_breaker_active"]
+        ):
+            sig = None
+            if run_2a:
+                cand = evaluate_s2a_entry(
+                    symbol, candles_15m, oi_vals, ratio_vals, cur_funding_rate, bar_idx=i, atr_series=atr_series
+                )
+                if cand.action == "OPEN_LONG":
+                    sig = cand
+                else:
+                    reject_counts[_short_reject_label(cand.reason)] += 1
+            if sig is None and run_2b:
+                base_24h = float(candles_15m[i - 96]["close"])
+                chg_24h = ((close - base_24h) / base_24h * 100.0) if base_24h > 0 else 0.0
+                qvol_24h = sum(
+                    float(c["close"]) * float(c["volume"]) for c in candles_15m[i - 95 : i + 1]
+                )
+                cand = evaluate_s2b_entry(
+                    symbol,
+                    candles_15m,
+                    oi_vals,
+                    ratio_vals,
+                    cur_funding_rate,
+                    chg_24h,
+                    qvol_24h,
+                    bar_idx=i,
+                    atr_series=atr_series,
+                    min_quote_volume=cfg.s2_min_quote_volume,
+                )
+                if cand.action == "OPEN_SHORT":
+                    sig = cand
+                else:
+                    reject_counts[_short_reject_label(cand.reason)] += 1
+
+            if sig is not None:
+                side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
+                cd_key = f"s2b:{symbol}:SHORT"
+                ok_cd = (sig.strategy != "s2b_exhaustion_short") or (ts >= int(cooldowns.get(cd_key) or 0))
+                ok_fund, _ = check_funding_rate_filter(side, cur_funding_rate, None, bar_close_ts)
+                if ok_cd and ok_fund:
+                    fill_price = _apply_slippage(sig.entry_price, side, True, slip)
+                    ok, notional, margin, _ = calc_position_sizing(
+                        total_equity=equity,
+                        entry_price=fill_price,
+                        stop_loss_price=sig.stop_loss,
+                        cfg=cfg,
+                        available_margin=cash,
+                    )
+                    if ok:
+                        qty = notional / fill_price
+                        fee = notional * fee_rate
+                        cash -= fee
+                        total_fees += fee
+                        pos = {
+                            "strategy": sig.strategy,
+                            "symbol": symbol,
+                            "side": side,
+                            "entry_price": fill_price,
+                            "qty": qty,
+                            "margin": margin,
+                            "stop_loss": sig.stop_loss,
+                            "init_stop_loss": sig.stop_loss,
+                            "peak_price": fill_price,
+                            "trough_price": fill_price,
+                            "entry_fee_share": fee,
+                            "opened_at_ms": bar_close_ts,
+                            "partial_closed": False,
+                            "trailing_activated": False,
+                            "trailing_activation": sig.meta.get("trailing_activation", 0.0),
+                            "trailing_callback_pct": sig.meta.get("trailing_callback_pct", 0.0),
+                            "peak_oi": sig.meta.get("peak_oi", 0.0),
+                        }
+                        trades.append(
+                            {
+                                "ts": ts,
+                                "time": _fmt_ts(ts),
+                                "side": sig.action,
+                                "price": fill_price,
+                                "amount": qty,
+                                "cost": notional,
+                                "fee": fee,
+                                "pnl": None,
+                                "reason": sig.reason,
+                            }
+                        )
+
+        equity = cash + _unrealized_pnl(pos, close)
+        if equity > peak_equity:
+            peak_equity = equity
+        if peak_equity > 0:
+            dd = (peak_equity - equity) / peak_equity * 100.0
+            if dd > max_drawdown_pct:
+                max_drawdown_pct = dd
+        equity_curve.append({"ts": ts, "time": _fmt_ts(ts), "equity": round(equity, 4)})
+        if progress_cb is not None:
+            pct = (i - start_idx + 1) / total_steps
+            if pct - last_reported >= 0.05 or pct >= 1.0:
+                last_reported = pct
+                progress_cb(pct)
+
+    final_equity = cash + _unrealized_pnl(pos, float(candles_15m[end_idx]["close"]))
+    start_t = _fmt_ts(int(candles_15m[start_idx]["ts"]))
+    end_t = _fmt_ts(int(candles_15m[end_idx]["ts"]))
+    bars = max(0, end_idx - start_idx + 1)
+    if trades:
+        note = (
+            f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 15m K线 · "
+            f"OI {len(oi_sorted)} 条 / 买卖比 {len(ratio_sorted)} 条 · 触发 {len(trades)} 笔成交"
+        )
+    elif len(oi_sorted) < 4 or len(ratio_sorted) < 3:
+        note = (
+            f"区间 {start_t} ~ {end_t} · 该合约缺少衍生品历史数据"
+            f"（OI {len(oi_sorted)} 条 / 买卖比 {len(ratio_sorted)} 条），无法触发策略二信号"
+        )
+    else:
+        top_reasons = "、".join(f"{k}({v}次)" for k, v in reject_counts.most_common(3))
+        note = (
+            f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 15m K线（OI {len(oi_sorted)} 条）未触发信号；"
+            f"主要过滤：{top_reasons}。策略二专注高波动异动币，可换波动更大的合约或拉长天数"
+        )
+    return _finalize_summary(
+        symbol=symbol,
+        strategy=sub_strategy,
+        timeframe="15m",
+        candles=candles_15m,
+        start_idx=start_idx,
+        end_idx=end_idx,
+        initial_usdt=initial_usdt,
+        final_equity=final_equity,
+        max_drawdown_pct=max_drawdown_pct,
+        total_fees=total_fees,
+        funding_pnl=funding_pnl,
+        trades=trades,
+        equity_curve=equity_curve,
+        closed_pnls=closed_pnls,
+        open_position=pos,
+        oi_points=len(oi_sorted),
+        ratio_points=len(ratio_sorted),
+        note=note,
+    )
