@@ -1,0 +1,84 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-primary: #0b0e11;
+  --bg-panel: #14181f;
+  --bg-hover: #1c222b;
+  --border-base: #242b35;
+  --text-primary: #eaecef;
+  --text-secondary: #848e9c;
+  --color-up: #0ecb81;
+  --color-down: #f6465d;
+  --color-warn: #f0b90b;
+  --color-accent: #2962ff;
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--border-base);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+@keyframes flashUp {
+  0% {
+    background-color: rgba(14, 203, 129, 0.28);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes flashDown {
+  0% {
+    background-color: rgba(246, 70, 93, 0.28);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.flash-up {
+  animation: flashUp 250ms ease-out;
+}
+
+.flash-down {
+  animation: flashDown 250ms ease-out;
+}
+
+/* 极简暗色细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2b3340;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3a4556;
+}
+
+@layer utilities {
+  .num {
+    @apply font-mono tabular-nums;
+  }
+}

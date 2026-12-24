@@ -1,0 +1,90 @@
+import { useState } from "react";
+import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { toast } from "sonner";
+import { controlStrategy } from "@/api/endpoints";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { useSystemStore } from "@/stores/useSystemStore";
+import { useTradingStore } from "@/stores/useTradingStore";
+
+export function KillSwitchModal() {
+  const open = useSystemStore((s) => s.killSwitchModalOpen);
+  const setOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
+  const mode = useTradingStore((s) => s.mode);
+  const positions = useTradingStore((s) => s.positions);
+  const openOrders = useTradingStore((s) => s.openOrders);
+  const [confirmText, setConfirmText] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const isLive = mode === "LIVE";
+  const canConfirm = !isLive || confirmText.trim().toUpperCase() === "KILL";
+
+  const handleKillAll = async () => {
+    if (!canConfirm) return;
+    setSubmitting(true);
+    try {
+      await controlStrategy({ action: "KILL_ALL" });
+      toast.error("已触发全局 Kill Switch：暂停策略、撤全单并市价全平");
+      setConfirmText("");
+      setOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "紧急熔断执行失败");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (!next) setConfirmText(""); }}>
+      <DialogContent className="border-down/50">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2 text-down">
+            <ShieldAlert className="h-4 w-4" />
+            确认触发全局熔断（Kill Switch）
+          </DialogTitle>
+          <DialogDescription>
+            此操作将立即暂停所有自动策略、撤销全部挂单与条件单，并市价平掉当前全部持仓。
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="mb-3 rounded border border-down/30 bg-down/10 p-3 text-xs text-ink space-y-1">
+          <div className="flex items-center gap-1.5 text-down font-medium">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            即将影响的账户对象
+          </div>
+          <div className="num text-muted">
+            当前环境：<span className="text-ink font-medium">{mode}</span>
+            {"  ·  "}持仓：<span className="text-ink font-medium">{positions.length} 个</span>
+            {"  ·  "}挂单：<span className="text-ink font-medium">{openOrders.length} 笔</span>
+          </div>
+        </div>
+
+        {isLive ? (
+          <div className="mb-3 space-y-1.5">
+            <label className="text-xs text-muted">实盘模式请输入确认词 <span className="font-mono text-down font-semibold">KILL</span></label>
+            <Input
+              value={confirmText}
+              onChange={(e) => setConfirmText(e.target.value)}
+              placeholder="输入 KILL 确认"
+              className="font-mono"
+            />
+          </div>
+        ) : null}
+
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setOpen(false)}>取消</Button>
+          <Button variant="sell" disabled={!canConfirm || submitting} onClick={handleKillAll}>
+            {submitting ? "执行中..." : "立即全平并停机"}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}

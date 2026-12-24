@@ -1,0 +1,601 @@
+import type {
+  BacktestConfig,
+  BacktestHistoryItem,
+  BacktestResult,
+  BacktestStrategyMeta,
+} from "@/types/backtest";
+import type { KLineBar, KLineInterval, TickerData } from "@/types/market";
+import type {
+  ClosedPnlRecord,
+  FillRecord,
+  FundingFeeRecord,
+  RecordTab,
+  RecordsListResponse,
+  RecordsSummary,
+  SettingsResponse,
+  TransferRecord,
+} from "@/types/ledger";
+import type { TradingSnapshot } from "@/types/trading";
+import { toDec } from "@/utils/math";
+
+const BASE_PRICES: Record<string, number> = {
+  BTCUSDT: 94200,
+  ETHUSDT: 3320,
+  SOLUSDT: 215,
+  ANTUSDT: 68.5,
+  DOGEUSDT: 0.365,
+  SUIUSDT: 4.12,
+};
+
+export const INTERVAL_MS_MAP: Record<KLineInterval, number> = {
+  "1m": 60_000,
+  "5m": 300_000,
+  "15m": 900_000,
+  "1h": 3_600_000,
+  "4h": 14_400_000,
+  "1d": 86_400_000,
+};
+
+function seededRandom(seed: number): () => number {
+  let s = seed % 2147483647;
+  if (s <= 0) s += 2147483646;
+  return () => {
+    s = (s * 16807) % 2147483647;
+    return (s - 1) / 2147483646;
+  };
+}
+
+function hashSymbol(sym: string): number {
+  let h = 17;
+  for (let i = 0; i < sym.length; i++) h = (h * 31 + sym.charCodeAt(i)) % 100000;
+  return h;
+}
+
+export function generateMockKLines(
+  symbol: string,
+  interval: KLineInterval,
+  limit: number = 300
+): KLineBar[] {
+  const sym = symbol.replace("/", "").toUpperCase();
+  const base = BASE_PRICES[sym] ?? 100;
+  const stepMs = INTERVAL_MS_MAP[interval];
+  const now = Math.floor(Date.now() / stepMs) * stepMs;
+  const rng = seededRandom(hashSymbol(sym) + stepMs);
+
+  const bars: KLineBar[] = [];
+  let price = base * 0.94;
+  for (let i = limit - 1; i >= 0; i--) {
+    const ts = now - i * stepMs;
+    const volScale = base * (interval === "1m" ? 0.0025 : interval === "5m" ? 0.004 : 0.009);
+    const drift = (rng() - 0.485) * volScale;
+    const open = price;
+    const close = Math.max(base * 0.3, open + drift);
+    const wickUp = rng() * volScale * 0.7;
+    const wickDown = rng() * volScale * 0.7;
+    const high = Math.max(open, close) + wickUp;
+    const low = Math.max(base * 0.25, Math.min(open, close) - wickDown);
+    const volume = (base > 1000 ? 120 : 8500) * (0.4 + rng() * 1.8);
+    bars.push({
+      ts,
+      open: Number(toDec(open).toFixed(base >= 1000 ? 2 : 4)),
+      high: Number(toDec(high).toFixed(base >= 1000 ? 2 : 4)),
+      low: Number(toDec(low).toFixed(base >= 1000 ? 2 : 4)),
+      close: Number(toDec(close).toFixed(base >= 1000 ? 2 : 4)),
+      volume: Number(toDec(volume).toFixed(2)),
+    });
+    price = close;
+  }
+  return bars;
+}
+
+export function createMockTicker(symbol: string, lastPrice?: number): TickerData {
+  const sym = symbol.replace("/", "").toUpperCase();
+  const base = lastPrice ?? BASE_PRICES[sym] ?? 100;
+  return {
+    symbol: sym,
+    market: "futures",
+    last: base,
+    bid: Number(toDec(base).mul("0.9999").toFixed(base >= 1000 ? 2 : 4)),
+    ask: Number(toDec(base).mul("1.0001").toFixed(base >= 1000 ? 2 : 4)),
+    changePct: sym === "ETHUSDT" ? 2.46 : sym === "ANTUSDT" ? 4.82 : -1.14,
+    high: Number(toDec(base).mul("1.032").toFixed(base >= 1000 ? 2 : 4)),
+    low: Number(toDec(base).mul("0.974").toFixed(base >= 1000 ? 2 : 4)),
+    volume: sym === "BTCUSDT" ? 1_820_000_000 : 642_000_000,
+    markPrice: base,
+    fundingRate: sym === "ANTUSDT" ? -0.00018 : 0.00009,
+    nextFundingTs: Math.ceil(Date.now() / (8 * 3600_000)) * 8 * 3600_000,
+    ts: Date.now(),
+  };
+}
+
+export function createMockSnapshot(): TradingSnapshot {
+  const now = Date.now();
+  return {
+    mode: "PAPER",
+    balance: {
+      walletBalance: 518.42,
+      availableBalance: 374.12,
+      usedMargin: 144.3,
+      unrealizedPnl: 12.64,
+      totalEquity: 531.06,
+      todayPnl: 18.42,
+    },
+    positions: [
+      {
+        symbol: "ETHUSDT",
+        side: "LONG",
+        leverage: 3,
+        quantity: 0.13,
+        entryPrice: 3285.4,
+        markPrice: 3320.0,
+        liquidationPrice: 2212.5,
+        margin: 142.37,
+        notional: 431.6,
+        unrealizedPnl: 4.5,
+        roePct: 3.16,
+        stopLoss: 3218.0,
+        takeProfit: 3480.0,
+        strategy: "s1_donchian",
+        openedAtTs: now - 3 * 3600_000,
+      },
+      {
+        symbol: "ANTUSDT",
+        side: "LONG",
+        leverage: 3,
+        quantity: 2.2,
+        entryPrice: 64.8,
+        markPrice: 68.5,
+        liquidationPrice: 43.6,
+        margin: 47.52,
+        notional: 150.7,
+        unrealizedPnl: 8.14,
+        roePct: 17.13,
+        stopLoss: 65.1,
+        takeProfit: null,
+        strategy: "s2a_squeeze_long",
+        openedAtTs: now - 95 * 60_000,
+      },
+    ],
+    openOrders: [
+      {
+        orderId: "MOCK-ORD-1001",
+        clientOrderId: "b_manual_lim_001",
+        symbol: "SOLUSDT",
+        side: "LONG",
+        type: "LIMIT",
+        price: 205.5,
+        quantity: 1.0,
+        filledQty: 0,
+        status: "OPEN",
+        reduceOnly: false,
+        strategy: "manual",
+        createdAtTs: now - 18 * 60_000,
+        updatedAtTs: now - 18 * 60_000,
+      },
+    ],
+    strategies: [
+      {
+        id: "s1_donchian",
+        name: "策略一 · 唐奇安通道突破 (1h)",
+        enabled: true,
+        running: true,
+        detail: "候选池 15 币",
+        lastScanTs: now - 420_000,
+      },
+      {
+        id: "s2a_squeeze_long",
+        name: "策略二 2A · 轧空加速做多 (15m)",
+        enabled: true,
+        running: true,
+        detail: "异动池 30 币",
+        lastScanTs: now - 180_000,
+      },
+      {
+        id: "s2b_exhaustion_short",
+        name: "策略二 2B · 滞涨撤退做空 (15m)",
+        enabled: true,
+        running: true,
+        detail: "异动池 30 币",
+        lastScanTs: now - 180_000,
+      },
+    ],
+    killSwitchState: {
+      peakEquity: 536.2,
+      dailyStartEquity: 512.64,
+      dailyLossPct: 0,
+      drawdownPct: 0.96,
+      dailyBreakerActive: false,
+      systemHalted: false,
+      haltReason: "",
+    },
+    watchlist: [
+      { symbol: "BTCUSDT", market: "futures", label: "BTC 永续" },
+      { symbol: "ETHUSDT", market: "futures", label: "ETH 永续" },
+      { symbol: "SOLUSDT", market: "futures", label: "SOL 永续" },
+      { symbol: "ANTUSDT", market: "futures", label: "Anthropic" },
+    ],
+    activeSymbol: "ETHUSDT",
+    activeMarket: "futures",
+    serverTs: now,
+  };
+}
+
+export const MOCK_STRATEGIES: BacktestStrategyMeta[] = [
+  {
+    id: "s1_donchian",
+    name: "策略一 · 唐奇安通道突破 (1h)",
+    timeframe: "1h",
+    markets: ["futures", "spot"],
+    summary: "顺大势、做突破：在 EMA200 同侧放量突破前 20 根高低点（DC20）且 ADX14>20 时入场，用 DC10+ATR 动态追踪止盈。",
+    paramsSchema: [
+      { key: "market", label: "市场", type: "select", options: ["futures", "spot"], default: "futures" },
+      { key: "timeframe", label: "周期", type: "select", options: ["15m", "1h", "4h"], default: "1h" },
+      { key: "limit", label: "K线根数", type: "number", min: 220, max: 5000, default: 720 },
+      { key: "enableShort", label: "允许做空", type: "boolean", default: true },
+    ],
+    terms: [
+      { term: "EMA200", desc: "最近 200 根 K 线的加权均价，代表长期牛熊趋势分界线" },
+      { term: "DC20 / DC10", desc: "不含当前 K 线的前 20 或 10 根最高/最低价组成的突破通道" },
+      { term: "VOL_MA20", desc: "前 20 根平均成交量，用来确认突破是否真放量" },
+      { term: "ADX14", desc: "趋势强度打分（0~100），高于 20 才认为走势干脆" },
+      { term: "ATR14", desc: "近 14 根 K 线平均上下波幅，用于动态止损和防追高" },
+    ],
+  },
+  {
+    id: "s2_oi_funding",
+    name: "策略二 · OI+资金费率异动 (15m)",
+    timeframe: "15m",
+    markets: ["futures"],
+    summary: "盯合约主力资金异动：2A 抓 OI 激增+买盘占优的轧空做多，2B 抓暴涨 ≥25% 后滞涨撤退确认做空。",
+    paramsSchema: [
+      { key: "days", label: "回测天数", type: "select", options: [3, 7, 14, 28], default: 7 },
+      { key: "enable2a", label: "2A 轧空做多", type: "boolean", default: true },
+      { key: "enable2b", label: "2B 撤退做空", type: "boolean", default: true },
+    ],
+    terms: [
+      { term: "OI（未平仓合约量）", desc: "市场上压在合约里没平仓的总资金，飙升说明新资金涌入" },
+      { term: "5m 主动买卖比", desc: "主动买入成交额 ÷ 主动卖出成交额，>1.3 买盘强劲，<0.8 卖压涌现" },
+      { term: "资金费率与轧空", desc: "多空定期互付利息；费率为负说明空头拥挤，容易引发逼空暴拉" },
+      { term: "2R 分批止盈", desc: "盈利达到初始风险距离的 2 倍时先平一半锁定利润，剩余移保本" },
+    ],
+  },
+];
+
+export function generateMockBacktestResult(cfg: Partial<BacktestConfig>): BacktestResult {
+  const symbol = (cfg.symbol || "ETHUSDT").replace("/", "").toUpperCase();
+  const interval: KLineInterval = cfg.strategy === "s2_oi_funding" ? "15m" : (cfg.timeframe || "1h");
+  const initialUsdt = Number(cfg.initialUsdt || 500);
+  const barCount = Math.min(480, Math.max(220, Number(cfg.limit || 320)));
+  const klines = generateMockKLines(symbol, interval, barCount);
+  const rng = seededRandom(hashSymbol(symbol) + barCount);
+
+  const eqCurve = [];
+  const ddCurve = [];
+  const trades = [];
+  const markers = [];
+  let equity = initialUsdt;
+  let peak = initialUsdt;
+  let maxDd = 0;
+  let wins = 0;
+  let losses = 0;
+  const baseClose = klines[0].close;
+
+  const fmt = (ms: number) => {
+    const d = new Date(ms);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+
+  let inPos: { side: "OPEN_LONG" | "OPEN_SHORT"; entry: number; qty: number; openTs: number } | null = null;
+  for (let i = 0; i < klines.length; i++) {
+    const b = klines[i];
+    if (i >= 40 && i % 24 === 0 && !inPos) {
+      const side = rng() > 0.35 ? "OPEN_LONG" : "OPEN_SHORT";
+      const notional = equity * 0.72;
+      const qty = notional / b.close;
+      const fee = notional * 0.0005;
+      equity -= fee;
+      inPos = { side, entry: b.close, qty, openTs: b.ts };
+      trades.push({ ts: b.ts, time: fmt(b.ts), side, price: b.close, amount: qty, cost: notional, fee, pnl: null, reason: side === "OPEN_LONG" ? "突破DC20高点放量" : "跌破DC20低点放量" });
+      markers.push({ ts: b.ts, side, price: b.close, quantity: qty, pnl: null, reason: "策略开仓" });
+    } else if (inPos && i - Math.floor((inPos.openTs - klines[0].ts) / INTERVAL_MS_MAP[interval]) >= 12) {
+      const rawPnl = inPos.side === "OPEN_LONG" ? (b.close - inPos.entry) * inPos.qty : (inPos.entry - b.close) * inPos.qty;
+      const bias = (rng() - 0.38) * equity * 0.035;
+      const netPnl = rawPnl * 0.35 + bias;
+      equity += netPnl;
+      if (netPnl >= 0) wins += 1;
+      else losses += 1;
+      const closeSide = inPos.side === "OPEN_LONG" ? "CLOSE_LONG" : "CLOSE_SHORT";
+      trades.push({ ts: b.ts, time: fmt(b.ts), side: closeSide, price: b.close, amount: inPos.qty, cost: inPos.qty * b.close, fee: inPos.qty * b.close * 0.0005, pnl: netPnl, reason: netPnl >= 0 ? "追踪止盈触发" : "触发硬止损" });
+      markers.push({ ts: b.ts, side: closeSide, price: b.close, quantity: inPos.qty, pnl: netPnl, reason: netPnl >= 0 ? "止盈" : "止损" });
+      inPos = null;
+    }
+
+    if (equity > peak) peak = equity;
+    const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+    if (dd > maxDd) maxDd = dd;
+    eqCurve.push({ ts: b.ts, time: fmt(b.ts), equity: Number(equity.toFixed(2)), benchmark: Number((initialUsdt * (b.close / baseClose)).toFixed(2)) });
+    ddCurve.push({ ts: b.ts, time: fmt(b.ts), drawdownPct: Number((-dd).toFixed(2)) });
+  }
+
+  const totalRet = ((equity - initialUsdt) / initialUsdt) * 100;
+  const closed = wins + losses;
+  const runId = `mock_bt_${Date.now()}`;
+
+  return {
+    runId,
+    jobId: runId,
+    status: "DONE",
+    config: { ...cfg, symbol, timeframe: interval, initialUsdt },
+    metrics: {
+      initialUsdt,
+      finalEquity: Number(equity.toFixed(2)),
+      totalReturnPct: Number(totalRet.toFixed(2)),
+      annualizedReturnPct: Number((totalRet * 8.4).toFixed(2)),
+      buyAndHoldPct: Number((((klines[klines.length - 1].close - baseClose) / baseClose) * 100).toFixed(2)),
+      maxDrawdownPct: Number(maxDd.toFixed(2)),
+      sharpeRatio: 1.82,
+      sortinoRatio: 2.64,
+      winRatePct: closed > 0 ? Number(((wins / closed) * 100).toFixed(2)) : 0,
+      profitFactor: 1.94,
+      maxConsecutiveLosses: 2,
+      tradeCount: trades.length,
+      closedTrades: closed,
+      winTrades: wins,
+      lossTrades: losses,
+      totalFees: Number((trades.length * 0.18).toFixed(4)),
+      slippageLoss: Number((trades.length * 0.28).toFixed(4)),
+      fundingPnl: -0.42,
+      barCount: klines.length,
+      startTime: fmt(klines[0].ts),
+      endTime: fmt(klines[klines.length - 1].ts),
+    },
+    klines,
+    markers,
+    equityCurve: eqCurve,
+    drawdownCurve: ddCurve,
+    monthlyReturns: [
+      { month: "2026-09", returnPct: 4.2 },
+      { month: "2026-10", returnPct: -1.8 },
+      { month: "2026-11", returnPct: 6.7 },
+      { month: "2026-12", returnPct: Number(totalRet.toFixed(2)) },
+    ],
+    pnlDistribution: [
+      { range: "-18~-10", count: 1 },
+      { range: "-10~-2", count: 3 },
+      { range: "-2~6", count: 2 },
+      { range: "6~14", count: 4 },
+      { range: "14~22", count: 2 },
+    ],
+    holdingScatter: trades
+      .filter((t) => t.pnl !== null)
+      .map((t) => ({ hours: Number((4 + rng() * 20).toFixed(1)), pnl: Number((t.pnl ?? 0).toFixed(2)), side: t.side })),
+    trades: [...trades].reverse(),
+    note: `本地 Mock 演示回测完成：${symbol} · 评估 ${klines.length} 根 ${interval} K线 · 共 ${trades.length} 笔成交`,
+    createdAtTs: Date.now(),
+  };
+}
+
+export function createMockBacktestHistory(): BacktestHistoryItem[] {
+  const sample = generateMockBacktestResult({ strategy: "s1_donchian", symbol: "ETHUSDT", timeframe: "1h", initialUsdt: 500 });
+  return [
+    {
+      runId: "mock_hist_1",
+      strategy: "s1_donchian",
+      symbol: "ETHUSDT",
+      market: "futures",
+      timeframe: "1h",
+      config: sample.config,
+      metrics: sample.metrics,
+      createdAtTs: Date.now() - 3600_000,
+    },
+    {
+      runId: "mock_hist_2",
+      strategy: "s2_oi_funding",
+      symbol: "ANTUSDT",
+      market: "futures",
+      timeframe: "15m",
+      config: { strategy: "s2_oi_funding", symbol: "ANTUSDT", days: 7, initialUsdt: 500 },
+      metrics: { ...sample.metrics, totalReturnPct: 11.42, maxDrawdownPct: 4.85, tradeCount: 16 },
+      createdAtTs: Date.now() - 7200_000,
+    },
+  ];
+}
+
+// 5,000+ 行缓存账本数据，供虚拟滚动大表格压测
+let cachedFills: FillRecord[] | null = null;
+let cachedClosed: ClosedPnlRecord[] | null = null;
+let cachedFunding: FundingFeeRecord[] | null = null;
+let cachedTransfers: TransferRecord[] | null = null;
+
+function ensureMockLedger(): void {
+  if (cachedFills) return;
+  const symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ANTUSDT", "DOGEUSDT"];
+  const strats = ["s1_donchian", "s2a_squeeze_long", "s2b_exhaustion_short", "manual"];
+  const rng = seededRandom(20261224);
+  const now = Date.now();
+
+  cachedFills = Array.from({ length: 5200 }, (_, i) => {
+    const sym = symbols[i % symbols.length];
+    const base = BASE_PRICES[sym] ?? 100;
+    const px = Number((base * (0.9 + rng() * 0.2)).toFixed(base >= 1000 ? 2 : 4));
+    const qty = Number((0.1 + rng() * 2).toFixed(4));
+    const quote = Number((px * qty).toFixed(2));
+    return {
+      id: 5200 - i,
+      order_id: 10000 - i,
+      client_order_id: `b_mock_${5200 - i}`,
+      symbol: sym,
+      side: rng() > 0.5 ? "OPEN_LONG" : "CLOSE_LONG",
+      price: px,
+      quantity: qty,
+      quote_amount: quote,
+      role: rng() > 0.35 ? "TAKER" : "MAKER",
+      fee: Number((quote * 0.0005).toFixed(4)),
+      fee_asset: "USDT",
+      strategy: strats[i % strats.length],
+      ts_ms: now - i * 180_000,
+    };
+  });
+
+  cachedClosed = Array.from({ length: 800 }, (_, i) => {
+    const sym = symbols[i % symbols.length];
+    const base = BASE_PRICES[sym] ?? 100;
+    const entry = Number((base * (0.92 + rng() * 0.16)).toFixed(base >= 1000 ? 2 : 4));
+    const gross = Number(((rng() - 0.42) * 45).toFixed(2));
+    const fee = Number((0.2 + rng() * 0.8).toFixed(2));
+    const net = Number((gross - fee).toFixed(2));
+    const closeTs = now - i * 3600_000;
+    const holdSec = Math.floor(1800 + rng() * 48_000);
+    return {
+      id: 800 - i,
+      symbol: sym,
+      side: rng() > 0.5 ? "LONG" : "SHORT",
+      strategy: strats[i % strats.length],
+      open_ts_ms: closeTs - holdSec * 1000,
+      close_ts_ms: closeTs,
+      hold_sec: holdSec,
+      entry_price: entry,
+      exit_price: Number((entry * (1 + net / 500)).toFixed(base >= 1000 ? 2 : 4)),
+      quantity: Number((0.2 + rng() * 1.5).toFixed(4)),
+      gross_pnl: gross,
+      fee_total: fee,
+      net_pnl: net,
+      return_pct: Number(((net / 120) * 100).toFixed(2)),
+      close_reason: net >= 0 ? "追踪止盈" : "硬止损",
+    };
+  });
+
+  cachedFunding = Array.from({ length: 300 }, (_, i) => {
+    const sym = symbols[i % symbols.length];
+    const rate = Number(((rng() - 0.45) * 0.0006).toFixed(6));
+    const notional = Number((120 + rng() * 280).toFixed(2));
+    return {
+      id: 300 - i,
+      symbol: sym,
+      side: rng() > 0.5 ? "LONG" : "SHORT",
+      notional,
+      funding_rate: rate,
+      amount: Number((-notional * rate).toFixed(4)),
+      ts_ms: now - i * 8 * 3600_000,
+    };
+  });
+
+  cachedTransfers = [
+    {
+      id: 1,
+      transfer_type: "INITIAL",
+      asset: "USDT",
+      amount: 500,
+      balance_after: 500,
+      status: "COMPLETED",
+      note: "Mock 初始模拟本金",
+      ts_ms: now - 30 * 86_400_000,
+    },
+  ];
+}
+
+export function getMockRecordsSummary(): RecordsSummary {
+  return {
+    totalEquity: 531.06,
+    availableBalance: 374.12,
+    todayPnl: 18.42,
+    pnl7d: 46.18,
+    pnl30d: 92.65,
+    totalFees: 14.38,
+    totalFundingFees: -2.14,
+  };
+}
+
+export function getMockRecordsList(params: {
+  tab: RecordTab;
+  symbol?: string;
+  side?: string;
+  strategy?: string;
+  q?: string;
+  page?: number;
+  pageSize?: number;
+}): RecordsListResponse {
+  ensureMockLedger();
+  const page = Math.max(1, params.page ?? 1);
+  const pageSize = Math.max(1, Math.min(500, params.pageSize ?? 200));
+  const sym = params.symbol?.trim().toUpperCase();
+  const side = params.side?.trim().toUpperCase();
+  const strat = params.strategy?.trim();
+  const q = params.q?.trim().toLowerCase();
+
+  let list: Array<FillRecord | ClosedPnlRecord | FundingFeeRecord | TransferRecord> = [];
+  if (params.tab === "fills") list = cachedFills ?? [];
+  else if (params.tab === "closed_pnl") list = cachedClosed ?? [];
+  else if (params.tab === "funding") list = cachedFunding ?? [];
+  else list = cachedTransfers ?? [];
+
+  const filtered = list.filter((row) => {
+    if ("symbol" in row && sym && row.symbol !== sym) return false;
+    if ("side" in row && side && !row.side.toUpperCase().includes(side)) return false;
+    if ("strategy" in row && strat && row.strategy !== strat) return false;
+    if (q && !JSON.stringify(row).toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const start = (page - 1) * pageSize;
+  return {
+    tab: params.tab,
+    total: filtered.length,
+    page,
+    pageSize,
+    items: filtered.slice(start, start + pageSize),
+  };
+}
+
+export function createMockSettings(): SettingsResponse {
+  return {
+    mode: "PAPER",
+    config: {
+      mode: "PAPER",
+      symbol: "ETHUSDT",
+      market: "futures",
+      timeframe: "1h",
+      watchlist: [
+        { symbol: "BTCUSDT", market: "futures", label: "BTC 永续" },
+        { symbol: "ETHUSDT", market: "futures", label: "ETH 永续" },
+        { symbol: "SOLUSDT", market: "futures", label: "SOL 永续" },
+        { symbol: "ANTUSDT", market: "futures", label: "Anthropic" },
+      ],
+      paper_initial_usdt: 500,
+      leverage: 3,
+      risk_per_trade_pct: 2.0,
+      max_notional_equity_ratio: 0.8,
+      max_concurrent_positions: 3,
+      daily_max_loss_pct: 6.0,
+      max_drawdown_pct: 20.0,
+      max_single_order_usdt: 500,
+      fat_finger_confirm_usdt: 200,
+      fee_rate: 0.0005,
+      slippage_rate: 0.0008,
+      enable_s1_donchian: true,
+      s1_enable_short: true,
+      s1_min_quote_volume: 100_000_000,
+      enable_s2a_squeeze_long: true,
+      enable_s2b_exhaustion_short: true,
+      s2_min_quote_volume: 30_000_000,
+      include_watchlist_in_scan: true,
+      s1_pool: ["ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "SUIUSDT"],
+      poll_interval_sec: 30,
+      notify_on_fill: true,
+      notify_on_stop_loss: true,
+      notify_on_disconnect: true,
+      notify_on_error: true,
+      notify_sound: false,
+    },
+    apiKeyMasked: "",
+    apiSecretMasked: "",
+    testnetApiKeyMasked: "tst****9a21",
+    testnetApiSecretMasked: "",
+    proxy: "http://127.0.0.1:7890",
+    notifyWebhookUrlMasked: "",
+    redisUrl: "redis://127.0.0.1:6379/0",
+    gatewayHost: "127.0.0.1",
+    gatewayPort: 8000,
+  };
+}
