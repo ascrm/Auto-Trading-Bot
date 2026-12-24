@@ -111,11 +111,12 @@ class PaperBroker:
         """执行模拟下单（强制 client_order_id 幂等）。"""
         existing = await self.repo.get_order_by_client_id(req.client_order_id)
         if existing is not None:
+            existing_state = OrderState(str(existing["status"]))
             return ExecutionResult(
-                ok=True,
+                ok=existing_state not in (OrderState.FAILED, OrderState.CANCELED),
                 order_id=str(existing["exchange_order_id"] or existing["id"]),
                 client_order_id=req.client_order_id,
-                status=OrderState(str(existing["status"])),
+                status=existing_state,
                 symbol=str(existing["symbol"]),
                 side=str(existing["side"]),
                 price=D(existing["price"]),
@@ -207,8 +208,12 @@ class PaperBroker:
                     message="模拟限价挂单成功",
                 )
 
-        fill_base = D(req.price) if (order_type == "LIMIT" and req.price) else mark_price
-        fill_price = self._apply_slippage(fill_base, norm_side, is_open=True)
+        slipped = self._apply_slippage(mark_price, norm_side, is_open=True)
+        if order_type == "LIMIT" and req.price is not None and D(req.price) > ZERO:
+            limit_cap = D(req.price)
+            fill_price = min(limit_cap, slipped) if norm_side == "LONG" else max(limit_cap, slipped)
+        else:
+            fill_price = slipped
         return await self._execute_open_fill(req, raw_sym, norm_side, fill_price, qty)
 
     async def _execute_open_fill(
@@ -234,7 +239,7 @@ class PaperBroker:
 
         lev = max(1, int(req.leverage or self.leverage))
         notional = quantize_usdt(fill_price * qty)
-        if notional < Decimal("10"):
+        if notional < Decimal(10):
             return ExecutionResult(
                 ok=False,
                 order_id="",
@@ -460,7 +465,7 @@ class PaperBroker:
         fee_total = quantize_usdt(fee + entry_fee_part)
         net_pnl = quantize_usdt(gross_pnl - fee_total)
         margin_part = quantize_usdt(D(pos.get("margin")) * actual_ratio)
-        return_pct = (net_pnl / margin_part * Decimal("100")) if margin_part > ZERO else ZERO
+        return_pct = (net_pnl / margin_part * Decimal(100)) if margin_part > ZERO else ZERO
 
         wallet_bal = D(wallet["wallet_balance"])
         wallet["wallet_balance"] = str(quantize_usdt(wallet_bal + gross_pnl - fee))
@@ -607,7 +612,10 @@ class PaperBroker:
         await self.update_position_fields(symbol, updates)
         return ProtectionResult(ok=True, stop_order_id="PAPER-SL", stop_price=stop_loss)
 
-    async def fetch_account_snapshot(self, price_map: dict[str, Decimal]) -> dict[str, Any]:
+    async def fetch_account_snapshot(
+        self, price_map: dict[str, Decimal], *, force: bool = False
+    ) -> dict[str, Any]:
+        _ = force
         wallet = await self._load_wallet()
         wallet_bal = D(wallet["wallet_balance"])
         used_margin = ZERO
@@ -625,7 +633,7 @@ class PaperBroker:
             if mark <= ZERO:
                 mark = entry
             upnl = quantize_usdt((mark - entry) * qty if side == "LONG" else (entry - mark) * qty)
-            roe_pct = (upnl / margin * Decimal("100")) if margin > ZERO else ZERO
+            roe_pct = (upnl / margin * Decimal(100)) if margin > ZERO else ZERO
             notional = quantize_usdt(mark * qty)
             liq_price = self._estimate_liq_price(entry, lev, side)
             used_margin += margin

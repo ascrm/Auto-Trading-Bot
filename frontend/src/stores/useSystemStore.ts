@@ -1,6 +1,5 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { RiskAlertItem } from "@/types/trading";
 
 export type MockDisconnectMode = "ONLINE" | "DISCONNECTED" | "STALE";
 
@@ -13,7 +12,6 @@ interface SystemState {
   fatFingerUsd: number;
   commandMenuOpen: boolean;
   killSwitchModalOpen: boolean;
-  lastRiskAlert: RiskAlertItem | null;
   setMockMode: (enabled: boolean) => void;
   setMockDisconnectMode: (mode: MockDisconnectMode) => void;
   setEndpoints: (restBaseUrl: string, wsUrl: string) => void;
@@ -21,7 +19,6 @@ interface SystemState {
   setFatFingerUsd: (value: number) => void;
   setCommandMenuOpen: (open: boolean) => void;
   setKillSwitchModalOpen: (open: boolean) => void;
-  setLastRiskAlert: (alert: RiskAlertItem | null) => void;
 }
 
 const defaultWsUrl =
@@ -40,7 +37,6 @@ export const useSystemStore = create<SystemState>()(
       fatFingerUsd: 200,
       commandMenuOpen: false,
       killSwitchModalOpen: false,
-      lastRiskAlert: null,
       setMockMode: (mockMode) => set({ mockMode }),
       setMockDisconnectMode: (mockDisconnectMode) => set({ mockDisconnectMode }),
       setEndpoints: (restBaseUrl, wsUrl) => set({ restBaseUrl, wsUrl }),
@@ -48,7 +44,6 @@ export const useSystemStore = create<SystemState>()(
       setFatFingerUsd: (fatFingerUsd) => set({ fatFingerUsd }),
       setCommandMenuOpen: (commandMenuOpen) => set({ commandMenuOpen }),
       setKillSwitchModalOpen: (killSwitchModalOpen) => set({ killSwitchModalOpen }),
-      setLastRiskAlert: (lastRiskAlert) => set({ lastRiskAlert }),
     }),
     {
       name: "quant-terminal-system",

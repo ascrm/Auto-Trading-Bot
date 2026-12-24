@@ -1,6 +1,6 @@
 import { createMockSnapshot, createMockTicker, generateMockKLines, INTERVAL_MS_MAP } from "./mockData";
 import { eventBus } from "@/services/eventBus";
-import { useMarketStore } from "@/stores/useMarketStore";
+import { tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import type { KLineBar, KLineInterval } from "@/types/market";
@@ -32,12 +32,11 @@ export class MockWsEngine {
     const initialBatch: Record<string, ReturnType<typeof createMockTicker>> = {};
     for (const item of snap.watchlist) {
       const sym = item.symbol.replace("/", "").toUpperCase();
-      initialBatch[sym] = createMockTicker(sym);
+      initialBatch[tickerKey(item.market, sym)] = { ...createMockTicker(sym), market: item.market };
     }
     market.upsertTickers(initialBatch);
 
     market.setWsStatus("CONNECTED", 18);
-    market.markMessageReceived();
 
     this.timer = window.setInterval(() => {
       this.step();
@@ -77,7 +76,6 @@ export class MockWsEngine {
     this.tickCount += 1;
     const trading = useTradingStore.getState();
     const now = Date.now();
-    market.markMessageReceived(now);
     market.setWsStatus("CONNECTED", 12 + (this.tickCount % 15));
 
     const batch: Record<string, ReturnType<typeof createMockTicker>> = {};
@@ -85,11 +83,12 @@ export class MockWsEngine {
 
     for (const item of market.watchlist) {
       const sym = item.symbol.replace("/", "").toUpperCase();
-      const prev = market.tickers[sym]?.last ?? this.getOrSeedBar(sym, market.interval).close;
+      const key = tickerKey(item.market, sym);
+      const prev = market.tickers[key]?.last ?? this.getOrSeedBar(sym, market.interval).close;
       const move = (Math.random() - 0.495) * prev * 0.0018;
       const nextPx = Number(toDec(Math.max(0.01, prev + move)).toFixed(prev >= 1000 ? 2 : 4));
       livePrices[sym] = nextPx;
-      batch[sym] = createMockTicker(sym, nextPx);
+      batch[key] = { ...createMockTicker(sym, nextPx), market: item.market };
     }
     market.upsertTickers(batch);
 
@@ -111,7 +110,12 @@ export class MockWsEngine {
             volume: Number(toDec(prevBar.volume).plus(12 + Math.random() * 20).toFixed(2)),
           };
     this.barCache.set(`${activeSym}:${iv}`, updatedBar);
-    eventBus.emit("kline:update", { symbol: activeSym, interval: iv, bar: updatedBar });
+    eventBus.emit("kline:update", {
+      market: market.activeMarket,
+      symbol: activeSym,
+      interval: iv,
+      bar: updatedBar,
+    });
 
     // 更新持仓浮盈（全程使用 decimal.js）
     if (trading.positions.length > 0) {

@@ -116,7 +116,7 @@ def calc_adx(candles: list[dict], period: int = 14) -> list[float | None]:
     seed_end = period * 2
     if seed_end > n:
         return result
-    first_dxs = [dxs[i] for i in range(seed_start, seed_end) if dxs[i] is not None]
+    first_dxs: list[float] = [v for v in dxs[seed_start:seed_end] if v is not None]
     if len(first_dxs) < period:
         return result
 

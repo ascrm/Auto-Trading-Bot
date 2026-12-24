@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -82,27 +83,6 @@ def to_binance_symbol(symbol: str) -> str:
     return normalize_symbol(symbol).replace("/", "")
 
 
-def symbol_key(symbol: str, market: str) -> str:
-    """生成区分市场类型的唯一标的键。"""
-    return f"{normalize_market(market)}:{normalize_symbol(symbol)}"
-
-
-def format_display_symbol(symbol: str, market: str) -> str:
-    """生成界面展示用的交易对名称。"""
-    norm = normalize_symbol(symbol)
-    if normalize_market(market) == "futures":
-        return norm.replace("/", "")
-    return norm
-
-
-def order_symbol_label(symbol: str, market: str) -> str:
-    """生成订单与日志使用的标的标识。"""
-    norm = normalize_symbol(symbol)
-    if normalize_market(market) == "futures":
-        return f"{norm.replace('/', '')} (永续)"
-    return norm
-
-
 def mask_secret(secret: str) -> str:
     """对敏感密钥做脱敏掩码处理。"""
     raw = str(secret or "").strip()
@@ -127,7 +107,7 @@ def validate_watchlist(
     if raw_list is None:
         source = default_watchlist()
     elif not isinstance(raw_list, list):
-        raise ValueError("币种列表格式必须为数组")
+        raise TypeError("币种列表格式必须为数组")
     else:
         source = raw_list
 
@@ -167,7 +147,7 @@ def validate_s1_pool(raw_pool: Any) -> list[str]:
     elif isinstance(raw_pool, list):
         items = raw_pool
     else:
-        raise ValueError("策略一标的池格式须为数组或分隔字符串")
+        raise TypeError("策略一标的池格式须为数组或分隔字符串")
 
     result: list[str] = []
     seen: set[str] = set()
@@ -193,6 +173,7 @@ class EnvSettings(BaseSettings):
     )
 
     run_mode: Literal["PAPER", "TESTNET", "LIVE"] = "PAPER"
+    bus_backend: Literal["redis", "memory"] = "redis"
     redis_url: str = "redis://127.0.0.1:6379/0"
     http_proxy: str = ""
     https_proxy: str = ""
@@ -212,6 +193,12 @@ class EnvSettings(BaseSettings):
         if text not in ALLOWED_MODES:
             return "PAPER"
         return text
+
+    @field_validator("bus_backend", mode="before")
+    @classmethod
+    def _lower_bus_backend(cls, val: Any) -> str:
+        text = str(val or "redis").strip().lower()
+        return text if text in ("redis", "memory") else "redis"
 
     @property
     def effective_proxy(self) -> str:
@@ -309,7 +296,8 @@ class BotConfig(BaseModel):
     def _norm_s1_pool(cls, val: Any) -> list[str]:
         return validate_s1_pool(val)
 
-    def model_post_init(self, __context: Any) -> None:
+    def model_post_init(self, context: Any, /) -> None:
+        _ = context
         self.watchlist = validate_watchlist(self.watchlist, self.symbol, self.market)
 
 
@@ -321,7 +309,7 @@ def load_env_settings() -> EnvSettings:
 def validate_config(raw: dict[str, Any]) -> BotConfig:
     """校验字典并构建 BotConfig（自动忽略历史废弃字段）。"""
     if not isinstance(raw, dict):
-        raise ValueError("配置格式必须为 JSON 对象")
+        raise TypeError("配置格式必须为 JSON 对象")
     return BotConfig.model_validate(raw)
 
 
@@ -340,7 +328,7 @@ def load_config(config_path: Path = CONFIG_PATH) -> BotConfig:
 def save_config(cfg: BotConfig, config_path: Path = CONFIG_PATH) -> None:
     """以临时文件 + os.replace 原子方式写入 JSON 配置文件。"""
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = config_path.with_suffix(".json.tmp")
+    tmp_path = config_path.with_name(f"{config_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with tmp_path.open("w", encoding="utf-8") as f:
         json.dump(cfg.model_dump(mode="json"), f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, config_path)
@@ -369,6 +357,6 @@ def update_env_file(updates: dict[str, str], env_path: Path | None = None) -> No
     for key, val in remaining.items():
         new_lines.append(f"{key}={val}")
 
-    tmp_path = target.with_suffix(".env.tmp")
+    tmp_path = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     os.replace(tmp_path, target)

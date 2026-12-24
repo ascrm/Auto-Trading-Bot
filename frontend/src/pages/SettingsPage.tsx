@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Controller, useForm, type FieldErrors } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -36,7 +36,7 @@ import { switchMockMode } from "@/services/switchMockMode";
 import { wsClient } from "@/services/wsClient";
 import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore, type MockDisconnectMode } from "@/stores/useSystemStore";
-import type { TestConnectionResponse } from "@/types/ledger";
+import type { SettingsResponse, TestConnectionResponse } from "@/types/ledger";
 import type { TradingMode } from "@/types/trading";
 import { formatFullTime, formatVolume } from "@/utils/format";
 import { cn } from "@/utils/cn";
@@ -159,8 +159,54 @@ const NAV_ITEMS: Array<{ id: SectionId; label: string; subtitle: string; icon: t
   },
 ];
 
+function secretToSend(raw: string): string | undefined {
+  const val = raw.trim();
+  if (!val || val.includes("****")) return undefined;
+  return val;
+}
+
+function buildFormValues(data: SettingsResponse): SettingsFormValues {
+  const c = data.config;
+  return {
+    mode: data.mode,
+    confirmLiveText: "",
+    proxy: data.proxy,
+    apiKey: data.apiKeyMasked,
+    apiSecret: data.apiSecretMasked,
+    testnetApiKey: data.testnetApiKeyMasked,
+    testnetApiSecret: data.testnetApiSecretMasked,
+    notifyWebhookUrl: data.notifyWebhookUrlMasked,
+    paper_initial_usdt: c.paper_initial_usdt,
+    leverage: c.leverage,
+    risk_per_trade_pct: c.risk_per_trade_pct,
+    max_notional_equity_ratio: c.max_notional_equity_ratio,
+    max_concurrent_positions: c.max_concurrent_positions,
+    daily_max_loss_pct: c.daily_max_loss_pct,
+    max_drawdown_pct: c.max_drawdown_pct,
+    max_single_order_usdt: c.max_single_order_usdt,
+    fat_finger_confirm_usdt: c.fat_finger_confirm_usdt,
+    fee_rate: c.fee_rate,
+    slippage_rate: c.slippage_rate,
+    enable_s1_donchian: c.enable_s1_donchian,
+    s1_enable_short: c.s1_enable_short,
+    s1_min_quote_volume: c.s1_min_quote_volume,
+    enable_s2a_squeeze_long: c.enable_s2a_squeeze_long,
+    enable_s2b_exhaustion_short: c.enable_s2b_exhaustion_short,
+    s2_min_quote_volume: c.s2_min_quote_volume,
+    include_watchlist_in_scan: c.include_watchlist_in_scan,
+    s1_pool_text: (c.s1_pool ?? []).join(","),
+    poll_interval_sec: c.poll_interval_sec,
+    notify_on_fill: c.notify_on_fill,
+    notify_on_stop_loss: c.notify_on_stop_loss,
+    notify_on_disconnect: c.notify_on_disconnect,
+    notify_on_error: c.notify_on_error,
+    notify_sound: c.notify_sound,
+  };
+}
+
 export function SettingsPage() {
   const queryClient = useQueryClient();
+  const focusTimerRef = useRef<number | null>(null);
   const [section, setSection] = useState<SectionId>("account");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -237,43 +283,17 @@ export function SettingsPage() {
   useEffect(() => {
     const data = settingsQuery.data;
     if (!data) return;
-    const c = data.config;
-    form.reset({
-      mode: data.mode,
-      confirmLiveText: "",
-      proxy: data.proxy,
-      apiKey: data.apiKeyMasked,
-      apiSecret: data.apiSecretMasked,
-      testnetApiKey: data.testnetApiKeyMasked,
-      testnetApiSecret: data.testnetApiSecretMasked,
-      notifyWebhookUrl: data.notifyWebhookUrlMasked,
-      paper_initial_usdt: c.paper_initial_usdt,
-      leverage: c.leverage,
-      risk_per_trade_pct: c.risk_per_trade_pct,
-      max_notional_equity_ratio: c.max_notional_equity_ratio,
-      max_concurrent_positions: c.max_concurrent_positions,
-      daily_max_loss_pct: c.daily_max_loss_pct,
-      max_drawdown_pct: c.max_drawdown_pct,
-      max_single_order_usdt: c.max_single_order_usdt,
-      fat_finger_confirm_usdt: c.fat_finger_confirm_usdt,
-      fee_rate: c.fee_rate,
-      slippage_rate: c.slippage_rate,
-      enable_s1_donchian: c.enable_s1_donchian,
-      s1_enable_short: c.s1_enable_short,
-      s1_min_quote_volume: c.s1_min_quote_volume,
-      enable_s2a_squeeze_long: c.enable_s2a_squeeze_long,
-      enable_s2b_exhaustion_short: c.enable_s2b_exhaustion_short,
-      s2_min_quote_volume: c.s2_min_quote_volume,
-      include_watchlist_in_scan: c.include_watchlist_in_scan,
-      s1_pool_text: (c.s1_pool ?? []).join(","),
-      poll_interval_sec: c.poll_interval_sec,
-      notify_on_fill: c.notify_on_fill,
-      notify_on_stop_loss: c.notify_on_stop_loss,
-      notify_on_disconnect: c.notify_on_disconnect,
-      notify_on_error: c.notify_on_error,
-      notify_sound: c.notify_sound,
-    });
+    form.reset(buildFormValues(data));
   }, [settingsQuery.data, form]);
+
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // 存在未保存修改时提示浏览器防误关
   useEffect(() => {
@@ -301,7 +321,11 @@ export function SettingsPage() {
     setSection(targetSection);
     const msg = fieldErrors[firstKey]?.message;
     toast.error(typeof msg === "string" ? `配置项有误：${msg}` : "存在非法配置项，请检查标红字段");
-    window.setTimeout(() => {
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
       form.setFocus(firstKey);
     }, 30);
   };
@@ -324,11 +348,11 @@ export function SettingsPage() {
         mode: values.mode,
         confirmLiveText: needsLiveConfirm ? values.confirmLiveText.trim() : undefined,
         proxy: values.proxy.trim(),
-        apiKey: values.apiKey.trim(),
-        apiSecret: values.apiSecret.trim(),
-        testnetApiKey: values.testnetApiKey.trim(),
-        testnetApiSecret: values.testnetApiSecret.trim(),
-        notifyWebhookUrl: values.notifyWebhookUrl.trim(),
+        apiKey: secretToSend(values.apiKey),
+        apiSecret: secretToSend(values.apiSecret),
+        testnetApiKey: secretToSend(values.testnetApiKey),
+        testnetApiSecret: secretToSend(values.testnetApiSecret),
+        notifyWebhookUrl: secretToSend(values.notifyWebhookUrl),
         config: {
           mode: values.mode,
           paper_initial_usdt: values.paper_initial_usdt,
@@ -362,8 +386,12 @@ export function SettingsPage() {
       setFatFingerUsd(values.fat_finger_confirm_usdt);
       setLocalFatFinger(String(values.fat_finger_confirm_usdt));
       queryClient.setQueryData(["settings"], saved);
-      form.reset(values);
-      toast.success("配置已保存并下发");
+      form.reset(buildFormValues(saved));
+      if (saved.engineSynced === false) {
+        toast.warning(saved.syncWarning || "配置已保存，但交易引擎未能实时同步，请检查引擎状态");
+      } else {
+        toast.success("配置已保存并下发");
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "保存配置失败");
     } finally {

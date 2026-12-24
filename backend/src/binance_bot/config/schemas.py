@@ -135,6 +135,7 @@ class TradingSnapshotDTO(CamelModel):
 class PlaceOrderRequest(CamelModel):
     clientOrderId: str = Field(..., min_length=4, max_length=36)
     symbol: str
+    market: Literal["spot", "futures"] = "futures"
     side: Literal["BUY", "SELL", "LONG", "SHORT"]
     type: Literal["MARKET", "LIMIT"] = "MARKET"
     quantity: float = Field(..., gt=0)
@@ -142,6 +143,13 @@ class PlaceOrderRequest(CamelModel):
     tpPrice: float | None = Field(default=None, gt=0)
     slPrice: float | None = Field(default=None, gt=0)
     reduceOnly: bool = False
+
+
+class UpdateProtectionRequest(CamelModel):
+    symbol: str
+    side: Literal["LONG", "SHORT"]
+    stopLoss: float | None = Field(default=None, ge=0)
+    takeProfit: float | None = Field(default=None, ge=0)
 
 
 class ClosePositionRequest(CamelModel):
@@ -291,6 +299,8 @@ class SettingsResponse(CamelModel):
     redisUrl: str = ""
     gatewayHost: str = "127.0.0.1"
     gatewayPort: int = 8000
+    engineSynced: bool = True
+    syncWarning: str = ""
 
 
 class SettingsUpdateRequest(CamelModel):

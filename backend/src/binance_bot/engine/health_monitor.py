@@ -11,7 +11,7 @@ from binance_bot.bus.base import PUB_RISK, SNAP_HEALTH, BusAdapter
 from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.logging_setup import get_logger
 
-AlertCallback = Callable[[str, str, str], Awaitable[None]]
+AlertCallback = Callable[[str, str, str], Awaitable[Any]]
 
 
 class HealthMonitor:
@@ -23,7 +23,7 @@ class HealthMonitor:
         mode: str,
         bus: BusAdapter,
         rest: BinanceRestClient,
-        get_ws_info: Callable[[], tuple[dict[str, str], str, int]],
+        get_ws_info: Callable[[], tuple[dict[str, str], str, dict[str, int]]],
         on_alert: AlertCallback | None = None,
     ) -> None:
         self.mode = mode.upper()
@@ -59,17 +59,24 @@ class HealthMonitor:
             except Exception as exc:
                 self._logger.warning("health_time_check_failed", error=str(exc))
 
-        ws_states, ws_private, last_msg_ts = self._get_ws_info()
+        ws_states, ws_private, last_ts_map = self._get_ws_info()
         ws_spot = ws_states.get("spot", "idle")
         ws_futures = ws_states.get("futures", "idle")
 
-        if ws_spot == "disconnected" and ws_futures == "disconnected":
+        # 优先校验永续流鲜活度，避免现货活跃掩盖合约 !markPrice 断流
+        last_futures_ts = last_ts_map.get("futures", 0)
+        last_spot_ts = last_ts_map.get("spot", 0)
+        futures_stale = ws_futures == "connected" and last_futures_ts > 0 and (now_ms - last_futures_ts) > 5000
+        spot_stale = ws_futures != "connected" and ws_spot == "connected" and last_spot_ts > 0 and (now_ms - last_spot_ts) > 5000
+
+        if ws_futures == "disconnected" or (ws_spot == "disconnected" and ws_futures != "connected"):
             status = "DISCONNECTED"
-        elif last_msg_ts > 0 and (now_ms - last_msg_ts) > 5000:
+        elif futures_stale or spot_stale:
             status = "STALE"
             if not self._stale_alerted:
                 self._stale_alerted = True
-                await self._emit_alert("MARKET_STALE", "WARN", "实时行情流已超过 5 秒未收到消息")
+                stream_label = "永续合约" if futures_stale else "现货"
+                await self._emit_alert("MARKET_STALE", "WARN", f"{stream_label}行情流已超过 5 秒未收到消息")
         elif ws_futures == "connected" or ws_spot == "connected":
             status = "OK"
             self._stale_alerted = False

@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { eventBus } from "@/services/eventBus";
 import { switchMockMode } from "@/services/switchMockMode";
 import { wsClient } from "@/services/wsClient";
-import { useMarketStore } from "@/stores/useMarketStore";
+import { isUpstreamDegraded, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import type { KLineInterval } from "@/types/market";
@@ -32,6 +32,28 @@ const INTERVAL_KEYS: Record<string, KLineInterval> = {
   "6": "1d",
 };
 
+function playAlertBeep(): void {
+  try {
+    const AudioCtx = window.AudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.value = 880;
+    gain.gain.value = 0.08;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.22);
+    osc.onended = () => {
+      void ctx.close().catch(() => undefined);
+    };
+  } catch {
+    // 忽略浏览器自动播放策略阻止
+  }
+}
+
 export function AppShell() {
   const queryClient = useQueryClient();
   const location = useLocation();
@@ -43,6 +65,7 @@ export function AppShell() {
   const activeSymbol = useMarketStore((s) => s.activeSymbol);
   const wsStatus = useMarketStore((s) => s.wsStatus);
   const latencyMs = useMarketStore((s) => s.latencyMs);
+  const health = useMarketStore((s) => s.health);
   const setIntervalTf = useMarketStore((s) => s.setInterval);
   const setWatchlist = useMarketStore((s) => s.setWatchlist);
   const setHealth = useMarketStore((s) => s.setHealth);
@@ -73,9 +96,17 @@ export function AppShell() {
     const offAlert = eventBus.on("risk:alert", (alert) => {
       if (alert.level === "CRITICAL") {
         toast.error(`[${alert.code}] ${alert.message}`, { duration: 8000 });
+        if (useSystemStore.getState().soundEnabled) {
+          playAlertBeep();
+        }
       } else {
         toast.warning(`[${alert.code}] ${alert.message}`, { duration: 5000 });
       }
+    });
+
+    const offReconnected = eventBus.on("ws:reconnected", () => {
+      void queryClient.invalidateQueries({ queryKey: ["klines"] });
+      void queryClient.invalidateQueries({ queryKey: ["records-summary"] });
     });
 
     const healthTimer = window.setInterval(() => {
@@ -86,9 +117,10 @@ export function AppShell() {
 
     return () => {
       offAlert();
+      offReconnected();
       window.clearInterval(healthTimer);
     };
-  }, [applySnapshot, setHealth, setWatchlist]);
+  }, [applySnapshot, queryClient, setHealth, setWatchlist]);
 
   // 全局快捷键：Ctrl/Cmd+K 命令面板 + 盘面页数字键 1-6 切换周期
   useEffect(() => {
@@ -124,7 +156,8 @@ export function AppShell() {
           ? "WS 连接中"
           : "WS 断开";
 
-  const isDegraded = wsStatus === "DISCONNECTED" || wsStatus === "STALE";
+  const isDegraded = isUpstreamDegraded(wsStatus, health, mockMode);
+  const engineOffline = !mockMode && health !== null && !health.engineAlive;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink">
@@ -212,9 +245,11 @@ export function AppShell() {
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>
-              {wsStatus === "STALE"
-                ? "行情推送已超时，已自动锁定开仓与策略启动防止盲下。"
-                : "与后端 WebSocket 网关断开连接，已锁定开仓并正在自动重连…"}
+              {engineOffline
+                ? "交易引擎心跳离线或未启动，已自动锁定开仓与策略启动。"
+                : wsStatus === "STALE"
+                  ? "行情推送已超时，已自动锁定开仓与策略启动防止盲下。"
+                  : "与后端 WebSocket 网关断开连接，已锁定开仓并正在自动重连…"}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">

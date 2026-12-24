@@ -17,7 +17,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { eventBus } from "@/services/eventBus";
-import type { KLineBar, KLineInterval, SignalMarker } from "@/types/market";
+import type { KLineBar, KLineInterval, MarketType, SignalMarker } from "@/types/market";
 import {
   calcBollingerBands,
   calcDonchian,
@@ -54,6 +54,7 @@ export interface KLineChartHandle {
 
 interface KLineChartProps {
   symbol: string;
+  market?: MarketType;
   interval: KLineInterval;
   bars: KLineBar[];
   indicators: KLineIndicatorsState;
@@ -65,6 +66,7 @@ interface KLineChartProps {
 
 export function KLineChart({
   symbol,
+  market,
   interval,
   bars,
   indicators,
@@ -84,17 +86,24 @@ export function KLineChart({
   const activePriceLinesRef = useRef<IPriceLine[]>([]);
   const barsBySecRef = useRef<Map<number, KLineBar>>(new Map());
   const latestBarRef = useRef<KLineBar | null>(null);
+  const latestBarSecRef = useRef<number>(0);
+  const symbolRef = useRef<string>(symbol);
+  const intervalRef = useRef<KLineInterval>(interval);
   const lastFitTargetRef = useRef<string>("");
+
+  symbolRef.current = symbol;
+  intervalRef.current = interval;
 
   const renderLegend = (bar: KLineBar | null) => {
     const node = legendRef.current;
     if (!node) return;
+    const symLabel = symbolRef.current.replace("/", "").toUpperCase();
+    const ivLabel = intervalRef.current;
     if (!bar) {
-      node.textContent = `${symbol.replace("/", "").toUpperCase()} · ${interval}  O --  H --  L --  C --  V --`;
+      node.textContent = `${symLabel} · ${ivLabel}  O --  H --  L --  C --  V --`;
       return;
     }
-    const symLabel = symbol.replace("/", "").toUpperCase();
-    node.textContent = `${symLabel} · ${interval}  O ${formatPrice(bar.open)}  H ${formatPrice(bar.high)}  L ${formatPrice(bar.low)}  C ${formatPrice(bar.close)}  V ${formatVolume(bar.volume)}`;
+    node.textContent = `${symLabel} · ${ivLabel}  O ${formatPrice(bar.open)}  H ${formatPrice(bar.high)}  L ${formatPrice(bar.low)}  C ${formatPrice(bar.close)}  V ${formatVolume(bar.volume)}`;
   };
 
   // 初始化图表实例与 ResizeObserver，卸载时彻底销毁防内存泄漏
@@ -227,7 +236,9 @@ export function KLineChart({
       };
     });
     barsBySecRef.current = nextMap;
-    latestBarRef.current = bars.length > 0 ? bars[bars.length - 1] : null;
+    const tail = bars.length > 0 ? bars[bars.length - 1] : null;
+    latestBarRef.current = tail;
+    latestBarSecRef.current = tail ? toUtcSec(tail.ts) : 0;
     renderLegend(latestBarRef.current);
     candleSeries.setData(candleData);
 
@@ -334,13 +345,13 @@ export function KLineChart({
     }
 
     // 仅在切换标的/周期或首次加载数据时重置缩放，开关指标保留当前视角
-    const fitKey = `${symbol.replace("/", "").toUpperCase()}:${interval}`;
+    const fitKey = `${market ?? "any"}:${symbol.replace("/", "").toUpperCase()}:${interval}`;
     if (bars.length > 0 && lastFitTargetRef.current !== fitKey) {
       lastFitTargetRef.current = fitKey;
       chart.timeScale().fitContent();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bars, symbol, interval, indicators.ma, indicators.ema200, indicators.boll, indicators.dc20, indicators.volume, indicators.macd]);
+  }, [bars, symbol, market, interval, indicators.ma, indicators.ema200, indicators.boll, indicators.dc20, indicators.volume, indicators.macd]);
 
   // 买卖信号打标
   useEffect(() => {
@@ -412,31 +423,38 @@ export function KLineChart({
     if (!live) return;
     const normSym = symbol.replace("/", "").toUpperCase();
     return eventBus.on("kline:update", (evt) => {
-      if (evt.symbol !== normSym || evt.interval !== interval) return;
+      if (evt.symbol.replace("/", "").toUpperCase() !== normSym || evt.interval !== interval) return;
+      if (market && evt.market && evt.market.toLowerCase() !== market.toLowerCase()) return;
       const candleSeries = candleSeriesRef.current;
       const volSeries = volSeriesRef.current;
       if (!candleSeries) return;
       const t = toUtcSec(evt.bar.ts);
+      if (latestBarSecRef.current > 0 && t < latestBarSecRef.current) return;
       barsBySecRef.current.set(t, evt.bar);
       latestBarRef.current = evt.bar;
+      latestBarSecRef.current = t;
       renderLegend(evt.bar);
-      candleSeries.update({
-        time: t,
-        open: evt.bar.open,
-        high: evt.bar.high,
-        low: evt.bar.low,
-        close: evt.bar.close,
-      });
-      if (volSeries && indicators.volume) {
-        volSeries.update({
+      try {
+        candleSeries.update({
           time: t,
-          value: evt.bar.volume,
-          color: evt.bar.close >= evt.bar.open ? "rgba(14, 203, 129, 0.32)" : "rgba(246, 70, 93, 0.32)",
+          open: evt.bar.open,
+          high: evt.bar.high,
+          low: evt.bar.low,
+          close: evt.bar.close,
         });
+        if (volSeries && indicators.volume) {
+          volSeries.update({
+            time: t,
+            value: evt.bar.volume,
+            color: evt.bar.close >= evt.bar.open ? "rgba(14, 203, 129, 0.32)" : "rgba(246, 70, 93, 0.32)",
+          });
+        }
+      } catch {
+        // 忽略图表切换瞬间的乱序时间戳异常
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [live, symbol, interval, indicators.volume]);
+  }, [live, symbol, market, interval, indicators.volume]);
 
   return (
     <div className="relative h-full w-full min-h-[180px] overflow-hidden">

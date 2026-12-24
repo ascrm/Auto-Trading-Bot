@@ -1,22 +1,24 @@
-"""基于 ProcessPoolExecutor 的独立进程回测工作池（兼容 Windows spawn）。"""
+"""基于 ProcessPoolExecutor 的独立进程回测工作池（零网关阻塞 + 协作取消 + 全窗口 K 线对齐）。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import math
+import tempfile
 import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import Future, ProcessPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import redis as sync_redis
+from redis.exceptions import RedisError
 
-from binance_bot.bus.base import PUB_BACKTEST
-from binance_bot.config.settings import BotConfig, MARKET_DIR, normalize_market, normalize_symbol, to_binance_symbol
+from binance_bot.bus.base import PUB_BACKTEST, BusAdapter
+from binance_bot.config.settings import BotConfig, normalize_market, normalize_symbol, to_binance_symbol
 from binance_bot.core.backtest import simulate_s1_backtest, simulate_s2_backtest
 from binance_bot.data.market_store import TIMEFRAME_MS, MarketDataStore
 from binance_bot.data.repository import TradingRepository
@@ -24,18 +26,8 @@ from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.logging_setup import get_logger
 
 
-def _publish_progress_sync(redis_url: str, job_id: str, pct: int, stage: str, status: str = "RUNNING") -> None:
-    try:
-        client = sync_redis.from_url(redis_url, decode_responses=True, socket_timeout=2.0)
-        try:
-            client.publish(
-                PUB_BACKTEST,
-                json.dumps({"jobId": job_id, "progress": pct, "stage": stage, "status": status}, ensure_ascii=False),
-            )
-        finally:
-            client.close()
-    except Exception:
-        return
+class _BacktestCanceledError(Exception):
+    """子进程协作取消信号。"""
 
 
 def _compute_advanced_stats(
@@ -59,8 +51,7 @@ def _compute_advanced_stats(
     for idx, pt in enumerate(equity_curve):
         eq = float(pt["equity"])
         ts = int(pt.get("ts") or 0)
-        if eq > peak:
-            peak = eq
+        peak = max(peak, eq)
         dd_pct = max(0.0, (peak - eq) / peak * 100.0) if peak > 0 else 0.0
         drawdown_curve.append({"ts": ts, "time": pt["time"], "drawdownPct": round(-dd_pct, 4)})
         if idx > 0:
@@ -95,13 +86,12 @@ def _compute_advanced_stats(
         if down_std > 0:
             sortino = (mean_r / down_std) * math.sqrt(periods_per_year)
 
-    # 月度收益热力图
     month_bounds: dict[str, list[float]] = defaultdict(list)
     for pt in eq_out:
         ts = int(pt["ts"])
         if ts <= 0:
             continue
-        dt = datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc)
+        dt = datetime.fromtimestamp(ts / 1000.0, tz=UTC)
         mk = f"{dt.year:04d}-{dt.month:02d}"
         month_bounds[mk].append(float(pt["equity"]))
     monthly_returns = []
@@ -111,7 +101,6 @@ def _compute_advanced_stats(
             ret_pct = (vals[-1] - vals[0]) / vals[0] * 100.0
             monthly_returns.append({"month": mk, "returnPct": round(ret_pct, 2)})
 
-    # 单笔盈亏直方图与持仓时长散点
     chrono_trades = list(reversed(trades))
     closed_pnls: list[float] = []
     holding_scatter: list[dict[str, Any]] = []
@@ -161,12 +150,39 @@ def _compute_advanced_stats(
     }
 
 
+def _empty_metrics(initial_usdt: float) -> dict[str, Any]:
+    return {
+        "initialUsdt": initial_usdt,
+        "finalEquity": initial_usdt,
+        "totalReturnPct": 0.0,
+        "annualizedReturnPct": 0.0,
+        "buyAndHoldPct": 0.0,
+        "maxDrawdownPct": 0.0,
+        "sharpeRatio": 0.0,
+        "sortinoRatio": 0.0,
+        "winRatePct": 0.0,
+        "profitFactor": 0.0,
+        "maxConsecutiveLosses": 0,
+        "tradeCount": 0,
+        "closedTrades": 0,
+        "winTrades": 0,
+        "lossTrades": 0,
+        "totalFees": 0.0,
+        "slippageLoss": 0.0,
+        "fundingPnl": 0.0,
+        "barCount": 0,
+        "startTime": "",
+        "endTime": "",
+    }
+
+
 def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
     """模块顶层可序列化回测任务函数（Windows spawn 安全），在独立进程中执行。"""
     job_id = str(payload["job_id"])
     run_id = str(payload["run_id"])
-    redis_url = str(payload["redis_url"])
+    redis_url = str(payload.get("redis_url") or "")
     market_dir = Path(str(payload["market_dir"]))
+    cancel_file = Path(str(payload["cancel_file"]))
     cfg = BotConfig.model_validate(payload["config"])
 
     strategy = str(payload["strategy"])
@@ -178,102 +194,156 @@ def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
     initial_usdt = float(payload["initial_usdt"])
     enable_short = bool(payload.get("enable_short", True))
 
-    store = MarketDataStore(market_dir=market_dir)
-    candles = store.load_klines(symbol, timeframe, start_ms, end_ms, market=market)
-    if not candles:
-        raise ValueError(f"本地数据湖未找到 {symbol} ({market}/{timeframe}) K线数据")
+    logger = get_logger("backtest.worker")
+    redis_client: Any = None
+    if redis_url:
+        try:
+            redis_client = sync_redis.from_url(redis_url, decode_responses=True, socket_timeout=1.5)
+        except (RedisError, OSError) as exc:
+            logger.debug("worker_redis_connect_skipped", error=str(exc))
 
-    def _on_progress(frac: float) -> None:
-        pct = 20 + int(max(0.0, min(1.0, frac)) * 70)
-        _publish_progress_sync(redis_url, job_id, pct, "事件驱动回放中")
+    def _emit_progress(pct: int, stage: str, status: str = "RUNNING") -> None:
+        if redis_client is None:
+            return
+        try:
+            redis_client.publish(
+                PUB_BACKTEST,
+                json.dumps({"jobId": job_id, "progress": pct, "stage": stage, "status": status}, ensure_ascii=False),
+            )
+        except (RedisError, OSError) as exc:
+            logger.debug("worker_progress_publish_failed", error=str(exc))
 
-    if strategy == "s1_donchian":
-        raw_res = simulate_s1_backtest(
-            candles=candles,
-            symbol=symbol,
-            timeframe=timeframe,
-            initial_usdt=initial_usdt,
-            cfg=cfg,
-            enable_short=enable_short,
-            progress_cb=_on_progress,
-        )
-    else:
-        oi_hist, ratio_hist, fund_hist = store.load_derivatives(
-            symbol, start_ms - 2 * 3600 * 1000, end_ms
-        )
-        raw_res = simulate_s2_backtest(
-            candles_15m=candles,
-            oi_hist=oi_hist,
-            taker_ratio_hist=ratio_hist,
-            funding_hist=fund_hist,
-            symbol=symbol,
-            sub_strategy=strategy,
-            initial_usdt=initial_usdt,
-            cfg=cfg,
-            progress_cb=_on_progress,
-        )
+    try:
+        store = MarketDataStore(market_dir=market_dir)
+        candles = store.load_klines(symbol, timeframe, start_ms, end_ms, market=market)
+        if not candles:
+            raise ValueError(f"本地数据湖未找到 {symbol} ({market}/{timeframe}) K线数据")
 
-    _publish_progress_sync(redis_url, job_id, 92, "计算高级绩效指标")
-    summary = raw_res["summary"]
-    trades = raw_res["trades"]
-    adv = _compute_advanced_stats(raw_res["equity_curve"], trades, candles, initial_usdt, timeframe)
-    slippage_loss = sum(float(t.get("cost") or 0.0) * float(cfg.slippage_rate) for t in trades)
+        def _on_progress(frac: float) -> None:
+            if cancel_file.exists():
+                raise _BacktestCanceledError
+            pct = 20 + int(max(0.0, min(1.0, frac)) * 70)
+            _emit_progress(pct, "事件驱动回放中")
 
-    markers = [
-        {
-            "ts": int(t.get("ts") or 0),
-            "side": str(t.get("side") or ""),
-            "price": float(t.get("price") or 0.0),
-            "quantity": float(t.get("amount") or 0.0),
-            "pnl": t.get("pnl"),
-            "reason": str(t.get("reason") or ""),
+        if strategy == "s1_donchian":
+            raw_res = simulate_s1_backtest(
+                candles=candles,
+                symbol=symbol,
+                timeframe=timeframe,
+                initial_usdt=initial_usdt,
+                cfg=cfg,
+                enable_short=enable_short,
+                progress_cb=_on_progress,
+            )
+        else:
+            oi_hist, ratio_hist, fund_hist = store.load_derivatives(
+                symbol, start_ms - 2 * 3600 * 1000, end_ms
+            )
+            raw_res = simulate_s2_backtest(
+                candles_15m=candles,
+                oi_hist=oi_hist,
+                taker_ratio_hist=ratio_hist,
+                funding_hist=fund_hist,
+                symbol=symbol,
+                sub_strategy=strategy,
+                initial_usdt=initial_usdt,
+                cfg=cfg,
+                progress_cb=_on_progress,
+            )
+
+        _emit_progress(92, "计算高级绩效指标")
+        summary = raw_res["summary"]
+        trades = raw_res["trades"]
+        adv = _compute_advanced_stats(raw_res["equity_curve"], trades, candles, initial_usdt, timeframe)
+        slippage_loss = sum(float(t.get("cost") or 0.0) * float(cfg.slippage_rate) for t in trades)
+
+        # 对齐 K 线起点至净值曲线评估区（保留前 20 根上下文），避免 1500 截断导致点击早期成交无聚焦目标
+        first_eq_ts = int(adv["equityCurve"][0]["ts"]) if adv["equityCurve"] else 0
+        start_idx = 0
+        if first_eq_ts > 0:
+            for i, c in enumerate(candles):
+                if int(c["ts"]) >= first_eq_ts:
+                    start_idx = max(0, i - 20)
+                    break
+        aligned_klines = candles[start_idx:]
+
+        markers = [
+            {
+                "ts": int(t.get("ts") or 0),
+                "side": str(t.get("side") or ""),
+                "price": float(t.get("price") or 0.0),
+                "quantity": float(t.get("amount") or 0.0),
+                "pnl": t.get("pnl"),
+                "reason": str(t.get("reason") or ""),
+            }
+            for t in reversed(trades)
+        ]
+
+        result = {
+            "runId": run_id,
+            "jobId": job_id,
+            "status": "DONE",
+            "config": payload["request_meta"],
+            "metrics": {
+                "initialUsdt": float(summary["initial_usdt"]),
+                "finalEquity": float(summary["final_equity"]),
+                "totalReturnPct": float(summary["total_return_pct"]),
+                "annualizedReturnPct": adv["annualizedReturnPct"],
+                "buyAndHoldPct": float(summary["buy_and_hold_pct"]),
+                "maxDrawdownPct": float(summary["max_drawdown_pct"]),
+                "sharpeRatio": adv["sharpeRatio"],
+                "sortinoRatio": adv["sortinoRatio"],
+                "winRatePct": float(summary["win_rate_pct"]),
+                "profitFactor": float(summary["profit_factor"]),
+                "maxConsecutiveLosses": int(summary["max_consecutive_losses"]),
+                "tradeCount": int(summary["trade_count"]),
+                "closedTrades": int(summary["closed_trades"]),
+                "winTrades": int(summary["win_trades"]),
+                "lossTrades": int(summary["loss_trades"]),
+                "totalFees": float(summary["total_fees"]),
+                "slippageLoss": round(slippage_loss, 4),
+                "fundingPnl": float(summary["funding_pnl"]),
+                "barCount": int(summary["bar_count"]),
+                "startTime": str(summary["start_time"]),
+                "endTime": str(summary["end_time"]),
+                "oiPoints": summary.get("oi_points"),
+                "ratioPoints": summary.get("ratio_points"),
+            },
+            "klines": aligned_klines,
+            "markers": markers,
+            "equityCurve": adv["equityCurve"],
+            "drawdownCurve": adv["drawdownCurve"],
+            "monthlyReturns": adv["monthlyReturns"],
+            "pnlDistribution": adv["pnlDistribution"],
+            "holdingScatter": adv["holdingScatter"],
+            "trades": trades,
+            "note": str(summary.get("note") or ""),
+            "createdAtTs": int(time.time() * 1000),
         }
-        for t in reversed(trades)
-    ]
-
-    result = {
-        "runId": run_id,
-        "jobId": job_id,
-        "status": "DONE",
-        "config": payload["request_meta"],
-        "metrics": {
-            "initialUsdt": float(summary["initial_usdt"]),
-            "finalEquity": float(summary["final_equity"]),
-            "totalReturnPct": float(summary["total_return_pct"]),
-            "annualizedReturnPct": adv["annualizedReturnPct"],
-            "buyAndHoldPct": float(summary["buy_and_hold_pct"]),
-            "maxDrawdownPct": float(summary["max_drawdown_pct"]),
-            "sharpeRatio": adv["sharpeRatio"],
-            "sortinoRatio": adv["sortinoRatio"],
-            "winRatePct": float(summary["win_rate_pct"]),
-            "profitFactor": float(summary["profit_factor"]),
-            "maxConsecutiveLosses": int(summary["max_consecutive_losses"]),
-            "tradeCount": int(summary["trade_count"]),
-            "closedTrades": int(summary["closed_trades"]),
-            "winTrades": int(summary["win_trades"]),
-            "lossTrades": int(summary["loss_trades"]),
-            "totalFees": float(summary["total_fees"]),
-            "slippageLoss": round(slippage_loss, 4),
-            "fundingPnl": float(summary["funding_pnl"]),
-            "barCount": int(summary["bar_count"]),
-            "startTime": str(summary["start_time"]),
-            "endTime": str(summary["end_time"]),
-            "oiPoints": summary.get("oi_points"),
-            "ratioPoints": summary.get("ratio_points"),
-        },
-        "klines": candles[-1500:],
-        "markers": markers,
-        "equityCurve": adv["equityCurve"],
-        "drawdownCurve": adv["drawdownCurve"],
-        "monthlyReturns": adv["monthlyReturns"],
-        "pnlDistribution": adv["pnlDistribution"],
-        "holdingScatter": adv["holdingScatter"],
-        "trades": trades,
-        "note": str(summary.get("note") or ""),
-        "createdAtTs": int(time.time() * 1000),
-    }
-    _publish_progress_sync(redis_url, job_id, 100, "回测完成", status="DONE")
-    return result
+        _emit_progress(100, "回测完成", status="DONE")
+        return result
+    except _BacktestCanceledError:
+        _emit_progress(0, "回测已取消", status="CANCELED")
+        return {
+            "runId": run_id,
+            "jobId": job_id,
+            "status": "CANCELED",
+            "config": payload["request_meta"],
+            "metrics": _empty_metrics(initial_usdt),
+            "klines": [],
+            "markers": [],
+            "equityCurve": [],
+            "drawdownCurve": [],
+            "monthlyReturns": [],
+            "pnlDistribution": [],
+            "holdingScatter": [],
+            "trades": [],
+            "note": "任务已取消",
+            "createdAtTs": int(time.time() * 1000),
+        }
+    finally:
+        if redis_client is not None:
+            redis_client.close()
 
 
 class BacktestManager:
@@ -282,40 +352,59 @@ class BacktestManager:
     def __init__(
         self,
         *,
+        bus: BusAdapter,
         redis_url: str,
         rest: BinanceRestClient,
         store: MarketDataStore,
         repo: TradingRepository,
         max_workers: int = 2,
     ) -> None:
+        self.bus = bus
         self.redis_url = redis_url
         self.rest = rest
         self.store = store
         self.repo = repo
         self._executor = ProcessPoolExecutor(max_workers=max_workers)
-        self._jobs: dict[str, Future[dict[str, Any]]] = {}
+        self._jobs: dict[str, tuple[Future[dict[str, Any]], Path]] = {}
         self._logger = get_logger("gateway.backtest")
 
+    async def _publish_progress(self, job_id: str, pct: int, stage: str, status: str = "RUNNING") -> None:
+        try:
+            await self.bus.publish(
+                PUB_BACKTEST,
+                {"jobId": job_id, "progress": pct, "stage": stage, "status": status},
+            )
+        except (OSError, RuntimeError, RedisError) as exc:
+            self._logger.debug("publish_progress_failed", job_id=job_id, error=str(exc))
+
     def shutdown(self) -> None:
-        for fut in self._jobs.values():
+        for fut, marker in list(self._jobs.values()):
+            try:
+                marker.touch(exist_ok=True)
+            except OSError:
+                pass
             fut.cancel()
         self._jobs.clear()
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._executor.shutdown(wait=True, cancel_futures=True)
 
-    def cancel(self, job_id: str) -> bool:
-        fut = self._jobs.get(job_id)
-        if fut is None:
+    async def cancel(self, job_id: str) -> bool:
+        entry = self._jobs.get(job_id)
+        if entry is None:
             return False
-        canceled = fut.cancel()
-        if canceled:
-            self._jobs.pop(job_id, None)
-            _publish_progress_sync(self.redis_url, job_id, 0, "回测已取消", status="CANCELED")
-        return canceled
+        fut, marker = entry
+        try:
+            marker.touch(exist_ok=True)
+        except OSError as exc:
+            self._logger.warning("cancel_marker_touch_failed", job_id=job_id, error=str(exc))
+        fut.cancel()
+        await self._publish_progress(job_id, 0, "回测已取消", status="CANCELED")
+        return True
 
     async def run(self, req: dict[str, Any], base_cfg: BotConfig) -> dict[str, Any]:
         """先在协程中增量同步缺失行情数据，再提交子进程池执行 CPU 回测。"""
         job_id = uuid.uuid4().hex[:16]
         run_id = f"bt_{int(time.time())}_{job_id[:6]}"
+        cancel_file = Path(tempfile.gettempdir()) / f"bt_cancel_{job_id}.flag"
 
         strategy = str(req.get("strategy") or "s1_donchian").strip()
         if strategy == "s2_oi_funding":
@@ -347,14 +436,14 @@ class BacktestManager:
             limit = max(220, min(int(req.get("limit") or 720), 5000))
             step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
             start_ms = int(req["startTs"]) if req.get("startTs") else (end_ms - limit * step_ms)
-            _publish_progress_sync(self.redis_url, job_id, 5, "增量同步历史 K 线")
+            await self._publish_progress(job_id, 5, "增量同步历史 K 线")
             await self.store.sync_klines(self.rest, symbol, timeframe, start_ms, end_ms, market=market)
         else:
             days = max(2, min(int(req.get("days") or 7), 28))
             eval_start_ms = int(req["startTs"]) if req.get("startTs") else (end_ms - days * 86_400_000)
             start_ms = eval_start_ms - 86_400_000
             deriv_start = eval_start_ms - 2 * 3_600_000
-            _publish_progress_sync(self.redis_url, job_id, 5, "增量同步 15m K 线与衍生品数据")
+            await self._publish_progress(job_id, 5, "增量同步 15m K 线与衍生品数据")
             await self.store.sync_klines(self.rest, symbol, "15m", start_ms, end_ms, market="futures")
             await self.store.sync_derivatives(self.rest, symbol, deriv_start, end_ms)
 
@@ -362,7 +451,8 @@ class BacktestManager:
             "job_id": job_id,
             "run_id": run_id,
             "redis_url": self.redis_url,
-            "market_dir": str(MARKET_DIR),
+            "market_dir": str(self.store.market_dir),
+            "cancel_file": str(cancel_file),
             "config": cfg.model_dump(mode="json"),
             "strategy": strategy,
             "symbol": symbol,
@@ -376,21 +466,27 @@ class BacktestManager:
         }
         loop = asyncio.get_running_loop()
         std_fut = self._executor.submit(execute_backtest_job, payload)
-        self._jobs[job_id] = std_fut
+        self._jobs[job_id] = (std_fut, cancel_file)
         try:
             result = await asyncio.wrap_future(std_fut, loop=loop)
         finally:
             self._jobs.pop(job_id, None)
+            if cancel_file.exists():
+                try:
+                    cancel_file.unlink()
+                except OSError:
+                    pass
 
-        await self.repo.save_backtest_run(
-            run_id=run_id,
-            strategy=strategy,
-            symbol=symbol,
-            market=market,
-            timeframe=timeframe,
-            config=req,
-            metrics=result["metrics"],
-            result=result,
-            created_at_ms=result["createdAtTs"],
-        )
+        if result.get("status") == "DONE":
+            await self.repo.save_backtest_run(
+                run_id=run_id,
+                strategy=strategy,
+                symbol=symbol,
+                market=market,
+                timeframe=timeframe,
+                config=req,
+                metrics=result["metrics"],
+                result=result,
+                created_at_ms=result["createdAtTs"],
+            )
         return result

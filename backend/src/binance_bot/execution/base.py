@@ -9,8 +9,8 @@ from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
 from typing import Any, Protocol
 
-ZERO = Decimal("0")
-ONE = Decimal("1")
+ZERO = Decimal(0)
+ONE = Decimal(1)
 
 
 class OrderState(str, Enum):
@@ -88,7 +88,7 @@ class SymbolRules:
     symbol: str
     tick_size: Decimal = Decimal("0.01")
     step_size: Decimal = Decimal("0.001")
-    min_notional: Decimal = Decimal("10")
+    min_notional: Decimal = Decimal(10)
     min_qty: Decimal = Decimal("0.001")
 
 
@@ -158,7 +158,10 @@ class ExecutionAdapter(Protocol):
     async def close_all_positions(
         self, price_map: dict[str, Decimal], reason: str = "一键全平"
     ) -> list[ExecutionResult]: ...
-    async def fetch_account_snapshot(self, price_map: dict[str, Decimal]) -> dict[str, Any]: ...
+    async def fetch_account_snapshot(
+        self, price_map: dict[str, Decimal], *, force: bool = False
+    ) -> dict[str, Any]: ...
+    async def update_position_fields(self, symbol: str, updates: dict[str, Any]) -> None: ...
     async def set_protection_orders(
         self,
         symbol: str,

@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -101,9 +101,11 @@ class TradingEngine:
         self._tasks: list[asyncio.Task[Any]] = []
         self._logger = get_logger("engine.core")
 
-        # 内存实时状态（单 asyncio 线程读写，零锁竞态）
+        from binance_bot.config.settings import load_env_settings
+
+        self._load_env = load_env_settings
         self.mark_prices: dict[str, dict[str, Any]] = {}
-        self.tickers: dict[str, dict[str, Any]] = {}
+        self.tickers: dict[tuple[str, str], dict[str, Any]] = {}
         self.live_extremes: dict[str, dict[str, Any]] = {}
         self.last_oi_check_mono: dict[str, float] = {}
         self.last_funding_settled_ts: dict[str, int] = {}
@@ -118,13 +120,14 @@ class TradingEngine:
         self.s2_pool_updated_mono = 0.0
         self.last_snapshot_ts_mono = 0.0
         self.ws_private_state = "idle"
+        self._entry_lock = asyncio.Lock()
         self._last_saved_risk_state: dict[str, Any] = {}
         self._cached_today_pnl: float = 0.0
         self._today_pnl_dirty: bool = True
         self._today_pnl_utc_date: str = ""
         self._last_published_account_fp: str = ""
         self._last_account_pub_mono: float = 0.0
-        self._last_trade_pub_mono: dict[str, float] = {}
+        self._last_trade_pub_mono: dict[tuple[str, str], float] = {}
 
     def _build_broker(self, mode: str) -> ExecutionAdapter:
         if mode in ("TESTNET", "LIVE"):
@@ -146,7 +149,10 @@ class TradingEngine:
 
     @staticmethod
     def _utc_date_str() -> str:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return datetime.now(UTC).strftime("%Y-%m-%d")
+
+    async def _send_alert(self, title: str, message: str) -> None:
+        await self.notifier.send(title, message)
 
     @staticmethod
     def _closed_bar_idx(candles: list[dict[str, Any]], interval_ms: int, now_ms: int) -> int:
@@ -162,8 +168,13 @@ class TradingEngine:
             mp = D(info.get("mark_price"))
             if mp > ZERO:
                 prices[sym] = mp
-        for sym, tk in self.tickers.items():
-            if sym not in prices:
+        for (mkt, sym), tk in self.tickers.items():
+            if mkt == "futures" and sym not in prices:
+                last = D(tk.get("last"))
+                if last > ZERO:
+                    prices[sym] = last
+        for (mkt, sym), tk in self.tickers.items():
+            if mkt == "spot" and sym not in prices:
                 last = D(tk.get("last"))
                 if last > ZERO:
                     prices[sym] = last
@@ -333,21 +344,36 @@ class TradingEngine:
         return dto
 
     async def _on_ws_trade(self, market: str, raw_sym: str, price: float, event_ts: int) -> None:
-        tk = self.tickers.setdefault(raw_sym, {"symbol": raw_sym, "market": market})
+        key = (market, raw_sym)
+        tk = self.tickers.setdefault(
+            key,
+            {
+                "symbol": raw_sym,
+                "market": market,
+                "last": price,
+                "bid": 0.0,
+                "ask": 0.0,
+                "changePct": 0.0,
+                "high": 0.0,
+                "low": 0.0,
+                "volume": 0.0,
+            },
+        )
         tk["last"] = price
         tk["ts"] = event_ts
-        mp_info = self.mark_prices.get(raw_sym)
-        if mp_info:
-            tk["markPrice"] = mp_info.get("mark_price")
-            tk["fundingRate"] = mp_info.get("funding_rate")
-            tk["nextFundingTs"] = mp_info.get("next_funding_ms")
+        if market == "futures":
+            mp_info = self.mark_prices.get(raw_sym)
+            if mp_info:
+                tk["markPrice"] = mp_info.get("mark_price")
+                tk["fundingRate"] = mp_info.get("funding_rate")
+                tk["nextFundingTs"] = mp_info.get("next_funding_ms")
         now_mono = time.monotonic()
-        if now_mono - self._last_trade_pub_mono.get(raw_sym, 0.0) >= 0.1:
-            self._last_trade_pub_mono[raw_sym] = now_mono
+        if now_mono - self._last_trade_pub_mono.get(key, 0.0) >= 0.1:
+            self._last_trade_pub_mono[key] = now_mono
             await self.bus.publish(PUB_TICKER, dict(tk))
 
     async def _on_ws_ticker(self, market: str, raw_sym: str, ticker: dict[str, Any], event_ts: int) -> None:
-        mp_info = self.mark_prices.get(raw_sym) or {}
+        mp_info = (self.mark_prices.get(raw_sym) or {}) if market == "futures" else {}
         payload = {
             "symbol": raw_sym,
             "market": market,
@@ -357,17 +383,19 @@ class TradingEngine:
             "nextFundingTs": mp_info.get("next_funding_ms"),
             "ts": event_ts,
         }
-        self.tickers[raw_sym] = payload
-        await self.bus.set_hash_field(SNAP_TICKERS, raw_sym, payload)
+        self.tickers[(market, raw_sym)] = payload
+        await self.bus.set_hash_field(SNAP_TICKERS, f"{market}:{raw_sym}", payload)
+        if market == "futures":
+            await self.bus.set_hash_field(SNAP_TICKERS, raw_sym, payload)
         await self.bus.publish(PUB_TICKER, payload)
 
     async def _on_ws_kline(
         self, market: str, raw_sym: str, interval: str, candle: dict[str, Any], is_closed: bool, event_ts: int
     ) -> None:
-        _ = (market, is_closed, event_ts)
+        _ = (is_closed, event_ts)
         await self.bus.publish(
             PUB_KLINE,
-            {"symbol": raw_sym, "interval": interval, "data": candle},
+            {"symbol": raw_sym, "market": market, "interval": interval, "data": candle},
         )
 
     async def _on_ws_mark_prices(self, items: list[dict[str, Any]]) -> None:
@@ -420,10 +448,59 @@ class TradingEngine:
 
     async def _on_user_event(self, event: dict[str, Any]) -> None:
         ev_type = str(event.get("e") or "")
-        if ev_type in ("ORDER_TRADE_UPDATE", "ACCOUNT_UPDATE", "ALGO_UPDATE"):
-            self._logger.info("user_data_event", event_type=ev_type)
-            self._today_pnl_dirty = True
-            await self._publish_account_snapshot(force=True)
+        if ev_type not in ("ORDER_TRADE_UPDATE", "ACCOUNT_UPDATE", "ALGO_UPDATE"):
+            return
+        self._logger.info("user_data_event", event_type=ev_type)
+        if isinstance(self.broker, BinanceBroker):
+            self.broker.invalidate_cache()
+        # 交易所端止损/强平等外部成交同步补录进账本
+        if ev_type == "ORDER_TRADE_UPDATE":
+            o = event.get("o")
+            if isinstance(o, dict) and str(o.get("x") or "").upper() == "TRADE":
+                cid = str(o.get("c") or "")
+                existing = await self.repo.get_order_by_client_id(cid) if cid else None
+                if cid and existing is None:
+                    sym = str(o.get("s") or "").upper()
+                    api_side = str(o.get("S") or "SELL").upper()
+                    last_px = D(o.get("L") or o.get("ap") or "0")
+                    last_qty = D(o.get("l") or "0")
+                    fee = D(o.get("n") or "0")
+                    fee_asset = str(o.get("N") or "USDT")
+                    rp = D(o.get("rp") or "0")
+                    ts_ms = int(o.get("T") or int(time.time() * 1000))
+                    if last_px > ZERO and last_qty > ZERO:
+                        await self.repo.add_fill(
+                            order_id=None,
+                            client_order_id=cid,
+                            symbol=sym,
+                            side=api_side,
+                            price=last_px,
+                            quantity=last_qty,
+                            quote_amount=last_px * last_qty,
+                            fee=fee,
+                            fee_asset=fee_asset,
+                            strategy="exchange",
+                            ts_ms=ts_ms,
+                        )
+                        if rp != ZERO:
+                            pos_side = "LONG" if api_side == "SELL" else "SHORT"
+                            await self.repo.add_closed_pnl(
+                                symbol=sym,
+                                side=pos_side,
+                                strategy="exchange",
+                                open_ts_ms=ts_ms,
+                                close_ts_ms=ts_ms,
+                                entry_price=last_px,
+                                exit_price=last_px,
+                                quantity=last_qty,
+                                gross_pnl=rp,
+                                fee_total=fee,
+                                net_pnl=rp - fee,
+                                return_pct=ZERO,
+                                close_reason=str(o.get("ot") or "交易所成交"),
+                            )
+        self._today_pnl_dirty = True
+        await self._publish_account_snapshot(force=True)
 
     async def _on_user_status(self, status: str) -> None:
         self.ws_private_state = status
@@ -449,7 +526,7 @@ class TradingEngine:
                 get_known_positions=lambda: {
                     p["symbol"]: p for p in (self.last_account_snap.get("positions") or [])
                 },
-                on_alert=lambda code, lvl, msg: self.notifier.send(f"对账告警 {code}", msg),
+                on_alert=lambda code, _lvl, msg: self._send_alert(f"对账告警 {code}", msg),
             )
 
         self.market_ws = BinanceMarketWS(
@@ -472,9 +549,9 @@ class TradingEngine:
             get_ws_info=lambda: (
                 self.market_ws.states if self.market_ws else {},
                 self.ws_private_state,
-                self.market_ws.last_message_ts_ms if self.market_ws else 0,
+                self.market_ws.last_message_ts_by_market if self.market_ws else {},
             ),
-            on_alert=lambda code, lvl, msg: self.notifier.send(f"健康告警 {code}", msg),
+            on_alert=lambda code, _lvl, msg: self._send_alert(f"健康告警 {code}", msg),
         )
 
         await self._publish_account_snapshot(force=True)
@@ -490,8 +567,8 @@ class TradingEngine:
             self._tasks.append(asyncio.create_task(self.reconciler.run_loop(), name="engine-reconciler"))
 
     async def run_forever(self) -> None:
-        await self.start()
         try:
+            await self.start()
             await self._stop_event.wait()
         finally:
             await self.shutdown()
@@ -641,18 +718,22 @@ class TradingEngine:
                     if res.ok:
                         if dec.new_sl is not None:
                             await self.broker.set_protection_orders(
-                                sym, str(pos["side"]), D(pos["qty"]) * Decimal("0.5"), D(dec.new_sl)
+                                sym,
+                                str(pos["side"]),
+                                D(pos["qty"]) * Decimal("0.5"),
+                                D(dec.new_sl),
+                                old_stop_order_id=str(pos.get("stop_order_id") or "") or None,
                             )
                             updates["stop_loss"] = str(dec.new_sl)
                         if act > 0 and trough_p <= act:
                             updates["trailing_activated"] = True
-                        if isinstance(self.broker, PaperBroker) and updates:
+                        if updates:
                             await self.broker.update_position_fields(sym, updates)
                         await self._emit_log("ORDER", f"2B 分批止盈50% {sym} @ {res.price}", symbol=sym)
                         changed = True
-                elif isinstance(self.broker, PaperBroker) and updates:
+                elif updates:
                     await self.broker.update_position_fields(sym, updates)
-            elif isinstance(self.broker, PaperBroker) and updates:
+            elif updates:
                 await self.broker.update_position_fields(sym, updates)
 
         if changed:
@@ -689,7 +770,7 @@ class TradingEngine:
             try:
                 await asyncio.wait_for(self._monitor_wakeup.wait(), timeout=1.0)
                 self._monitor_wakeup.clear()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
     async def _scan_s1_pool(self, ticker_map: dict[str, dict[str, Any]], force: bool) -> None:
@@ -731,11 +812,13 @@ class TradingEngine:
                 return sym, bars
 
         results = await asyncio.gather(*[_fetch_sym(s) for s in candidates], return_exceptions=True)
-        for item in results:
-            if isinstance(item, Exception):
-                self._logger.warning("s1_fetch_error", error=str(item))
+        for fetch_res in results:
+            if isinstance(fetch_res, BaseException):
+                if isinstance(fetch_res, asyncio.CancelledError):
+                    raise fetch_res
+                self._logger.warning("s1_fetch_error", error=str(fetch_res))
                 continue
-            sym, candles = item
+            sym, candles = fetch_res
             bar_idx = self._closed_bar_idx(candles, 3_600_000, now_ms)
             if bar_idx < 200:
                 continue
@@ -748,7 +831,13 @@ class TradingEngine:
                 pos["trough_price"] = min(float(pos.get("trough_price") or pos["entry_price"]), float(bar["low"]))
                 dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=bar_idx)
                 if dec.action == "UPDATE_SL" and dec.new_sl is not None:
-                    await self.broker.set_protection_orders(sym, str(pos["side"]), D(pos["qty"]), D(dec.new_sl))
+                    await self.broker.set_protection_orders(
+                        sym,
+                        str(pos["side"]),
+                        D(pos["qty"]),
+                        D(dec.new_sl),
+                        old_stop_order_id=str(pos.get("stop_order_id") or "") or None,
+                    )
                     await self._emit_log("SIGNAL", f"[S1] {sym} 止损移至 {dec.new_sl:.4f} ({dec.reason})", symbol=sym)
                 continue
 
@@ -920,47 +1009,53 @@ class TradingEngine:
 
             side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
             cd_group = "s2b" if sig.strategy == "s2b_exhaustion_short" else "s2a"
-            ok, notional, _, msg = check_entry_risk(
-                cfg=self.config,
-                risk_state=self.risk_state,
-                positions=pos_map,
-                symbol=sym,
-                side=side,
-                entry_price=sig.entry_price,
-                stop_loss_price=sig.stop_loss,
-                total_equity=float(snap["total_equity"]),
-                available_margin=float(snap["available_balance"]),
-                now_ms=now_ms,
-                strategy_group=cd_group,
-                cooldowns=self.cooldowns,
-                funding_rate=funding_rate,
-                next_funding_ms=next_funding_ms,
-            )
-            if not ok:
-                await self._emit_log("RISK", f"[{sig.strategy}] {sym} {side} 被风控拦截: {msg}", symbol=sym)
-                return
-
-            qty = D(notional) / D(sig.entry_price)
-            req = OrderRequest(
-                client_order_id=gen_client_order_id(cd_group, "opn"),
-                symbol=sym,
-                side=side,
-                order_type="MARKET",
-                quantity=qty,
-                sl_price=D(sig.stop_loss),
-                leverage=self.config.leverage,
-                strategy=sig.strategy,
-                reason=sig.reason,
-                meta=sig.meta,
-            )
-            res = await self.broker.place_order(req, D(sig.entry_price))
-            if res.ok:
-                self._today_pnl_dirty = True
-                await self._emit_log("ORDER", f"[{sig.strategy}] 开{'多' if side == 'LONG' else '空'} {sym} @ {res.price}", symbol=sym)
-                if self.config.notify_on_fill:
-                    await self.notifier.send(f"策略二开仓 ({cd_group})", f"{sym} {side} @ {res.price}")
-                snap = await self.broker.fetch_account_snapshot(self._price_map_decimal())
+            # 加锁串行化风控校验与开仓，防止多信号同 Bar 并发突破并发持仓上限
+            async with self._entry_lock:
+                snap = await self.broker.fetch_account_snapshot(self._price_map_decimal(), force=True)
                 pos_map = dict(snap["raw_positions"])
+                if sym in pos_map or len(pos_map) >= self.config.max_concurrent_positions:
+                    return
+                ok, notional, _, msg = check_entry_risk(
+                    cfg=self.config,
+                    risk_state=self.risk_state,
+                    positions=pos_map,
+                    symbol=sym,
+                    side=side,
+                    entry_price=sig.entry_price,
+                    stop_loss_price=sig.stop_loss,
+                    total_equity=float(snap["total_equity"]),
+                    available_margin=float(snap["available_balance"]),
+                    now_ms=now_ms,
+                    strategy_group=cd_group,
+                    cooldowns=self.cooldowns,
+                    funding_rate=funding_rate,
+                    next_funding_ms=next_funding_ms,
+                )
+                if not ok:
+                    await self._emit_log("RISK", f"[{sig.strategy}] {sym} {side} 被风控拦截: {msg}", symbol=sym)
+                    return
+
+                qty = D(notional) / D(sig.entry_price)
+                req = OrderRequest(
+                    client_order_id=gen_client_order_id(cd_group, "opn"),
+                    symbol=sym,
+                    side=side,
+                    order_type="MARKET",
+                    quantity=qty,
+                    sl_price=D(sig.stop_loss),
+                    leverage=self.config.leverage,
+                    strategy=sig.strategy,
+                    reason=sig.reason,
+                    meta=sig.meta,
+                )
+                res = await self.broker.place_order(req, D(sig.entry_price))
+                if res.ok:
+                    self._today_pnl_dirty = True
+                    await self._emit_log("ORDER", f"[{sig.strategy}] 开{'多' if side == 'LONG' else '空'} {sym} @ {res.price}", symbol=sym)
+                    if self.config.notify_on_fill:
+                        await self.notifier.send(f"策略二开仓 ({cd_group})", f"{sym} {side} @ {res.price}")
+                    snap = await self.broker.fetch_account_snapshot(self._price_map_decimal(), force=True)
+                    pos_map = dict(snap["raw_positions"])
 
         await asyncio.gather(*[_check_candidate(s) for s in candidates], return_exceptions=True)
         self.last_s2_scan_ts = int(time.time() * 1000)
@@ -991,11 +1086,88 @@ class TradingEngine:
                 await self._emit_log("ERROR", f"扫描周期异常: {exc}", category="scanner")
             await asyncio.sleep(max(10, self.config.poll_interval_sec))
 
+    async def _reinit_runtime(self, new_cfg: BotConfig, new_env: EnvSettings) -> None:
+        """热切换运行模式、代理或 API 密钥时安全重建网络连接、执行器与私有流。"""
+        new_mode = (new_cfg.mode or new_env.run_mode or "PAPER").upper()
+        if self.reconciler is not None:
+            for task in list(self._tasks):
+                if task.get_name() == "engine-reconciler":
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    self._tasks.remove(task)
+            self.reconciler = None
+        if self.user_data_ws is not None:
+            await self.user_data_ws.stop()
+            self.user_data_ws = None
+        if self.market_ws is not None:
+            await self.market_ws.stop()
+            self.market_ws = None
+        await self.broker.close()
+        await self.rest.close()
+        await self.notifier.close()
+
+        self.env = new_env
+        self.config = new_cfg
+        self.mode = new_mode
+        self.ws_private_state = "idle"
+        self.rest = BinanceRestClient(
+            env=self.env,
+            rate_limiter=self.rate_limiter,
+            use_testnet=(self.mode == "TESTNET"),
+        )
+        self.notifier = AlertNotifier(
+            webhook_url=self.env.notify_webhook_url,
+            proxy=self.env.effective_proxy or None,
+        )
+        self.broker = self._build_broker(self.mode)
+        if isinstance(self.broker, BinanceBroker):
+            await self.broker.initialize_account()
+            self.user_data_ws = BinanceUserDataWS(
+                env=self.env,
+                mode=self.mode,
+                on_event=self._on_user_event,
+                on_status=self._on_user_status,
+            )
+            await self.user_data_ws.start()
+            self.reconciler = PositionReconciler(
+                broker=self.broker,
+                bus=self.bus,
+                get_known_positions=lambda: {
+                    p["symbol"]: p for p in (self.last_account_snap.get("positions") or [])
+                },
+                on_alert=lambda code, _lvl, msg: self._send_alert(f"对账告警 {code}", msg),
+            )
+            self._tasks.append(asyncio.create_task(self.reconciler.run_loop(), name="engine-reconciler"))
+
+        self.market_ws = BinanceMarketWS(
+            proxy=self.env.effective_proxy or None,
+            use_testnet=(self.mode == "TESTNET"),
+            watchlist=self.config.watchlist,
+            on_trade=self._on_ws_trade,
+            on_ticker=self._on_ws_ticker,
+            on_kline=self._on_ws_kline,
+            on_mark_prices=self._on_ws_mark_prices,
+            on_status=self._on_ws_status,
+        )
+        self.market_ws.subscribe_kline(self.config.symbol, self.config.timeframe, self.config.market)
+        await self.market_ws.start()
+        if self.health_monitor is not None:
+            self.health_monitor.mode = self.mode
+            self.health_monitor.rest = self.rest
+        await self._emit_log("INFO", f"运行环境已热切换至模式 {self.mode}")
+
     async def _handle_command(self, cmd: BusCommand) -> BusReply:
         act = cmd.action
         p = cmd.payload
         try:
             if act == "PLACE_ORDER":
+                if str(p.get("market") or "futures").lower() == "spot":
+                    return BusReply(
+                        cmd.cmd_id,
+                        False,
+                        error_code="SPOT_ORDER_UNSUPPORTED",
+                        error_message="当前交易引擎仅支持 U 本位永续合约下单，请切换至永续合约标的",
+                    )
                 raw_sym = to_binance_symbol(str(p["symbol"]))
                 price_map = self._price_map_decimal()
                 mark = price_map.get(raw_sym)
@@ -1052,6 +1224,10 @@ class TradingEngine:
                     self._today_pnl_dirty = True
                     await self._publish_account_snapshot(force=True)
                     return BusReply(cmd.cmd_id, True, data={"closed": sum(1 for r in results if r.ok)})
+                if not p.get("symbol"):
+                    return BusReply(
+                        cmd.cmd_id, False, error_code="INVALID_REQUEST", error_message="平仓必须指定 symbol 或 closeAll=true"
+                    )
                 raw_sym = to_binance_symbol(str(p["symbol"]))
                 mark = price_map.get(raw_sym)
                 if mark is None or mark <= ZERO:
@@ -1071,6 +1247,38 @@ class TradingEngine:
                     error_message="" if res.ok else res.message,
                 )
 
+            if act == "UPDATE_TP_SL":
+                raw_sym = to_binance_symbol(str(p.get("symbol") or ""))
+                if not raw_sym:
+                    return BusReply(cmd.cmd_id, False, error_code="INVALID_REQUEST", error_message="缺少交易对 symbol")
+                snap = await self.broker.fetch_account_snapshot(self._price_map_decimal(), force=True)
+                pos = snap["raw_positions"].get(raw_sym)
+                if not pos:
+                    return BusReply(cmd.cmd_id, False, error_code="NOT_FOUND", error_message=f"未找到 {raw_sym} 持仓")
+                sl_in = D(p["stopLoss"]) if p.get("stopLoss") is not None else ZERO
+                tp_in = D(p["takeProfit"]) if p.get("takeProfit") is not None else ZERO
+                if sl_in > ZERO:
+                    prot = await self.broker.set_protection_orders(
+                        raw_sym,
+                        str(pos["side"]),
+                        D(pos["qty"]),
+                        sl_in,
+                        tp_in if tp_in > ZERO else None,
+                        old_stop_order_id=str(pos.get("stop_order_id") or "") or None,
+                    )
+                    if not prot.ok:
+                        return BusReply(cmd.cmd_id, False, error_code="PROTECTION_FAILED", error_message=prot.message)
+                updates: dict[str, Any] = {}
+                if p.get("stopLoss") is not None:
+                    updates["stop_loss"] = str(sl_in)
+                if p.get("takeProfit") is not None:
+                    updates["take_profit"] = str(tp_in)
+                if updates:
+                    await self.broker.update_position_fields(raw_sym, updates)
+                await self._emit_log("INFO", f"已更新 {raw_sym} 止损={sl_in} 止盈={tp_in}", symbol=raw_sym)
+                dto = await self._publish_account_snapshot(force=True)
+                return BusReply(cmd.cmd_id, True, data=dto)
+
             if act == "STRATEGY_CONTROL":
                 ctrl = str(p["action"]).upper()
                 strat_id = p.get("strategyId")
@@ -1089,20 +1297,20 @@ class TradingEngine:
                         or self.config.enable_s2b_exhaustion_short
                     ):
                         return BusReply(cmd.cmd_id, False, error_code="NO_STRATEGY", error_message="请至少开启一个策略")
-                    save_config(self.config)
+                    await asyncio.to_thread(save_config, self.config)
                     self.running = True
                     await self.repo.set_state("engine_running", True)
                     await self._emit_log("INFO", f"已启动策略运行 ({strat_id or 'ALL'})")
                 elif ctrl == "PAUSE":
                     if strat_id == "s1_donchian":
                         self.config.enable_s1_donchian = False
-                        save_config(self.config)
+                        await asyncio.to_thread(save_config, self.config)
                     elif strat_id == "s2a_squeeze_long":
                         self.config.enable_s2a_squeeze_long = False
-                        save_config(self.config)
+                        await asyncio.to_thread(save_config, self.config)
                     elif strat_id == "s2b_exhaustion_short":
                         self.config.enable_s2b_exhaustion_short = False
-                        save_config(self.config)
+                        await asyncio.to_thread(save_config, self.config)
                     else:
                         self.running = False
                         await self.repo.set_state("engine_running", False)
@@ -1110,7 +1318,7 @@ class TradingEngine:
                 elif ctrl == "KILL_ALL":
                     await self._trigger_kill_switch("人工触发全局 Kill Switch")
                 elif ctrl == "RESUME_HALT":
-                    snap = await self.broker.fetch_account_snapshot(self._price_map_decimal())
+                    snap = await self.broker.fetch_account_snapshot(self._price_map_decimal(), force=True)
                     eq = float(snap["total_equity"]) or self.config.paper_initial_usdt
                     self.risk_state = {
                         "peak_equity": eq,
@@ -1126,27 +1334,38 @@ class TradingEngine:
                     await self._save_risk_state()
                     await self._emit_log("INFO", f"已人工解除熔断，净值峰值重置为 {eq:.2f} USDT")
                 elif ctrl == "SCAN_ONCE":
-                    res = await self._scan_once(force=True)
-                    return BusReply(cmd.cmd_id, True, data=res)
+                    await self._scan_once(force=True)
+                    dto = await self._publish_account_snapshot(force=True)
+                    return BusReply(cmd.cmd_id, True, data=dto)
                 dto = await self._publish_account_snapshot(force=True)
                 return BusReply(cmd.cmd_id, True, data=dto)
 
             if act == "UPDATE_SETTINGS":
                 new_cfg = BotConfig.model_validate(p["config"])
-                self.config = new_cfg
+                new_env = await asyncio.to_thread(self._load_env)
+                need_reinit = (
+                    new_cfg.mode.upper() != self.mode
+                    or new_env.effective_proxy != self.env.effective_proxy
+                    or new_env.active_credentials(new_cfg.mode) != self.env.active_credentials(self.mode)
+                )
                 self.s2_pool_cache = []
                 self.s2_pool_updated_mono = 0.0
-                if isinstance(self.broker, PaperBroker):
-                    self.broker.update_params(
-                        initial_usdt=new_cfg.paper_initial_usdt,
-                        fee_rate=new_cfg.fee_rate,
-                        slippage_rate=new_cfg.slippage_rate,
-                        leverage=new_cfg.leverage,
-                    )
-                if self.market_ws is not None:
-                    self.market_ws.update_watchlist(new_cfg.watchlist)
-                if p.get("webhookUrl") is not None:
-                    self.notifier.update_webhook(str(p["webhookUrl"]))
+                if need_reinit:
+                    await self._reinit_runtime(new_cfg, new_env)
+                else:
+                    self.config = new_cfg
+                    self.env = new_env
+                    if isinstance(self.broker, PaperBroker):
+                        self.broker.update_params(
+                            initial_usdt=new_cfg.paper_initial_usdt,
+                            fee_rate=new_cfg.fee_rate,
+                            slippage_rate=new_cfg.slippage_rate,
+                            leverage=new_cfg.leverage,
+                        )
+                    if self.market_ws is not None:
+                        self.market_ws.update_watchlist(new_cfg.watchlist)
+                    if p.get("webhookUrl") is not None:
+                        self.notifier.update_webhook(str(p["webhookUrl"]))
                 dto = await self._publish_account_snapshot(force=True)
                 return BusReply(cmd.cmd_id, True, data=dto)
 

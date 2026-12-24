@@ -57,13 +57,10 @@ class BinanceRateLimiter:
         self._used_weight = max(self._used_weight, weight) if now - self._window_started_mono < 60.0 else weight
 
     async def acquire(self, weight: int = 1, priority: str = "normal") -> None:
-        """按优先级与当前权重使用率获取请求配额。"""
-        if priority == "high":
-            return
-
+        """按优先级与当前权重使用率获取请求配额（418 封禁对所有优先级生效）。"""
         if self.is_banned:
             remain = max(0.5, self._banned_until_mono - time.monotonic())
-            self._logger.warning("rate_limiter_blocked_by_418", remain_sec=round(remain, 1))
+            self._logger.warning("rate_limiter_blocked_by_418", remain_sec=round(remain, 1), priority=priority)
             await asyncio.sleep(min(remain, 5.0))
             return
 
@@ -71,19 +68,20 @@ class BinanceRateLimiter:
         async with self._lock:
             now = time.monotonic()
             self._refill(now)
-            usage_ratio = self._used_weight / float(self.weight_limit)
-            if usage_ratio >= 0.90:
-                sleep_sec = max(1.0, 60.0 - (now - self._window_started_mono))
-                self._logger.warning(
-                    "rate_limiter_throttle_90",
-                    used_weight=self._used_weight,
-                    limit=self.weight_limit,
-                    sleep_sec=round(sleep_sec, 2),
-                )
-            elif usage_ratio >= 0.75:
-                sleep_sec = min(1.5, (usage_ratio - 0.70) * 5.0)
-            elif self._tokens < weight:
-                sleep_sec = max(0.05, (weight - self._tokens) / self._refill_per_sec)
+            if priority != "high":
+                usage_ratio = self._used_weight / float(self.weight_limit)
+                if usage_ratio >= 0.90:
+                    sleep_sec = max(1.0, 60.0 - (now - self._window_started_mono))
+                    self._logger.warning(
+                        "rate_limiter_throttle_90",
+                        used_weight=self._used_weight,
+                        limit=self.weight_limit,
+                        sleep_sec=round(sleep_sec, 2),
+                    )
+                elif usage_ratio >= 0.75:
+                    sleep_sec = min(1.5, (usage_ratio - 0.70) * 5.0)
+                elif self._tokens < weight:
+                    sleep_sec = max(0.05, (weight - self._tokens) / self._refill_per_sec)
             self._tokens = max(0.0, self._tokens - float(weight))
 
         if sleep_sec > 0:

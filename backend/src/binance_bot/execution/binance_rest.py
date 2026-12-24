@@ -1,8 +1,9 @@
-"""异步币安公开行情、衍生品与交易规则 REST 客户端（aiohttp + ccxt.async_support）。"""
+"""异步币安公开行情、衍生品与交易规则 REST 客户端（aiohttp）。"""
 
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from typing import Any
 
@@ -29,7 +30,7 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         num = float(value)
     except (TypeError, ValueError):
         return default
-    if num != num or num in (float("inf"), float("-inf")):
+    if not math.isfinite(num):
         return default
     return num
 
@@ -49,7 +50,6 @@ class BinanceRestClient:
         self.futures_base = TESTNET_FUTURES_REST_BASE if use_testnet else FUTURES_REST_BASE
         self.rate_limiter = rate_limiter or BinanceRateLimiter()
         self._session: aiohttp.ClientSession | None = None
-        self._ccxt: Any = None
         self._rules_cache: dict[str, SymbolRules] = {}
         self._rules_updated_at: float = 0.0
         self._logger = get_logger("execution.rest")
@@ -60,31 +60,10 @@ class BinanceRestClient:
             self._session = aiohttp.ClientSession(timeout=timeout)
         return self._session
 
-    def get_ccxt(self) -> Any:
-        """按需初始化异步 CCXT 客户端（保留与 ccxt 生态兼容）。"""
-        if self._ccxt is None:
-            import ccxt.async_support as ccxt_async
-
-            params: dict[str, Any] = {
-                "enableRateLimit": True,
-                "timeout": 15000,
-                "options": {"defaultType": "future"},
-            }
-            if self.proxy:
-                params["aiohttp_proxy"] = self.proxy
-                params["proxies"] = {"http": self.proxy, "https": self.proxy}
-            self._ccxt = ccxt_async.binance(params)
-            if self.use_testnet:
-                self._ccxt.set_sandbox_mode(True)
-        return self._ccxt
-
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
-        if self._ccxt is not None:
-            await self._ccxt.close()
-            self._ccxt = None
 
     async def _get_json(
         self,
@@ -116,7 +95,7 @@ class BinanceRestClient:
                         text = await resp.text()
                         raise RuntimeError(f"币安接口错误 HTTP {resp.status} {path}: {text[:240]}")
                     return await resp.json()
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            except (aiohttp.ClientError, TimeoutError) as exc:
                 if attempt >= 3:
                     raise RuntimeError(f"请求币安失败 {path}: {exc}") from exc
                 self._logger.warning("binance_http_retry", path=path, attempt=attempt + 1, error=str(exc))

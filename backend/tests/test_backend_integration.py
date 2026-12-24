@@ -1,19 +1,40 @@
-"""后端集成测试：覆盖 Redis 总线协议、REST 契约、幂等下单与止损失败紧急平仓 Mock。"""
+"""后端集成测试：覆盖 InMemoryBus/Redis 总线容错、REST 健康降级、实盘幂等/Algo 撤单与引擎并发锁。"""
 
 from __future__ import annotations
 
+import asyncio
+import time
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
+from redis.exceptions import RedisError
 
-from binance_bot.bus.base import CMD_REPLY_PREFIX, BusCommand, BusReply
-from binance_bot.config.settings import EnvSettings
+from binance_bot.bus.base import (
+    CMD_REPLY_PREFIX,
+    PUB_LOG,
+    SNAP_HEALTH,
+    BusCommand,
+    BusReply,
+)
+from binance_bot.bus.memory_bus import InMemoryBus
+from binance_bot.bus.redis_bus import RedisBus
+from binance_bot.config.settings import BotConfig, EnvSettings
+from binance_bot.core.strategy import TradeSignal
 from binance_bot.data.repository import TradingRepository
-from binance_bot.execution.base import OrderRequest, OrderState, ProtectionResult, floor_step, round_tick
-from binance_bot.execution.binance_broker import BinanceBroker
+from binance_bot.engine import trading_engine as engine_mod
+from binance_bot.engine.trading_engine import TradingEngine
+from binance_bot.execution.base import (
+    OrderRequest,
+    OrderState,
+    ProtectionResult,
+    floor_step,
+    round_tick,
+)
+from binance_bot.execution.binance_broker import LIVE_POS_META_KEY, BinanceBroker
 from binance_bot.execution.paper_broker import PaperBroker
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
+from binance_bot.gateway.rest_routes import get_health
 
 
 def test_decimal_step_and_tick_rounding() -> None:
@@ -25,7 +46,13 @@ async def test_paper_broker_idempotency_and_kill_switch_close(tmp_path) -> None:
     repo = TradingRepository(db_path=tmp_path / "test.db")
     await repo.connect()
     try:
-        broker = PaperBroker(repository=repo, initial_usdt=500.0, fee_rate=0.0005, slippage_rate=0.0, leverage=3)
+        broker = PaperBroker(
+            repository=repo,
+            initial_usdt=500.0,
+            fee_rate=0.0005,
+            slippage_rate=0.0,
+            leverage=3,
+        )
         req = OrderRequest(
             client_order_id="b_test_opn_123456_aa01",
             symbol="ETHUSDT",
@@ -67,7 +94,12 @@ async def test_binance_broker_emergency_close_when_sl_fails(tmp_path) -> None:
             binance_testnet_api_secret="test_secret",
         )
         rest = MagicMock()
-        rules = MagicMock(tick_size=Decimal("0.01"), step_size=Decimal("0.001"), min_notional=Decimal("10"), min_qty=Decimal("0.001"))
+        rules = MagicMock(
+            tick_size=Decimal("0.01"),
+            step_size=Decimal("0.001"),
+            min_notional=Decimal("10"),
+            min_qty=Decimal("0.001"),
+        )
         rest.get_symbol_rules = AsyncMock(return_value=rules)
 
         broker = BinanceBroker(
@@ -80,9 +112,16 @@ async def test_binance_broker_emergency_close_when_sl_fails(tmp_path) -> None:
         )
         broker._ensure_isolated_and_leverage = AsyncMock()
         broker._signed_request = AsyncMock(
-            return_value={"orderId": 1001, "status": "FILLED", "avgPrice": "2000", "executedQty": "0.1"}
+            return_value={
+                "orderId": 1001,
+                "status": "FILLED",
+                "avgPrice": "2000",
+                "executedQty": "0.1",
+            }
         )
-        broker.set_protection_orders = AsyncMock(return_value=ProtectionResult(ok=False, message="Algo API Error"))
+        broker.set_protection_orders = AsyncMock(
+            return_value=ProtectionResult(ok=False, message="Algo API Error")
+        )
         broker.close_position = AsyncMock()
 
         req = OrderRequest(
@@ -103,9 +142,242 @@ async def test_binance_broker_emergency_close_when_sl_fails(tmp_path) -> None:
         await repo.close()
 
 
-def test_bus_command_reply_format() -> None:
-    cmd = BusCommand.new("STRATEGY_CONTROL", {"action": "START"})
-    assert len(cmd.cmd_id) > 8
-    reply = BusReply(cmd_id=cmd.cmd_id, ok=True, data={"running": True})
-    assert f"{CMD_REPLY_PREFIX}{reply.cmd_id}".startswith("bot:cmd:reply:")
-    assert pytest.approx(1.0) == 1.0
+async def test_binance_broker_idempotency_and_algo_only_cancel_all(tmp_path) -> None:
+    repo = TradingRepository(db_path=tmp_path / "live_meta.db")
+    await repo.connect()
+    try:
+        env = EnvSettings(
+            run_mode="TESTNET",
+            binance_testnet_api_key="test_key",
+            binance_testnet_api_secret="test_secret",
+        )
+        rest = MagicMock()
+        rules = MagicMock(
+            tick_size=Decimal("0.01"),
+            step_size=Decimal("0.001"),
+            min_notional=Decimal("10"),
+            min_qty=Decimal("0.001"),
+        )
+        rest.get_symbol_rules = AsyncMock(return_value=rules)
+
+        broker = BinanceBroker(
+            env=env,
+            mode="TESTNET",
+            repository=repo,
+            rest_client=rest,
+            rate_limiter=BinanceRateLimiter(),
+            leverage=3,
+        )
+        broker._ensure_isolated_and_leverage = AsyncMock()
+        broker._signed_request = AsyncMock(
+            return_value={
+                "orderId": 2002,
+                "status": "FILLED",
+                "avgPrice": "2000",
+                "executedQty": "0.1",
+            }
+        )
+        broker.set_protection_orders = AsyncMock(
+            return_value=ProtectionResult(ok=True, stop_order_id="algo-sl-1")
+        )
+
+        req = OrderRequest(
+            client_order_id="b_live_opn_123456_cc03",
+            symbol="ETHUSDT",
+            side="LONG",
+            order_type="MARKET",
+            quantity=Decimal("0.1"),
+            sl_price=Decimal("1940"),
+            leverage=3,
+            strategy="s1_donchian",
+        )
+        r1 = await broker.place_order(req, Decimal("2000"))
+        assert r1.ok is True
+        assert broker._signed_request.await_count == 1
+
+        meta = await repo.get_state(LIVE_POS_META_KEY)
+        assert isinstance(meta, dict) and meta["ETHUSDT"]["stop_order_id"] == "algo-sl-1"
+
+        total_fills, fills = await repo.query_records(tab="fills")
+        assert total_fills == 1 and fills[0]["symbol"] == "ETHUSDT"
+
+        # 幂等重提不得再次请求交易所
+        r2 = await broker.place_order(req, Decimal("2000"))
+        assert r2.ok is True
+        assert r2.order_id == "2002"
+        assert broker._signed_request.await_count == 1
+
+        # 无普通挂单但存在 Algo 条件单时，cancel_all_orders(None) 也必须覆盖该标的
+        called_paths: list[tuple[str, str, dict | None]] = []
+
+        async def _fake_signed(method: str, path: str, params=None, **_kwargs):
+            called_paths.append((method, path, params))
+            if path == "/fapi/v1/openOrders":
+                return []
+            if path == "/fapi/v1/openAlgoOrders":
+                return [{"symbol": "SOLUSDT", "algoId": "999"}]
+            return {}
+
+        broker._signed_request = AsyncMock(side_effect=_fake_signed)
+        canceled = await broker.cancel_all_orders(None)
+        assert canceled == 1
+        assert ("DELETE", "/fapi/v1/allOpenOrders", {"symbol": "SOLUSDT"}) in called_paths
+        assert ("DELETE", "/fapi/v1/algoOpenOrders", {"symbol": "SOLUSDT"}) in called_paths
+        await broker.close()
+    finally:
+        await repo.close()
+
+
+async def test_in_memory_bus_snapshot_pubsub_and_command_roundtrip() -> None:
+    bus = InMemoryBus()
+    await bus.connect()
+    try:
+        await bus.set_snapshot(SNAP_HEALTH, {"status": "OK", "lastEngineHeartbeatTs": 123})
+        assert (await bus.get_snapshot(SNAP_HEALTH)) == {
+            "status": "OK",
+            "lastEngineHeartbeatTs": 123,
+        }
+
+        await bus.set_hash_field("tickers", "futures:BTCUSDT", {"last": 90000})
+        assert (await bus.get_hash_field("tickers", "futures:BTCUSDT")) == {"last": 90000}
+        assert (await bus.get_all_hash("tickers")) == {"futures:BTCUSDT": {"last": 90000}}
+
+        received: list[tuple[str, dict]] = []
+
+        async def _reader() -> None:
+            async for ch, payload in bus.subscribe((PUB_LOG,)):
+                received.append((ch, payload))
+                break
+
+        sub_task = asyncio.create_task(_reader())
+        await asyncio.sleep(0.05)
+        await bus.publish(PUB_LOG, {"message": "hello"})
+        await asyncio.wait_for(sub_task, timeout=2.0)
+        assert received == [(PUB_LOG, {"message": "hello"})]
+
+        async def _handler(cmd: BusCommand) -> BusReply:
+            return BusReply(cmd_id=cmd.cmd_id, ok=True, data={"echo": cmd.payload})
+
+        consumer = asyncio.create_task(bus.consume_commands("test-c1", _handler))
+        reply = await bus.send_command("STRATEGY_CONTROL", {"action": "START"}, timeout=2.0)
+        assert reply.ok is True
+        assert reply.data == {"echo": {"action": "START"}}
+        assert f"{CMD_REPLY_PREFIX}{reply.cmd_id}".startswith("bot:cmd:reply:")
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+    finally:
+        await bus.close()
+
+
+async def test_health_endpoint_resilience_under_bus_error() -> None:
+    redis_bus = RedisBus("redis://127.0.0.1:6379/0")
+    broken_client = AsyncMock()
+    broken_client.get = AsyncMock(side_effect=RedisError("connection lost"))
+    redis_bus._client = broken_client
+    assert await redis_bus.get_snapshot(SNAP_HEALTH) is None
+
+    fake_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(bus=redis_bus)))
+    health = await get_health(fake_req)
+    assert health["status"] == "DISCONNECTED"
+    assert health["engineAlive"] is False
+
+
+async def test_trading_engine_s2_concurrency_lock_and_scan_once_dto(tmp_path, monkeypatch) -> None:
+    repo = TradingRepository(db_path=tmp_path / "eng.db")
+    await repo.connect()
+    bus = InMemoryBus()
+    await bus.connect()
+    try:
+        cfg = BotConfig(
+            paper_initial_usdt=1000.0,
+            leverage=3,
+            max_concurrent_positions=1,
+            enable_s1_donchian=False,
+            enable_s2a_squeeze_long=True,
+            enable_s2b_exhaustion_short=False,
+            include_watchlist_in_scan=False,
+            s2_min_quote_volume=1000.0,
+        )
+        env = EnvSettings(run_mode="PAPER")
+        engine = TradingEngine(env=env, bus=bus, repository=repo, config=cfg)
+        engine.risk_state = {
+            "peak_equity": 1000.0,
+            "daily_start_equity": 1000.0,
+            "daily_utc_date": engine._utc_date_str(),
+            "daily_loss_pct": 0.0,
+            "drawdown_pct": 0.0,
+            "daily_breaker_active": False,
+            "system_halted": False,
+            "halt_reason": "",
+            "kill_switch_triggered": False,
+        }
+
+        now_ms = int(time.time() * 1000)
+        base_ts = now_ms - 30 * 900_000
+        fake_candles = [
+            {
+                "ts": base_ts + i * 900_000,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 5000.0,
+            }
+            for i in range(25)
+        ]
+        # 最后一根已收盘 K 线涨幅 3% 且突破前 12 根高点，触发 maybe_2a 预筛
+        fake_candles[-1] = {
+            "ts": base_ts + 25 * 900_000,
+            "open": 100.0,
+            "high": 103.5,
+            "low": 99.8,
+            "close": 103.0,
+            "volume": 12000.0,
+        }
+        fake_oi = [{"ts": base_ts + i * 300_000, "value": 1000.0 + i * 50.0} for i in range(6)]
+        fake_ratio = [{"ts": base_ts + i * 300_000, "ratio": 1.6} for i in range(5)]
+
+        engine.rest.fetch_ohlcv = AsyncMock(return_value=fake_candles)
+        engine.rest.fetch_open_interest_hist = AsyncMock(return_value=fake_oi)
+        engine.rest.fetch_taker_ratio_hist = AsyncMock(return_value=fake_ratio)
+        engine.rest.fetch_premium_index = AsyncMock(
+            return_value=[{"funding_rate": 0.0001, "next_funding_ms": now_ms + 3600_000}]
+        )
+
+        def _fake_s2a(symbol: str, *_args, **_kwargs) -> TradeSignal:
+            return TradeSignal(
+                strategy="s2a_squeeze_long",
+                action="OPEN_LONG",
+                symbol=symbol,
+                entry_price=103.0,
+                stop_loss=99.0,
+                atr=1.5,
+                reason="test s2a",
+                candle_ts=fake_candles[-1]["ts"],
+                meta={},
+            )
+
+        monkeypatch.setattr(engine_mod, "evaluate_s2a_entry", _fake_s2a)
+
+        all_tickers = [
+            {"symbol": "AAAUSDT", "quote_volume": 50_000_000.0, "change_pct": 12.0},
+            {"symbol": "BBBUSDT", "quote_volume": 40_000_000.0, "change_pct": 11.0},
+        ]
+        ticker_map = {t["symbol"]: t for t in all_tickers}
+        await engine._scan_s2_pool(all_tickers, ticker_map, force=True)
+
+        snap = await engine.broker.fetch_account_snapshot({}, force=True)
+        assert len(snap["positions"]) == 1
+
+        engine._scan_once = AsyncMock()
+        reply = await engine._handle_command(
+            BusCommand.new("STRATEGY_CONTROL", {"action": "SCAN_ONCE"})
+        )
+        assert reply.ok is True
+        assert isinstance(reply.data, dict)
+        for key in ("mode", "balance", "positions", "openOrders", "strategies", "killSwitchState"):
+            assert key in reply.data
+        await engine.rest.close()
+    finally:
+        await bus.close()
+        await repo.close()

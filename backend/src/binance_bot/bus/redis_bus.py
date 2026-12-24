@@ -22,19 +22,32 @@ from binance_bot.bus.base import (
 from binance_bot.logging_setup import get_logger
 
 
+def _as_text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
 class RedisBus:
     """生产级 Redis IPC 总线，连接 engine 与 gateway 两个独立进程。"""
 
     def __init__(self, redis_url: str) -> None:
         self.redis_url = redis_url
-        self._client: aioredis.Redis | None = None
+        self._client: Any = None
         self._stopping = False
         self._logger = get_logger("bus.redis")
 
-    def _require_client(self) -> aioredis.Redis:
+    def _require_client(self) -> Any:
         if self._client is None:
             raise RuntimeError("RedisBus 尚未连接，请先调用 connect()")
         return self._client
+
+    async def _ensure_cmd_group(self, client: Any) -> None:
+        try:
+            await client.xgroup_create(CMD_STREAM, CMD_GROUP, id="$", mkstream=True)
+        except ResponseError as exc:
+            if "BUSYGROUP" not in str(exc):
+                raise
 
     async def connect(self) -> None:
         """建立 Redis 连接池并确保指令 Stream 消费组存在。"""
@@ -48,11 +61,7 @@ class RedisBus:
             health_check_interval=15,
         )
         await self._client.ping()
-        try:
-            await self._client.xgroup_create(CMD_STREAM, CMD_GROUP, id="$", mkstream=True)
-        except ResponseError as exc:
-            if "BUSYGROUP" not in str(exc):
-                raise
+        await self._ensure_cmd_group(self._client)
         self._logger.info("redis_connected", url=self.redis_url)
 
     async def close(self) -> None:
@@ -85,12 +94,12 @@ class RedisBus:
                     msg = await pubsub.get_message(timeout=1.0)
                     if msg is None:
                         continue
-                    channel = str(msg.get("channel") or "")
+                    channel = _as_text(msg.get("channel") or "")
                     data_raw = msg.get("data")
-                    if not isinstance(data_raw, str):
+                    if not isinstance(data_raw, (str, bytes)):
                         continue
                     try:
-                        parsed = json.loads(data_raw)
+                        parsed = json.loads(_as_text(data_raw))
                     except json.JSONDecodeError as exc:
                         self._logger.warning("redis_pubsub_json_error", channel=channel, error=str(exc))
                         continue
@@ -117,28 +126,55 @@ class RedisBus:
         await client.set(key, json.dumps(payload, ensure_ascii=False))
 
     async def get_snapshot(self, key: str) -> dict[str, Any] | None:
-        client = self._require_client()
-        raw = await client.get(key)
+        try:
+            client = self._require_client()
+            raw = await client.get(key)
+        except (RedisError, OSError, RuntimeError) as exc:
+            self._logger.warning("redis_get_snapshot_failed", key=key, error=str(exc))
+            return None
         if not raw:
             return None
-        parsed = json.loads(raw)
+        try:
+            parsed = json.loads(_as_text(raw))
+        except json.JSONDecodeError:
+            return None
         return parsed if isinstance(parsed, dict) else None
 
     async def set_hash_field(self, key: str, field_name: str, payload: dict[str, Any]) -> None:
         client = self._require_client()
         await client.hset(key, field_name, json.dumps(payload, ensure_ascii=False))
 
+    async def get_hash_field(self, key: str, field_name: str) -> dict[str, Any] | None:
+        try:
+            client = self._require_client()
+            raw = await client.hget(key, field_name)
+        except (RedisError, OSError, RuntimeError) as exc:
+            self._logger.warning("redis_get_hash_field_failed", key=key, field=field_name, error=str(exc))
+            return None
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(_as_text(raw))
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
     async def get_all_hash(self, key: str) -> dict[str, dict[str, Any]]:
-        client = self._require_client()
-        mapping = await client.hgetall(key)
+        try:
+            client = self._require_client()
+            mapping = await client.hgetall(key)
+        except (RedisError, OSError, RuntimeError) as exc:
+            self._logger.warning("redis_get_all_hash_failed", key=key, error=str(exc))
+            return {}
         out: dict[str, dict[str, Any]] = {}
         for k, v in mapping.items():
+            key_str = _as_text(k)
             try:
-                parsed = json.loads(v)
+                parsed = json.loads(_as_text(v))
                 if isinstance(parsed, dict):
-                    out[k] = parsed
+                    out[key_str] = parsed
             except json.JSONDecodeError as exc:
-                self._logger.warning("redis_hash_json_error", key=key, field=k, error=str(exc))
+                self._logger.warning("redis_hash_json_error", key=key, field=key_str, error=str(exc))
         return out
 
     async def send_command(
@@ -164,10 +200,9 @@ class RedisBus:
                 approximate=True,
             )
 
-            # 投递后先查一次键，覆盖极速回执在 subscribe 缓冲中的情况
             cached = await client.get(reply_key)
             if cached:
-                return self._parse_reply(cmd.cmd_id, cached)
+                return self._parse_reply(cmd.cmd_id, _as_text(cached))
 
             deadline = asyncio.get_running_loop().time() + timeout
             while True:
@@ -175,11 +210,11 @@ class RedisBus:
                 if remain <= 0:
                     raise TimeoutError(f"引擎处理指令超时 ({action}, timeout={timeout:.1f}s)")
                 msg = await pubsub.get_message(timeout=min(remain, 0.5))
-                if msg is not None and isinstance(msg.get("data"), str):
-                    return self._parse_reply(cmd.cmd_id, msg["data"])
+                if msg is not None and isinstance(msg.get("data"), (str, bytes)):
+                    return self._parse_reply(cmd.cmd_id, _as_text(msg["data"]))
                 polled = await client.get(reply_key)
                 if polled:
-                    return self._parse_reply(cmd.cmd_id, polled)
+                    return self._parse_reply(cmd.cmd_id, _as_text(polled))
         finally:
             try:
                 await pubsub.unsubscribe(reply_key)
@@ -208,7 +243,7 @@ class RedisBus:
         await pipe.execute()
 
     async def consume_commands(self, consumer_name: str, handler: CommandHandler) -> None:
-        """持续消费 Redis Stream 指令并回执结果，异常时记录日志并退避重试。"""
+        """持续消费 Redis Stream 指令并回执结果，遇到 NOGROUP 自动重建消费组。"""
         client = self._require_client()
         backoff = 1.0
         while not self._stopping:
@@ -221,13 +256,23 @@ class RedisBus:
                     block=1000,
                 )
                 backoff = 1.0
-                if not entries:
+                if not entries or not isinstance(entries, (list, tuple)):
                     continue
-                for _stream_name, messages in entries:
-                    for msg_id, fields in messages:
-                        cmd_id = str(fields.get("cmd_id") or msg_id)
-                        action = str(fields.get("action") or "")
-                        raw_payload = str(fields.get("payload") or "{}")
+                for stream_item in entries:
+                    if not isinstance(stream_item, (list, tuple)) or len(stream_item) != 2:
+                        continue
+                    _, messages = stream_item
+                    if not isinstance(messages, (list, tuple)):
+                        continue
+                    for msg_item in messages:
+                        if not isinstance(msg_item, (list, tuple)) or len(msg_item) != 2:
+                            continue
+                        msg_id, fields = msg_item
+                        if not isinstance(fields, dict):
+                            continue
+                        cmd_id = _as_text(fields.get("cmd_id") or msg_id)
+                        action = _as_text(fields.get("action") or "")
+                        raw_payload = _as_text(fields.get("payload") or "{}")
                         created_ms = int(fields.get("created_at_ms") or 0)
                         try:
                             payload = json.loads(raw_payload)
@@ -244,7 +289,7 @@ class RedisBus:
                         )
                         try:
                             reply = await handler(cmd)
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001
                             self._logger.exception(
                                 "engine_command_failed", action=action, cmd_id=cmd_id, error=str(exc)
                             )
@@ -258,6 +303,14 @@ class RedisBus:
                         await client.xack(CMD_STREAM, CMD_GROUP, msg_id)
             except asyncio.CancelledError:
                 raise
+            except ResponseError as exc:
+                if "NOGROUP" in str(exc):
+                    self._logger.warning("redis_cmd_group_missing_recreating", error=str(exc))
+                    await self._ensure_cmd_group(client)
+                    continue
+                self._logger.warning("redis_consume_response_error", error=str(exc), backoff=backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 15.0)
             except (RedisError, OSError) as exc:
                 if self._stopping:
                     break

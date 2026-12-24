@@ -55,7 +55,7 @@ class BinanceMarketWS:
 
         self._states: dict[str, str] = {"spot": "idle", "futures": "idle"}
         self._errors: dict[str, str | None] = {"spot": None, "futures": None}
-        self._last_msg_ts_ms: int = 0
+        self._last_msg_ts_by_market: dict[str, int] = {"spot": 0, "futures": 0}
         self._reload_events: dict[str, asyncio.Event] = {
             "spot": asyncio.Event(),
             "futures": asyncio.Event(),
@@ -67,7 +67,11 @@ class BinanceMarketWS:
 
     @property
     def last_message_ts_ms(self) -> int:
-        return self._last_msg_ts_ms
+        return self._last_msg_ts_by_market["futures"] or self._last_msg_ts_by_market["spot"]
+
+    @property
+    def last_message_ts_by_market(self) -> dict[str, int]:
+        return dict(self._last_msg_ts_by_market)
 
     @property
     def states(self) -> dict[str, str]:
@@ -192,13 +196,15 @@ class BinanceMarketWS:
                         if self._stopping:
                             break
                         if msg.type == aiohttp.WSMsgType.TEXT:
-                            self._last_msg_ts_ms = int(time.time() * 1000)
+                            self._last_msg_ts_by_market[market] = int(time.time() * 1000)
                             await self._dispatch(market, msg.data)
                         elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
                             break
                         elif msg.type == aiohttp.WSMsgType.ERROR:
                             raise RuntimeError(f"WS receive error: {ws.exception()}")
                     reloaded = self._stopping or self._build_streams(market) != streams
+                    if not reloaded and not self._stopping:
+                        await self._set_status(market, "disconnected", "行情连接已断开")
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -220,7 +226,7 @@ class BinanceMarketWS:
             try:
                 await asyncio.wait_for(ev.wait(), timeout=backoff)
                 ev.clear()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             backoff = min(backoff * 2.0, 15.0)
         await self._set_status(market, "idle", None)

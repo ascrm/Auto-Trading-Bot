@@ -123,6 +123,8 @@ export interface SettingsResponse {
   redisUrl: string;
   gatewayHost: string;
   gatewayPort: number;
+  engineSynced?: boolean;
+  syncWarning?: string;
 }
 
 export interface SettingsUpdateRequest {

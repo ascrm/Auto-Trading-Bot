@@ -50,8 +50,9 @@ function calcDateRange(
 ): { startTs?: number; endTs?: number } {
   const now = new Date();
   if (preset === "today") {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    return { startTs: start.getTime() };
+    return {
+      startTs: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    };
   }
   if (preset === "7d") return { startTs: Date.now() - 7 * 86_400_000 };
   if (preset === "30d") return { startTs: Date.now() - 30 * 86_400_000 };
@@ -100,6 +101,18 @@ export function RecordsPage() {
     setSearchParams(next, { replace: true });
     setPage(1);
   };
+
+  const dedupedSymbols = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const w of watchlist) {
+      const sym = normalizeBinanceSymbol(w.symbol);
+      if (seen.has(sym)) continue;
+      seen.add(sym);
+      out.push(sym);
+    }
+    return out;
+  }, [watchlist]);
 
   const { startTs, endTs } = useMemo(
     () => calcDateRange(range, customStart, customEnd),
@@ -626,14 +639,11 @@ export function RecordsPage() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="ALL">全部币种</SelectItem>
-            {watchlist.map((w) => {
-              const sym = normalizeBinanceSymbol(w.symbol);
-              return (
-                <SelectItem key={`${w.market}:${sym}`} value={sym}>
-                  {sym}
-                </SelectItem>
-              );
-            })}
+            {dedupedSymbols.map((sym) => (
+              <SelectItem key={sym} value={sym}>
+                {sym}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
 

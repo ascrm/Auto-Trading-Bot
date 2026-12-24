@@ -1,4 +1,4 @@
-"""FastAPI /api/v1/* REST 路由（完整对齐 FRONTEND_SPEC 与 BACKEND_SPEC）。"""
+"""FastAPI /api/v1/* REST 路由（异步非阻塞 IO + 强契约 response_model + 密钥留空保护）。"""
 
 from __future__ import annotations
 
@@ -6,15 +6,26 @@ import asyncio
 import time
 from typing import Any, Literal
 
+import aiohttp
 from fastapi import APIRouter, Query, Request
 
 from binance_bot.bus.base import SNAP_ACCOUNT, SNAP_HEALTH
 from binance_bot.config.schemas import (
+    BacktestResultDTO,
     BacktestRunRequest,
+    BacktestStrategyMeta,
     ClosePositionRequest,
+    HealthResponse,
+    KLineBar,
     PlaceOrderRequest,
+    RecordsListResponse,
+    RecordsSummaryDTO,
+    SettingsResponse,
     SettingsUpdateRequest,
     StrategyControlRequest,
+    TestConnectionResponse,
+    TradingSnapshotDTO,
+    UpdateProtectionRequest,
 )
 from binance_bot.config.settings import (
     is_masked_secret,
@@ -30,8 +41,10 @@ from binance_bot.data.market_store import TIMEFRAME_MS
 from binance_bot.engine.notifier import AlertNotifier
 from binance_bot.execution.binance_broker import BinanceBroker
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
+from binance_bot.logging_setup import get_logger
 
 router = APIRouter(prefix="/api/v1")
+_logger = get_logger("gateway.rest_routes")
 
 
 class ApiError(Exception):
@@ -51,11 +64,19 @@ def _state(request: Request) -> Any:
     return request.app.state
 
 
-@router.get("/system/health")
+async def _load_cfg() -> Any:
+    return await asyncio.to_thread(load_config)
+
+
+async def _load_env() -> Any:
+    return await asyncio.to_thread(load_env_settings)
+
+
+@router.get("/system/health", response_model=HealthResponse)
 async def get_health(request: Request) -> dict[str, Any]:
     bus = _state(request).bus
     now_ms = int(time.time() * 1000)
-    env = load_env_settings()
+    env = await _load_env()
     snap = await bus.get_snapshot(SNAP_HEALTH)
     if not snap:
         return {
@@ -76,7 +97,7 @@ async def get_health(request: Request) -> dict[str, Any]:
     return {**snap, "status": status, "serverTs": now_ms, "engineAlive": engine_alive}
 
 
-@router.get("/market/klines")
+@router.get("/market/klines", response_model=list[KLineBar])
 async def get_klines(
     request: Request,
     symbol: str = Query("BTCUSDT"),
@@ -94,17 +115,17 @@ async def get_klines(
             st.rest, to_binance_symbol(symbol), interval, start_ms, now_ms, market=market
         )
         return bars[-limit:]
-    except Exception as exc:
+    except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
         raise ApiError(502, "MARKET_FETCH_FAILED", f"拉取 K 线失败: {exc}") from exc
 
 
-@router.get("/trading/snapshot")
+@router.get("/trading/snapshot", response_model=TradingSnapshotDTO)
 async def get_trading_snapshot(request: Request) -> dict[str, Any]:
     st = _state(request)
     snap = await st.bus.get_snapshot(SNAP_ACCOUNT)
     if snap is not None:
         return snap
-    cfg = load_config()
+    cfg = await _load_cfg()
     summary = await st.repo.get_records_summary(cfg.paper_initial_usdt, cfg.paper_initial_usdt)
     return {
         "mode": cfg.mode,
@@ -135,7 +156,9 @@ async def get_trading_snapshot(request: Request) -> dict[str, Any]:
     }
 
 
-async def _send_engine_cmd(request: Request, action: str, payload: dict[str, Any] | None = None, timeout: float = 8.0) -> dict[str, Any]:
+async def _send_engine_cmd(
+    request: Request, action: str, payload: dict[str, Any] | None = None, timeout: float = 8.0
+) -> dict[str, Any]:
     try:
         reply = await _state(request).bus.send_command(action, payload, timeout=timeout)
     except TimeoutError as exc:
@@ -151,9 +174,7 @@ async def place_order(body: PlaceOrderRequest, request: Request) -> dict[str, An
 
 
 @router.delete("/trading/orders/{order_id}")
-async def cancel_order(
-    order_id: str, request: Request, symbol: str = Query("")
-) -> dict[str, Any]:
+async def cancel_order(order_id: str, request: Request, symbol: str = Query("")) -> dict[str, Any]:
     return await _send_engine_cmd(request, "CANCEL_ORDER", {"orderId": order_id, "symbol": symbol})
 
 
@@ -167,13 +188,18 @@ async def close_positions(body: ClosePositionRequest, request: Request) -> dict[
     return await _send_engine_cmd(request, "CLOSE_POSITION", body.model_dump())
 
 
-@router.post("/strategy/control")
+@router.post("/trading/positions/protection")
+async def update_position_protection(body: UpdateProtectionRequest, request: Request) -> dict[str, Any]:
+    return await _send_engine_cmd(request, "UPDATE_TP_SL", body.model_dump())
+
+
+@router.post("/strategy/control", response_model=TradingSnapshotDTO)
 async def control_strategy(body: StrategyControlRequest, request: Request) -> dict[str, Any]:
     timeout = 30.0 if body.action == "SCAN_ONCE" else 8.0
     return await _send_engine_cmd(request, "STRATEGY_CONTROL", body.model_dump(), timeout=timeout)
 
 
-@router.get("/backtest/strategies")
+@router.get("/backtest/strategies", response_model=list[BacktestStrategyMeta])
 async def list_backtest_strategies() -> list[dict[str, Any]]:
     return [
         {
@@ -216,21 +242,21 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
     ]
 
 
-@router.post("/backtest/run")
+@router.post("/backtest/run", response_model=BacktestResultDTO)
 async def run_backtest(body: BacktestRunRequest, request: Request) -> dict[str, Any]:
     st = _state(request)
-    cfg = load_config()
+    cfg = await _load_cfg()
     try:
         return await st.backtest_manager.run(body.model_dump(), cfg)
     except ValueError as exc:
         raise ApiError(400, "INVALID_BACKTEST_PARAMS", str(exc)) from exc
-    except Exception as exc:
+    except (RuntimeError, OSError, aiohttp.ClientError, TimeoutError) as exc:
         raise ApiError(500, "BACKTEST_FAILED", f"回测执行失败: {exc}") from exc
 
 
 @router.post("/backtest/cancel/{job_id}")
 async def cancel_backtest(job_id: str, request: Request) -> dict[str, Any]:
-    ok = _state(request).backtest_manager.cancel(job_id)
+    ok = await _state(request).backtest_manager.cancel(job_id)
     return {"canceled": ok, "jobId": job_id}
 
 
@@ -239,7 +265,7 @@ async def list_backtest_history(request: Request, limit: int = Query(50, ge=1, l
     return await _state(request).repo.list_backtest_runs(limit=limit)
 
 
-@router.get("/backtest/history/{run_id}")
+@router.get("/backtest/history/{run_id}", response_model=BacktestResultDTO)
 async def get_backtest_detail(run_id: str, request: Request) -> dict[str, Any]:
     result = await _state(request).repo.get_backtest_run(run_id)
     if result is None:
@@ -247,7 +273,7 @@ async def get_backtest_detail(run_id: str, request: Request) -> dict[str, Any]:
     return result
 
 
-@router.get("/records/summary")
+@router.get("/records/summary", response_model=RecordsSummaryDTO)
 async def records_summary(request: Request) -> dict[str, Any]:
     st = _state(request)
     snap = await st.bus.get_snapshot(SNAP_ACCOUNT)
@@ -255,13 +281,13 @@ async def records_summary(request: Request) -> dict[str, Any]:
         total_eq = float(snap["balance"].get("totalEquity") or 0.0)
         avail = float(snap["balance"].get("availableBalance") or 0.0)
     else:
-        cfg = load_config()
+        cfg = await _load_cfg()
         total_eq = cfg.paper_initial_usdt
         avail = cfg.paper_initial_usdt
     return await st.repo.get_records_summary(total_equity=total_eq, available_balance=avail)
 
 
-@router.get("/records/list")
+@router.get("/records/list", response_model=RecordsListResponse)
 async def records_list(
     request: Request,
     tab: Literal["fills", "closed_pnl", "funding", "transfers"] = Query("fills"),
@@ -288,10 +314,9 @@ async def records_list(
     return {"tab": tab, "total": total, "page": page, "pageSize": pageSize, "items": items}
 
 
-@router.get("/settings")
-async def get_settings() -> dict[str, Any]:
-    env = load_env_settings()
-    cfg = load_config()
+def _build_settings_response(
+    env: Any, cfg: Any, *, engine_synced: bool = True, sync_warning: str = ""
+) -> dict[str, Any]:
     return {
         "mode": cfg.mode,
         "config": cfg.model_dump(mode="json"),
@@ -304,13 +329,29 @@ async def get_settings() -> dict[str, Any]:
         "redisUrl": env.redis_url,
         "gatewayHost": env.gateway_host,
         "gatewayPort": env.gateway_port,
+        "engineSynced": engine_synced,
+        "syncWarning": sync_warning,
     }
 
 
-@router.put("/settings")
+@router.get("/settings", response_model=SettingsResponse)
+async def get_settings() -> dict[str, Any]:
+    env = await _load_env()
+    cfg = await _load_cfg()
+    return _build_settings_response(env, cfg)
+
+
+def _should_update_secret(val: str | None) -> bool:
+    if val is None:
+        return False
+    stripped = val.strip()
+    return bool(stripped) and not is_masked_secret(stripped)
+
+
+@router.put("/settings", response_model=SettingsResponse)
 async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict[str, Any]:
-    current_cfg = load_config()
-    env = load_env_settings()
+    current_cfg = await _load_cfg()
+    env = await _load_env()
 
     merged = current_cfg.model_dump(mode="json")
     if body.config:
@@ -323,23 +364,24 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
 
     try:
         new_cfg = validate_config(merged)
-    except Exception as exc:
+    except (ValueError, TypeError) as exc:
         raise ApiError(400, "INVALID_CONFIG", str(exc)) from exc
 
+    # 空串或脱敏掩码占位符一律保留原密钥，禁止误清空 .env
     env_updates: dict[str, str] = {}
-    if body.apiKey is not None and not is_masked_secret(body.apiKey):
-        env_updates["BINANCE_API_KEY"] = body.apiKey.strip()
-    if body.apiSecret is not None and not is_masked_secret(body.apiSecret):
-        env_updates["BINANCE_API_SECRET"] = body.apiSecret.strip()
-    if body.testnetApiKey is not None and not is_masked_secret(body.testnetApiKey):
-        env_updates["BINANCE_TESTNET_API_KEY"] = body.testnetApiKey.strip()
-    if body.testnetApiSecret is not None and not is_masked_secret(body.testnetApiSecret):
-        env_updates["BINANCE_TESTNET_API_SECRET"] = body.testnetApiSecret.strip()
+    if _should_update_secret(body.apiKey):
+        env_updates["BINANCE_API_KEY"] = (body.apiKey or "").strip()
+    if _should_update_secret(body.apiSecret):
+        env_updates["BINANCE_API_SECRET"] = (body.apiSecret or "").strip()
+    if _should_update_secret(body.testnetApiKey):
+        env_updates["BINANCE_TESTNET_API_KEY"] = (body.testnetApiKey or "").strip()
+    if _should_update_secret(body.testnetApiSecret):
+        env_updates["BINANCE_TESTNET_API_SECRET"] = (body.testnetApiSecret or "").strip()
     if body.proxy is not None:
         env_updates["BINANCE_PROXY"] = body.proxy.strip()
         env_updates["HTTPS_PROXY"] = body.proxy.strip()
-    if body.notifyWebhookUrl is not None and not is_masked_secret(body.notifyWebhookUrl):
-        env_updates["NOTIFY_WEBHOOK_URL"] = body.notifyWebhookUrl.strip()
+    if _should_update_secret(body.notifyWebhookUrl):
+        env_updates["NOTIFY_WEBHOOK_URL"] = (body.notifyWebhookUrl or "").strip()
     if body.mode:
         env_updates["RUN_MODE"] = body.mode
 
@@ -348,23 +390,33 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
     await asyncio.to_thread(save_config, new_cfg)
 
     webhook_to_push = env_updates.get("NOTIFY_WEBHOOK_URL", env.notify_webhook_url)
+    engine_synced = True
+    sync_warning = ""
     try:
-        await _state(request).bus.send_command(
+        reply = await _state(request).bus.send_command(
             "UPDATE_SETTINGS",
             {"config": new_cfg.model_dump(mode="json"), "webhookUrl": webhook_to_push},
-            timeout=5.0,
+            timeout=8.0,
         )
-    except Exception:
-        # 引擎未启动时仍允许先落盘保存配置
-        pass
-    return await get_settings()
+        if not reply.ok:
+            engine_synced = False
+            sync_warning = f"配置已落盘，但引擎拒绝热更新：{reply.error_message}"
+    except (TimeoutError, OSError, RuntimeError) as exc:
+        engine_synced = False
+        sync_warning = f"配置已落盘，但未同步至运行中引擎（请检查引擎状态或重启）：{exc}"
+        _logger.warning("update_settings_sync_failed", error=str(exc))
+
+    refreshed_env = await _load_env()
+    return _build_settings_response(
+        refreshed_env, new_cfg, engine_synced=engine_synced, sync_warning=sync_warning
+    )
 
 
-@router.post("/settings/test-connection")
+@router.post("/settings/test-connection", response_model=TestConnectionResponse)
 async def test_connection(request: Request) -> dict[str, Any]:
     st = _state(request)
-    env = load_env_settings()
-    cfg = load_config()
+    env = await _load_env()
+    cfg = await _load_cfg()
     messages: list[str] = []
     rtt_ms: float | None = None
     drift_ms: float | None = None
@@ -376,7 +428,7 @@ async def test_connection(request: Request) -> dict[str, Any]:
         rtt_ms = round(rtt, 2)
         drift_ms = round(float(int(time.time() * 1000) - server_ms), 2)
         messages.append(f"币安公共接口连通正常（RTT {rtt_ms}ms，时钟偏移 {drift_ms:+.0f}ms）")
-    except Exception as exc:
+    except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError) as exc:
         messages.append(f"币安公共接口失败: {exc}")
 
     if cfg.mode in ("TESTNET", "LIVE"):
@@ -391,7 +443,7 @@ async def test_connection(request: Request) -> dict[str, Any]:
         try:
             api_auth_ok = await temp_broker.test_auth()
             messages.append(f"{cfg.mode} API 密钥鉴权通过")
-        except Exception as exc:
+        except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError) as exc:
             api_auth_ok = False
             messages.append(f"{cfg.mode} API 密钥鉴权失败: {exc}")
         finally:

@@ -1,6 +1,6 @@
 import { eventBus } from "./eventBus";
 import { MockWsEngine } from "@/api/mock/mockWsEngine";
-import { useMarketStore } from "@/stores/useMarketStore";
+import { tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import type { TickerData } from "@/types/market";
@@ -17,6 +17,8 @@ class TradingWsClient {
   private flushTimer: number | null = null;
   private backoffMs = 1000;
   private intentionallyClosed = false;
+  private hasConnectedOnce = false;
+  private pendingSnapshotSync = false;
   private isMock = false;
   private lastMessageTs = 0;
   private onReconnectCallback: (() => void) | null = null;
@@ -36,6 +38,7 @@ class TradingWsClient {
 
     if (this.isMock) {
       this.stopRealSocket();
+      this.clearStaleWatcher();
       this.startFlushLoop();
       this.mockEngine.start();
       return;
@@ -55,13 +58,11 @@ class TradingWsClient {
       window.clearInterval(this.flushTimer);
       this.flushTimer = null;
     }
-    if (this.staleTimer !== null) {
-      window.clearInterval(this.staleTimer);
-      this.staleTimer = null;
-    }
+    this.clearStaleWatcher();
   }
 
   reconnectNow(): void {
+    this.pendingSnapshotSync = true;
     this.stop();
     this.backoffMs = 1000;
     this.start();
@@ -91,9 +92,23 @@ class TradingWsClient {
     }
   }
 
+  private triggerReconnectSync(): void {
+    if (this.onReconnectCallback) {
+      this.onReconnectCallback();
+    }
+    eventBus.emit("ws:reconnected", { ts: Date.now() });
+  }
+
   private send(msg: WsClientMessage): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
+    }
+  }
+
+  private clearStaleWatcher(): void {
+    if (this.staleTimer !== null) {
+      window.clearInterval(this.staleTimer);
+      this.staleTimer = null;
     }
   }
 
@@ -116,14 +131,36 @@ class TradingWsClient {
     }
   }
 
+  private scheduleReconnect(): void {
+    if (this.intentionallyClosed || this.isMock || this.reconnectTimer !== null) return;
+    const delay = this.backoffMs;
+    this.backoffMs = Math.min(this.backoffMs * 2, 15_000);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.intentionallyClosed && !this.isMock) {
+        this.connectRealSocket(useSystemStore.getState().wsUrl);
+      }
+    }, delay);
+  }
+
   private connectRealSocket(url: string): void {
     this.stopRealSocket();
     useMarketStore.getState().setWsStatus("CONNECTING");
-    const ws = new WebSocket(url);
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      useMarketStore.getState().setWsStatus("DISCONNECTED", null);
+      this.scheduleReconnect();
+      return;
+    }
     this.ws = ws;
 
     ws.onopen = () => {
-      const wasReconnect = this.backoffMs > 1000;
+      const shouldSync = this.hasConnectedOnce || this.pendingSnapshotSync;
+      this.hasConnectedOnce = true;
+      this.pendingSnapshotSync = false;
       this.backoffMs = 1000;
       useMarketStore.getState().setWsStatus("CONNECTED");
       this.lastMessageTs = Date.now();
@@ -132,9 +169,8 @@ class TradingWsClient {
         this.send({ type: "SUBSCRIBE", channels: Array.from(this.channels) });
       }
       this.startHeartbeat();
-      if (wasReconnect && this.onReconnectCallback) {
-        this.onReconnectCallback();
-        eventBus.emit("ws:reconnected", { ts: Date.now() });
+      if (shouldSync) {
+        this.triggerReconnectSync();
       }
     };
 
@@ -162,13 +198,7 @@ class TradingWsClient {
       }
       if (this.intentionallyClosed || this.isMock) return;
       useMarketStore.getState().setWsStatus("DISCONNECTED", null);
-      const delay = this.backoffMs;
-      this.backoffMs = Math.min(this.backoffMs * 2, 15_000);
-      this.reconnectTimer = window.setTimeout(() => {
-        if (!this.intentionallyClosed && !this.isMock) {
-          this.connectRealSocket(useSystemStore.getState().wsUrl);
-        }
-      }, delay);
+      this.scheduleReconnect();
     };
   }
 
@@ -179,22 +209,20 @@ class TradingWsClient {
     this.send({ type: "PING", ts: Date.now() });
     this.heartbeatTimer = window.setInterval(() => {
       this.send({ type: "PING", ts: Date.now() });
-    }, 5000);
+    }, 2000);
   }
 
   private startStaleWatcher(): void {
-    if (this.staleTimer !== null) {
-      window.clearInterval(this.staleTimer);
-    }
+    this.clearStaleWatcher();
     this.staleTimer = window.setInterval(() => {
       if (this.isMock || this.intentionallyClosed) return;
       const market = useMarketStore.getState();
       if (market.wsStatus === "CONNECTED" && this.lastMessageTs > 0) {
-        if (Date.now() - this.lastMessageTs > 6000) {
+        if (Date.now() - this.lastMessageTs > 3500) {
           market.setWsStatus("STALE");
         }
       }
-    }, 1500);
+    }, 1000);
   }
 
   private startFlushLoop(): void {
@@ -217,18 +245,37 @@ class TradingWsClient {
     switch (msg.type) {
       case "PONG": {
         const rtt = Math.max(0, Date.now() - Number(msg.ts || Date.now()));
-        useMarketStore.getState().setWsStatus("CONNECTED", rtt);
+        const market = useMarketStore.getState();
+        const prevStatus = market.wsStatus;
+        let nextStatus: "CONNECTED" | "STALE" | "DISCONNECTED" = "CONNECTED";
+        if (msg.healthStatus === "STALE") {
+          nextStatus = "STALE";
+        } else if (msg.healthStatus === "DISCONNECTED" || msg.engineAlive === false) {
+          nextStatus = "DISCONNECTED";
+        }
+        market.setWsStatus(nextStatus, rtt);
+        if (market.health && msg.engineAlive !== undefined) {
+          market.setHealth({
+            ...market.health,
+            engineAlive: msg.engineAlive,
+            status: msg.healthStatus ?? market.health.status,
+          });
+        }
+        if ((prevStatus === "STALE" || prevStatus === "DISCONNECTED") && nextStatus === "CONNECTED") {
+          this.triggerReconnectSync();
+        }
         break;
       }
       case "KLINE_UPDATE":
         eventBus.emit("kline:update", {
+          market: msg.market,
           symbol: msg.symbol,
           interval: msg.interval,
           bar: msg.data,
         });
         break;
       case "TICKER_UPDATE":
-        this.pendingTickers[msg.data.symbol.toUpperCase()] = msg.data;
+        this.pendingTickers[tickerKey(msg.data.market, msg.data.symbol)] = msg.data;
         break;
       case "ACCOUNT_UPDATE":
         this.pendingSnapshot = msg.data;
@@ -236,10 +283,16 @@ class TradingWsClient {
       case "STRATEGY_LOG":
         useTradingStore.getState().appendLog(msg.data);
         break;
-      case "RISK_ALERT":
-        useSystemStore.getState().setLastRiskAlert(msg.data);
+      case "RISK_ALERT": {
+        const market = useMarketStore.getState();
+        if (msg.data.code === "MARKET_STALE") {
+          market.setWsStatus("STALE");
+        } else if (msg.data.code === "WS_DISCONNECTED") {
+          market.setWsStatus("DISCONNECTED", null);
+        }
         eventBus.emit("risk:alert", msg.data);
         break;
+      }
       case "BACKTEST_PROGRESS":
         eventBus.emit("backtest:progress", msg.data);
         break;

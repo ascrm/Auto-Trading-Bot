@@ -1,4 +1,4 @@
-"""一键守护启动器：同时拉起独立 engine 与 gateway 双进程（先停网关再停引擎）。"""
+"""一键守护启动器：同时拉起独立 engine 与 gateway 双进程（Windows 优雅停机 + 先停网关再停引擎）。"""
 
 from __future__ import annotations
 
@@ -11,10 +11,18 @@ from binance_bot.config.settings import load_env_settings
 from binance_bot.logging_setup import get_logger, setup_logging
 
 
-def _terminate(proc: subprocess.Popen[bytes] | None, name: str, timeout: float = 5.0) -> None:
+def _terminate(proc: subprocess.Popen[bytes] | None, name: str, timeout: float = 8.0) -> None:
     if proc is None or proc.poll() is not None:
         return
     try:
+        if sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"):
+            try:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+                proc.wait(timeout=timeout)
+                get_logger("launcher").info("process_stopped_gracefully", name=name)
+                return
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                pass
         proc.terminate()
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -37,6 +45,8 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _on_signal)
 
     py = sys.executable
     engine_cmd = [py, "-m", "binance_bot.engine.runner"]
@@ -52,10 +62,14 @@ def main() -> None:
         str(env.gateway_port),
     ]
 
-    logger.info("launcher_starting", redis_url=env.redis_url, host=env.gateway_host, port=env.gateway_port)
-    engine_proc = subprocess.Popen(engine_cmd)
+    popen_kwargs: dict[str, int] = {}
+    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    logger.info("launcher_starting", bus_backend=env.bus_backend, redis_url=env.redis_url, host=env.gateway_host, port=env.gateway_port)
+    engine_proc = subprocess.Popen(engine_cmd, **popen_kwargs)
     time.sleep(1.0)
-    gateway_proc = subprocess.Popen(gateway_cmd)
+    gateway_proc = subprocess.Popen(gateway_cmd, **popen_kwargs)
 
     engine_restarts = 0
     max_restarts = 5
@@ -72,7 +86,7 @@ def main() -> None:
                 logger.warning("engine_exited_restarting", code=code, attempt=engine_restarts, backoff=backoff)
                 time.sleep(backoff)
                 if not stopping:
-                    engine_proc = subprocess.Popen(engine_cmd)
+                    engine_proc = subprocess.Popen(engine_cmd, **popen_kwargs)
 
             if gateway_proc.poll() is not None:
                 logger.warning("gateway_exited", code=gateway_proc.returncode)

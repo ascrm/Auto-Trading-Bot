@@ -122,9 +122,11 @@ export function CommandMenu() {
                 value="暂停 pause 停止策略"
                 onSelect={() =>
                   run(() => {
-                    void controlStrategy({ action: "PAUSE" }).then(() =>
-                      toast.info("已发送暂停全部策略指令")
-                    );
+                    void controlStrategy({ action: "PAUSE" })
+                      .then(() => toast.info("已发送暂停全部策略指令"))
+                      .catch((err: unknown) =>
+                        toast.error(err instanceof Error ? err.message : "暂停策略失败")
+                      );
                   })
                 }
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-2 aria-selected:bg-hover"

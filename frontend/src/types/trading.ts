@@ -80,6 +80,7 @@ export interface TradingSnapshot {
 export interface OrderRequest {
   clientOrderId: string;
   symbol: string;
+  market?: MarketType;
   side: "BUY" | "SELL" | "LONG" | "SHORT";
   type: "MARKET" | "LIMIT";
   quantity: number;
@@ -87,6 +88,13 @@ export interface OrderRequest {
   tpPrice?: number;
   slPrice?: number;
   reduceOnly?: boolean;
+}
+
+export interface UpdateProtectionRequest {
+  symbol: string;
+  side: "LONG" | "SHORT";
+  stopLoss?: number | null;
+  takeProfit?: number | null;
 }
 
 export interface ClosePositionRequest {

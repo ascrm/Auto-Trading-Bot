@@ -17,10 +17,6 @@ export function toDec(value: NumericInput, fallback: string = "0"): Decimal {
   }
 }
 
-export function safeNumber(value: NumericInput, decimals: number = 8): number {
-  return toDec(value).toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP).toNumber();
-}
-
 export function calcNotional(price: NumericInput, qty: NumericInput): Decimal {
   return toDec(price).mul(toDec(qty));
 }

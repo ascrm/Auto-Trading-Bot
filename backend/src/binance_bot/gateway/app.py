@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from binance_bot.bus.redis_bus import RedisBus
+from binance_bot.bus import create_bus
 from binance_bot.config.settings import MARKET_DIR, load_env_settings
 from binance_bot.data.market_store import MarketDataStore
 from binance_bot.data.repository import TradingRepository
@@ -30,21 +30,18 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         repo = TradingRepository()
-        bus = RedisBus(env.redis_url)
+        bus = create_bus(env)
         rest = BinanceRestClient(env=env, rate_limiter=BinanceRateLimiter(), use_testnet=(env.run_mode == "TESTNET"))
         market_store = MarketDataStore(market_dir=MARKET_DIR)
         ws_hub = WebSocketHub(bus)
         bt_manager = BacktestManager(
-            redis_url=env.redis_url,
+            bus=bus,
+            redis_url=env.redis_url if env.bus_backend == "redis" else "",
             rest=rest,
             store=market_store,
             repo=repo,
             max_workers=2,
         )
-
-        await repo.connect()
-        await bus.connect()
-        await ws_hub.start()
 
         app.state.repo = repo
         app.state.bus = bus
@@ -52,8 +49,11 @@ def create_app() -> FastAPI:
         app.state.market_store = market_store
         app.state.ws_hub = ws_hub
         app.state.backtest_manager = bt_manager
-        logger.info("gateway_started", host=env.gateway_host, port=env.gateway_port)
         try:
+            await repo.connect()
+            await bus.connect()
+            await ws_hub.start()
+            logger.info("gateway_started", host=env.gateway_host, port=env.gateway_port, bus=env.bus_backend)
             yield
         finally:
             logger.info("gateway_shutting_down")

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Controller, useForm, type FieldErrors } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -104,6 +104,8 @@ const backtestFormSchema = z.object({
   enableShort: z.boolean(),
   enable2a: z.boolean(),
   enable2b: z.boolean(),
+  startDate: z.string().optional(),
+  endDate: z.string().optional(),
 });
 
 type BacktestFormValues = z.infer<typeof backtestFormSchema>;
@@ -219,6 +221,10 @@ export function BacktestPage() {
   const [equityHandle, setEquityHandle] = useState<SyncedEquityChartHandle | null>(null);
   const syncingRangeRef = useRef(false);
   const syncingCrosshairRef = useRef(false);
+  const isReplayingRef = useRef(false);
+  const handleReplayingChange = useCallback((replaying: boolean) => {
+    isReplayingRef.current = replaying;
+  }, []);
 
   const strategiesQuery = useQuery({
     queryKey: ["backtest-strategies"],
@@ -251,19 +257,51 @@ export function BacktestPage() {
       enableShort: lastConfig?.enableShort ?? true,
       enable2a: lastConfig?.enable2a ?? true,
       enable2b: lastConfig?.enable2b ?? true,
+      startDate: "",
+      endDate: "",
     },
   });
 
   const watchStrategy = form.watch("strategy");
   const isS2 = watchStrategy === "s2_oi_funding";
+  const activeStrategyMeta = strategiesQuery.data?.find((s) => s.id === watchStrategy);
 
-  // 切换到策略二时自动锁定合约市场与 15m 周期
+  const s1TimeframeOptions = useMemo<KLineInterval[]>(() => {
+    const allowed: KLineInterval[] = ["1m", "5m", "15m", "1h", "4h", "1d"];
+    const schema = strategiesQuery.data?.find((s) => s.id === "s1_donchian")?.paramsSchema;
+    const tfParam = schema?.find((p) => p.key === "timeframe");
+    const parsed = Array.isArray(tfParam?.options)
+      ? tfParam.options
+          .map((opt) => String(opt) as KLineInterval)
+          .filter((opt) => allowed.includes(opt))
+      : [];
+    return parsed.length > 0 ? parsed : ["15m", "1h", "4h"];
+  }, [strategiesQuery.data]);
+
+  const dedupedWatchlist = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{ sym: string }> = [];
+    for (const item of watchlist) {
+      const sym = normalizeBinanceSymbol(item.symbol);
+      if (seen.has(sym)) continue;
+      seen.add(sym);
+      out.push({ sym });
+    }
+    return out;
+  }, [watchlist]);
+
+  // 切换到策略二时自动锁定合约市场与 15m 周期；切回策略一时确保周期在支持列表内
   useEffect(() => {
     if (isS2) {
       form.setValue("market", "futures");
       form.setValue("timeframe", "15m");
+    } else {
+      const currentTf = form.getValues("timeframe");
+      if (!s1TimeframeOptions.includes(currentTf)) {
+        form.setValue("timeframe", s1TimeframeOptions.includes("1h") ? "1h" : s1TimeframeOptions[0]);
+      }
     }
-  }, [isS2, form]);
+  }, [isS2, form, s1TimeframeOptions]);
 
   // 监听后端 WS 推送的回测进度
   useEffect(() => {
@@ -300,7 +338,7 @@ export function BacktestPage() {
     const eChart = equityHandle.chart;
 
     const syncRange = (src: typeof kChart, dst: typeof kChart) => {
-      if (syncingRangeRef.current) return;
+      if (syncingRangeRef.current || isReplayingRef.current) return;
       const range = src.timeScale().getVisibleRange();
       if (!range) return;
       syncingRangeRef.current = true;
@@ -377,6 +415,13 @@ export function BacktestPage() {
   };
 
   const handleSubmit = form.handleSubmit(async (values) => {
+    const startTs = values.startDate ? new Date(`${values.startDate}T00:00:00Z`).getTime() : undefined;
+    const endTs = values.endDate ? new Date(`${values.endDate}T23:59:59.999Z`).getTime() : undefined;
+    if (startTs !== undefined && endTs !== undefined && startTs >= endTs) {
+      toast.error("开始日期必须早于结束日期");
+      return;
+    }
+
     setIsRunning(true);
     setSelectedTrade(null, null);
     setProgress({ jobId: "pending", progress: 5, stage: "正在提交回测任务", status: "RUNNING" });
@@ -394,6 +439,8 @@ export function BacktestPage() {
       enableShort: values.enableShort,
       enable2a: values.enable2a,
       enable2b: values.enable2b,
+      startTs: startTs && Number.isFinite(startTs) ? startTs : undefined,
+      endTs: endTs && Number.isFinite(endTs) ? endTs : undefined,
     };
     setLastConfig(payload);
     try {
@@ -502,7 +549,6 @@ export function BacktestPage() {
     []
   );
 
-  const activeStrategyMeta = strategiesQuery.data?.find((s) => s.id === watchStrategy);
   const metrics = result?.metrics;
   const chartSymbol = normalizeBinanceSymbol(
     (result?.config.symbol as string | undefined) ?? form.getValues("symbol")
@@ -596,8 +642,7 @@ export function BacktestPage() {
               <div className="space-y-1">
                 <label className="text-xs font-medium text-muted">交易对</label>
                 <div className="flex flex-wrap gap-1.5">
-                  {watchlist.map((item) => {
-                    const sym = normalizeBinanceSymbol(item.symbol);
+                  {dedupedWatchlist.map(({ sym }) => {
                     const active = normalizeBinanceSymbol(form.watch("symbol")) === sym;
                     return (
                       <button
@@ -664,10 +709,11 @@ export function BacktestPage() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="15m">15m</SelectItem>
-                          <SelectItem value="1h">1h</SelectItem>
-                          <SelectItem value="4h">4h</SelectItem>
-                          <SelectItem value="1d">1d</SelectItem>
+                          {(isS2 ? (["15m"] as KLineInterval[]) : s1TimeframeOptions).map((tf) => (
+                            <SelectItem key={tf} value={tf}>
+                              {tf}
+                            </SelectItem>
+                          ))}
                         </SelectContent>
                       </Select>
                     )}
@@ -760,6 +806,17 @@ export function BacktestPage() {
                   </div>
                 </div>
               )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-muted">开始日期（可选 UTC）</label>
+                  <Input type="date" className="num h-8" {...form.register("startDate")} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-muted">结束日期（可选 UTC）</label>
+                  <Input type="date" className="num h-8" {...form.register("endDate")} />
+                </div>
+              </div>
 
               {/* 资金与成本 */}
               <div className="space-y-1">
@@ -1070,6 +1127,7 @@ export function BacktestPage() {
                   initialUsdt={result.metrics.initialUsdt}
                   replayKey={result.runId}
                   onChartReady={setEquityHandle}
+                  onReplayingChange={handleReplayingChange}
                 />
               </div>
             </div>

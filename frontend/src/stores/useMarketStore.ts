@@ -8,6 +8,23 @@ import type {
   WsConnectionStatus,
 } from "@/types/market";
 
+export function tickerKey(market: string | undefined, symbol: string): string {
+  const m = (market || "futures").toLowerCase();
+  const s = symbol.replace("/", "").toUpperCase();
+  return `${m}:${s}`;
+}
+
+export function isUpstreamDegraded(
+  wsStatus: WsConnectionStatus,
+  health: HealthResponse | null,
+  mockMode: boolean
+): boolean {
+  if (wsStatus === "DISCONNECTED" || wsStatus === "STALE") return true;
+  if (mockMode) return false;
+  if (!health) return false;
+  return health.status !== "OK" || !health.engineAlive;
+}
+
 interface MarketState {
   activeSymbol: string;
   activeMarket: MarketType;
@@ -16,7 +33,6 @@ interface MarketState {
   tickers: Record<string, TickerData>;
   wsStatus: WsConnectionStatus;
   latencyMs: number | null;
-  lastMessageTs: number;
   health: HealthResponse | null;
   setActiveInstrument: (symbol: string, market?: MarketType) => void;
   setInterval: (interval: KLineInterval) => void;
@@ -24,7 +40,6 @@ interface MarketState {
   upsertTickers: (batch: Record<string, TickerData>) => void;
   clearTickers: () => void;
   setWsStatus: (status: WsConnectionStatus, latencyMs?: number | null) => void;
-  markMessageReceived: (ts?: number) => void;
   setHealth: (health: HealthResponse | null) => void;
 }
 
@@ -43,7 +58,6 @@ export const useMarketStore = create<MarketState>()((set) => ({
   tickers: {},
   wsStatus: "CONNECTING",
   latencyMs: null,
-  lastMessageTs: 0,
   health: null,
   setActiveInstrument: (symbol, market) =>
     set((state) => ({
@@ -62,6 +76,5 @@ export const useMarketStore = create<MarketState>()((set) => ({
       wsStatus,
       latencyMs: latencyMs !== undefined ? latencyMs : state.latencyMs,
     })),
-  markMessageReceived: (ts) => set({ lastMessageTs: ts ?? Date.now() }),
   setHealth: (health) => set({ health }),
 }));

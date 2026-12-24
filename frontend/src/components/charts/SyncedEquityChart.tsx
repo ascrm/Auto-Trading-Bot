@@ -28,6 +28,7 @@ interface SyncedEquityChartProps {
   initialUsdt: number;
   replayKey?: string;
   onChartReady?: (handle: SyncedEquityChartHandle | null) => void;
+  onReplayingChange?: (replaying: boolean) => void;
 }
 
 interface CleanEquityPoint {
@@ -77,17 +78,26 @@ export function SyncedEquityChart({
   initialUsdt,
   replayKey,
   onChartReady,
+  onReplayingChange,
 }: SyncedEquityChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const replayPctRef = useRef<HTMLSpanElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const equitySeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const benchSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const ddSeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
   const rafRef = useRef<number | null>(null);
   const replayIdxRef = useRef<number>(0);
+  const onReplayingChangeRef = useRef(onReplayingChange);
+  onReplayingChangeRef.current = onReplayingChange;
 
   const [isReplaying, setIsReplaying] = useState(false);
-  const [replayPct, setReplayPct] = useState(100);
+  const [completedOnce, setCompletedOnce] = useState(false);
+
+  const setReplaying = (next: boolean) => {
+    setIsReplaying(next);
+    onReplayingChangeRef.current?.(next);
+  };
 
   const cleanEq = useMemo(() => dedupeEquity(equityCurve), [equityCurve]);
   const cleanDd = useMemo(() => dedupeDrawdown(drawdownCurve), [drawdownCurve]);
@@ -117,8 +127,11 @@ export function SyncedEquityChart({
     if (cleanEq.length > 0) {
       chart.timeScale().fitContent();
     }
-    setIsReplaying(false);
-    setReplayPct(100);
+    setReplaying(false);
+    setCompletedOnce(cleanEq.length > 0);
+    if (replayPctRef.current) {
+      replayPctRef.current.textContent = "回放中 100%";
+    }
   };
 
   const startReplay = () => {
@@ -147,11 +160,15 @@ export function SyncedEquityChart({
     bmS.setData([]);
     ddS.setData([]);
     replayIdxRef.current = 0;
-    setIsReplaying(true);
-    setReplayPct(0);
+    setReplaying(true);
+    setCompletedOnce(false);
+    if (replayPctRef.current) {
+      replayPctRef.current.textContent = "回放中 0%";
+    }
 
     // 约 1.8 秒内完成整条净值曲线回放，根据点数自适应每帧步长
     const step = Math.max(1, Math.ceil(cleanEq.length / 100));
+    let frameCount = 0;
 
     const tick = () => {
       const start = replayIdxRef.current;
@@ -168,14 +185,21 @@ export function SyncedEquityChart({
         }
       }
       replayIdxRef.current = end;
-      setReplayPct(Math.round((end / cleanEq.length) * 100));
-      chart.timeScale().fitContent();
+      frameCount += 1;
+      if (replayPctRef.current) {
+        replayPctRef.current.textContent = `回放中 ${Math.round((end / cleanEq.length) * 100)}%`;
+      }
 
       if (end < cleanEq.length) {
+        if (frameCount % 12 === 0) {
+          chart.timeScale().fitContent();
+        }
         rafRef.current = window.requestAnimationFrame(tick);
       } else {
+        chart.timeScale().fitContent();
         rafRef.current = null;
-        setIsReplaying(false);
+        setCompletedOnce(true);
+        setReplaying(false);
       }
     };
 
@@ -288,23 +312,10 @@ export function SyncedEquityChart({
       },
     });
 
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const { width, height } = entry.contentRect;
-        if (width > 0 && height > 0) {
-          chart.applyOptions({
-            width: Math.floor(width),
-            height: Math.floor(height),
-          });
-        }
-      }
-    });
-    observer.observe(el);
-
     return () => {
       stopRaf();
+      onReplayingChangeRef.current?.(false);
       onChartReady?.(null);
-      observer.disconnect();
       equitySeriesRef.current = null;
       benchSeriesRef.current = null;
       ddSeriesRef.current = null;
@@ -322,8 +333,8 @@ export function SyncedEquityChart({
       equitySeriesRef.current?.setData([]);
       benchSeriesRef.current?.setData([]);
       ddSeriesRef.current?.setData([]);
-      setIsReplaying(false);
-      setReplayPct(0);
+      setReplaying(false);
+      setCompletedOnce(false);
       return;
     }
     if (replayKey) {
@@ -363,7 +374,7 @@ export function SyncedEquityChart({
         <div className="flex items-center gap-1.5">
           {isReplaying ? (
             <>
-              <span className="num text-accent">回放中 {replayPct}%</span>
+              <span ref={replayPctRef} className="num text-accent">回放中 0%</span>
               <Button size="xs" variant="outline" onClick={renderAllData}>
                 <FastForward className="h-3 w-3" />
                 跳过动画
@@ -377,7 +388,7 @@ export function SyncedEquityChart({
               onClick={startReplay}
               title="重新动态播放净值生成过程"
             >
-              {replayPct === 100 ? (
+              {completedOnce ? (
                 <RotateCcw className="h-3 w-3" />
               ) : (
                 <Play className="h-3 w-3" />

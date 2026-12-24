@@ -41,6 +41,7 @@ class BinanceUserDataWS:
         self._on_status = on_status
         self._listen_key: str = ""
         self._session: aiohttp.ClientSession | None = None
+        self._active_ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task[Any] | None = None
         self._keepalive_task: asyncio.Task[Any] | None = None
         self._stopping = False
@@ -84,7 +85,7 @@ class BinanceUserDataWS:
                 proxy=self.proxy,
             ) as resp:
                 await resp.read()
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:
             self._logger.debug("delete_listen_key_error", error=str(exc))
 
     async def start(self) -> None:
@@ -116,8 +117,10 @@ class BinanceUserDataWS:
             try:
                 await self._keepalive_listen_key()
                 self._logger.info("listen_key_renewed")
-            except Exception as exc:
-                self._logger.warning("listen_key_renew_failed", error=str(exc))
+            except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+                self._logger.warning("listen_key_renew_failed_reconnecting", error=str(exc))
+                if self._active_ws is not None and not self._active_ws.closed:
+                    await self._active_ws.close()
 
     async def _run_loop(self) -> None:
         backoff = 1.0
@@ -128,22 +131,26 @@ class BinanceUserDataWS:
                 url = f"{self.ws_base}{self._listen_key}"
                 assert self._session is not None
                 async with self._session.ws_connect(url, proxy=self.proxy, heartbeat=20.0, autoping=True) as ws:
+                    self._active_ws = ws
                     backoff = 1.0
                     await self._on_status("connected")
                     self._logger.info("user_data_ws_connected", mode=self.mode)
-                    async for msg in ws:
-                        if self._stopping:
-                            break
-                        if msg.type == aiohttp.WSMsgType.TEXT:
-                            data = json.loads(msg.data)
-                            if data.get("e") == "listenKeyExpired":
-                                self._logger.warning("listen_key_expired_reconnecting")
+                    try:
+                        async for msg in ws:
+                            if self._stopping:
                                 break
-                            await self._on_event(data)
-                        elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
-                            break
-                        elif msg.type == aiohttp.WSMsgType.ERROR:
-                            raise RuntimeError(f"私有流异常: {ws.exception()}")
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                data = json.loads(msg.data)
+                                if data.get("e") == "listenKeyExpired":
+                                    self._logger.warning("listen_key_expired_reconnecting")
+                                    break
+                                await self._on_event(data)
+                            elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                                break
+                            elif msg.type == aiohttp.WSMsgType.ERROR:
+                                raise RuntimeError(f"私有流异常: {ws.exception()}")
+                    finally:
+                        self._active_ws = None
             except asyncio.CancelledError:
                 break
             except Exception as exc:

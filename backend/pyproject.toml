@@ -13,7 +13,6 @@ dependencies = [
     "pydantic>=2.10.0",
     "pydantic-settings>=2.6.0",
     "aiohttp>=3.11.0",
-    "ccxt>=4.4.0",
     "redis>=5.2.0",
     "aiosqlite>=0.20.0",
     "pyarrow>=18.0.0",
@@ -50,3 +49,4 @@ warn_unused_ignores = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

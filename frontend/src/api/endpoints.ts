@@ -31,6 +31,7 @@ import type {
   OrderRequest,
   StrategyControlRequest,
   TradingSnapshot,
+  UpdateProtectionRequest,
 } from "@/types/trading";
 
 function isMock(): boolean {
@@ -152,6 +153,44 @@ export async function closePosition(req: ClosePositionRequest): Promise<Record<s
     return { ok: true };
   }
   return apiFetch<Record<string, unknown>>("/api/v1/trading/positions/close", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function updatePositionProtection(
+  req: UpdateProtectionRequest
+): Promise<Record<string, unknown>> {
+  if (isMock()) {
+    const tr = useTradingStore.getState();
+    const normSym = req.symbol.replace("/", "").toUpperCase();
+    const nextPositions = tr.positions.map((p) => {
+      if (p.symbol !== normSym || p.side !== req.side) return p;
+      return {
+        ...p,
+        stopLoss: req.stopLoss !== undefined ? (req.stopLoss && req.stopLoss > 0 ? req.stopLoss : null) : p.stopLoss,
+        takeProfit:
+          req.takeProfit !== undefined ? (req.takeProfit && req.takeProfit > 0 ? req.takeProfit : null) : p.takeProfit,
+      };
+    });
+    tr.applySnapshot({
+      ...tr,
+      watchlist: [],
+      activeSymbol: normSym,
+      activeMarket: "futures",
+      serverTs: Date.now(),
+      positions: nextPositions,
+    });
+    tr.appendLog({
+      id: `mock-tpsl-${Date.now()}`,
+      ts: Date.now(),
+      level: "ORDER",
+      symbol: normSym,
+      message: `[Mock] 已更新 ${normSym} ${req.side} 止损/止盈: SL=${req.stopLoss ?? "--"} TP=${req.takeProfit ?? "--"}`,
+    });
+    return { ok: true };
+  }
+  return apiFetch<Record<string, unknown>>("/api/v1/trading/positions/protection", {
     method: "POST",
     body: JSON.stringify(req),
   });

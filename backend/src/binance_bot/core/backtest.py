@@ -1,6 +1,6 @@
 from collections import Counter
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from binance_bot.config import BotConfig
 from binance_bot.core.risk import calc_position_sizing, check_funding_rate_filter, evaluate_drawdown_guards
@@ -22,7 +22,7 @@ def _fmt_ts(ts_ms: int) -> str:
 
 
 def _utc_date(ts_ms: int) -> str:
-    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).strftime("%Y-%m-%d")
 
 
 def _short_reject_label(reason: str) -> str:

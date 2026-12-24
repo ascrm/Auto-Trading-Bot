@@ -137,8 +137,10 @@ def test_s2b_trailing_requires_partial_close() -> None:
         "partial_closed": False,
         "opened_at_ms": 1_700_000_000_000,
     }
-    dec = evaluate_position_exit(pos, 96.0, 1_700_000_060_000, bar_high=96.5, bar_low=92.5)
-    assert dec.action == "PARTIAL_CLOSE_50"
+    dec_before = evaluate_position_exit(pos, 96.0, 1_700_000_060_000, bar_high=96.5, bar_low=92.5)
+    assert dec_before.action == "NONE"
+    dec_hit = evaluate_position_exit(pos, 96.0, 1_700_000_060_000, bar_high=96.5, bar_low=91.8)
+    assert dec_hit.action == "PARTIAL_CLOSE_50"
 
 
 def test_s1_entry_and_backtest_deterministic() -> None:

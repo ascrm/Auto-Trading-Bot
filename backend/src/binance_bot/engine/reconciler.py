@@ -13,7 +13,7 @@ from binance_bot.execution.base import D
 from binance_bot.execution.binance_broker import BinanceBroker
 from binance_bot.logging_setup import get_logger
 
-AlertCallback = Callable[[str, str, str], Awaitable[None]]
+AlertCallback = Callable[[str, str, str], Awaitable[Any]]
 
 
 class PositionReconciler:
@@ -36,7 +36,7 @@ class PositionReconciler:
         self._logger = get_logger("engine.reconciler")
 
     async def reconcile_once(self) -> dict[str, Any]:
-        snap = await self.broker.fetch_account_snapshot({})
+        snap = await self.broker.fetch_account_snapshot({}, force=True)
         live_positions: dict[str, Any] = snap["raw_positions"]
         algo_orders = await self.broker.get_open_algo_orders()
         known = self._get_known_positions()
@@ -66,9 +66,9 @@ class PositionReconciler:
             if entry <= 0 or qty <= 0:
                 continue
             sl_price = (
-                entry * (Decimal("1") - self.fallback_stop_pct)
+                entry * (Decimal(1) - self.fallback_stop_pct)
                 if side == "LONG"
-                else entry * (Decimal("1") + self.fallback_stop_pct)
+                else entry * (Decimal(1) + self.fallback_stop_pct)
             )
             prot = await self.broker.set_protection_orders(sym, side, qty, sl_price)
             msg = (

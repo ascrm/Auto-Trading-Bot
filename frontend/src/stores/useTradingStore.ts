@@ -22,7 +22,6 @@ interface TradingState {
   logs: StrategyLogItem[];
   applySnapshot: (snap: TradingSnapshot) => void;
   appendLog: (log: StrategyLogItem) => void;
-  clearLogs: () => void;
 }
 
 const DEFAULT_BALANCE: AccountBalance = {
@@ -67,5 +66,4 @@ export const useTradingStore = create<TradingState>()((set) => ({
       if (next.length > MAX_LOGS) next.length = MAX_LOGS;
       return { logs: next };
     }),
-  clearLogs: () => set({ logs: [] }),
 }));

@@ -1,9 +1,9 @@
 import type { BacktestProgress } from "@/types/backtest";
-import type { KLineBar } from "@/types/market";
+import type { KLineBar, MarketType } from "@/types/market";
 import type { RiskAlertItem } from "@/types/trading";
 
 export interface EventMap {
-  "kline:update": { symbol: string; interval: string; bar: KLineBar };
+  "kline:update": { market?: MarketType; symbol: string; interval: string; bar: KLineBar };
   "risk:alert": RiskAlertItem;
   "backtest:progress": BacktestProgress;
   "ws:reconnected": { ts: number };

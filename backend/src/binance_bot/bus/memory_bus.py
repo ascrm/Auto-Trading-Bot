@@ -1,0 +1,111 @@
+"""进程内异步消息总线（InMemoryBus），用于零 Redis 调试与自动化集成测试。"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Any
+
+from binance_bot.bus.base import BusCommand, BusReply, CommandHandler
+
+
+class InMemoryBus:
+    """基于 asyncio.Queue 的内存 BusAdapter 实现，与 RedisBus 契约完全一致。"""
+
+    def __init__(self) -> None:
+        self._stopping = False
+        self._subscribers: dict[str, set[asyncio.Queue[tuple[str, dict[str, Any]]]]] = {}
+        self._snapshots: dict[str, dict[str, Any]] = {}
+        self._hashes: dict[str, dict[str, dict[str, Any]]] = {}
+        self._cmd_queue: asyncio.Queue[BusCommand] = asyncio.Queue()
+        self._pending_replies: dict[str, asyncio.Future[BusReply]] = {}
+
+    async def connect(self) -> None:
+        self._stopping = False
+
+    async def close(self) -> None:
+        self._stopping = True
+        for fut in list(self._pending_replies.values()):
+            if not fut.done():
+                fut.cancel()
+        self._pending_replies.clear()
+
+    async def publish(self, channel: str, payload: dict[str, Any]) -> None:
+        queues = list(self._subscribers.get(channel, ()))
+        for q in queues:
+            q.put_nowait((channel, dict(payload)))
+
+    async def subscribe(
+        self, channels: tuple[str, ...] | list[str]
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+        target = list(channels)
+        for ch in target:
+            self._subscribers.setdefault(ch, set()).add(queue)
+        try:
+            while not self._stopping:
+                try:
+                    channel, payload = await asyncio.wait_for(queue.get(), timeout=0.5)
+                    yield channel, payload
+                except TimeoutError:
+                    continue
+        finally:
+            for ch in target:
+                subs = self._subscribers.get(ch)
+                if subs:
+                    subs.discard(queue)
+
+    async def set_snapshot(self, key: str, payload: dict[str, Any]) -> None:
+        self._snapshots[key] = dict(payload)
+
+    async def get_snapshot(self, key: str) -> dict[str, Any] | None:
+        data = self._snapshots.get(key)
+        return dict(data) if data is not None else None
+
+    async def set_hash_field(self, key: str, field_name: str, payload: dict[str, Any]) -> None:
+        self._hashes.setdefault(key, {})[field_name] = dict(payload)
+
+    async def get_hash_field(self, key: str, field_name: str) -> dict[str, Any] | None:
+        data = self._hashes.get(key, {}).get(field_name)
+        return dict(data) if data is not None else None
+
+    async def get_all_hash(self, key: str) -> dict[str, dict[str, Any]]:
+        return {k: dict(v) for k, v in self._hashes.get(key, {}).items()}
+
+    async def send_command(
+        self, action: str, payload: dict[str, Any] | None = None, timeout: float = 5.0
+    ) -> BusReply:
+        cmd = BusCommand.new(action=action, payload=payload)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[BusReply] = loop.create_future()
+        self._pending_replies[cmd.cmd_id] = fut
+        await self._cmd_queue.put(cmd)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending_replies.pop(cmd.cmd_id, None)
+
+    async def reply_command(self, reply: BusReply) -> None:
+        fut = self._pending_replies.get(reply.cmd_id)
+        if fut is not None and not fut.done():
+            fut.set_result(reply)
+
+    async def consume_commands(self, consumer_name: str, handler: CommandHandler) -> None:
+        _ = consumer_name
+        while not self._stopping:
+            try:
+                cmd = await asyncio.wait_for(self._cmd_queue.get(), timeout=0.5)
+            except TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                raise
+            try:
+                reply = await handler(cmd)
+            except Exception as exc:  # noqa: BLE001
+                reply = BusReply(
+                    cmd_id=cmd.cmd_id,
+                    ok=False,
+                    error_code="COMMAND_FAILED",
+                    error_message=str(exc),
+                )
+            await self.reply_command(reply)
