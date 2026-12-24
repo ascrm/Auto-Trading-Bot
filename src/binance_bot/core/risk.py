@@ -33,7 +33,8 @@ def calc_position_sizing(
     final_notional = min(raw_notional, cap_notional)
 
     leverage = max(1, int(cfg.leverage))
-    max_by_margin = max(0.0, available_margin) * leverage * 0.98
+    denom = (1.0 / leverage) + max(0.0, float(cfg.fee_rate))
+    max_by_margin = (max(0.0, available_margin) / denom) * 0.999
     if final_notional > max_by_margin:
         final_notional = max_by_margin
 

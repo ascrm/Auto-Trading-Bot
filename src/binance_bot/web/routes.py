@@ -232,4 +232,5 @@ def api_backtest():
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
     except Exception as exc:
+        _engine()._logger.warning("回测失败: %s", exc)
         return jsonify({"ok": False, "error": str(exc)}), 500

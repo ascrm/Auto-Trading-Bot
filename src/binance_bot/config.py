@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -130,7 +131,7 @@ def validate_s1_pool(raw_pool) -> list[str]:
     if raw_pool is None:
         return list(DEFAULT_S1_POOL)
     if isinstance(raw_pool, str):
-        items = [part.strip() for part in raw_pool.replace("\n", ",").split(",") if part.strip()]
+        items = [part.strip() for part in re.split(r"[\s,，;；]+", raw_pool.strip()) if part.strip()]
     elif isinstance(raw_pool, list):
         items = raw_pool
     else:

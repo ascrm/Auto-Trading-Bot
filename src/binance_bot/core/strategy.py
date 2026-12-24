@@ -316,6 +316,9 @@ def evaluate_s1_trailing_sl(
         return PositionExitDecision(action="NONE", reason="追踪指标未就绪")
 
     bar = candles[idx]
+    close = float(bar["close"])
+    if close <= 0:
+        return PositionExitDecision(action="NONE", reason="收盘价无效")
     side = str(position.get("side") or "LONG").upper()
     entry = float(position["entry_price"])
     init_sl = float(position.get("init_stop_loss") or position["stop_loss"])
@@ -328,15 +331,17 @@ def evaluate_s1_trailing_sl(
         peak_high = max(float(position.get("peak_price") or entry), float(bar["high"]))
         candidate = max(dc10_low, peak_high - 2.5 * atr14)
         breakeven_triggered = (peak_high - entry) >= 1.5 * init_r
+        be_sl = entry * 1.0015
         if breakeven_triggered:
-            be_sl = entry * 1.0015
             candidate = max(candidate, be_sl)
-            if current_sl < be_sl and candidate >= be_sl:
-                return PositionExitDecision(
-                    action="UPDATE_SL",
-                    reason="浮盈达 1.5R，止损上移至保本/追踪位",
-                    new_sl=candidate,
-                )
+        # 止损价必须位于收盘价下方有效保护侧，避免冲高回落产生无效/虚假止损
+        candidate = min(candidate, close * 0.999)
+        if breakeven_triggered and current_sl < be_sl and candidate >= be_sl:
+            return PositionExitDecision(
+                action="UPDATE_SL",
+                reason="浮盈达 1.5R，止损上移至保本/追踪位",
+                new_sl=candidate,
+            )
         if candidate > current_sl * 1.002:
             return PositionExitDecision(
                 action="UPDATE_SL",
@@ -347,15 +352,17 @@ def evaluate_s1_trailing_sl(
         trough_low = min(float(position.get("trough_price") or entry), float(bar["low"]))
         candidate = min(dc10_high, trough_low + 2.5 * atr14)
         breakeven_triggered = (entry - trough_low) >= 1.5 * init_r
+        be_sl = entry * 0.9985
         if breakeven_triggered:
-            be_sl = entry * 0.9985
             candidate = min(candidate, be_sl)
-            if current_sl > be_sl and candidate <= be_sl:
-                return PositionExitDecision(
-                    action="UPDATE_SL",
-                    reason="浮盈达 1.5R，止损下移至保本/追踪位",
-                    new_sl=candidate,
-                )
+        # 止损价必须位于收盘价上方有效保护侧
+        candidate = max(candidate, close * 1.001)
+        if breakeven_triggered and current_sl > be_sl and candidate <= be_sl:
+            return PositionExitDecision(
+                action="UPDATE_SL",
+                reason="浮盈达 1.5R，止损下移至保本/追踪位",
+                new_sl=candidate,
+            )
         if candidate < current_sl * 0.998:
             return PositionExitDecision(
                 action="UPDATE_SL",
@@ -476,6 +483,7 @@ def evaluate_s2b_entry(
     quote_volume_24h: float,
     bar_idx: int = -2,
     atr_series: list[float | None] | None = None,
+    min_quote_volume: float = 30_000_000.0,
 ) -> TradeSignal:
     """策略二 2B：暴涨山寨币主力撤退确认做空（15m）。"""
     n = len(candles_15m)
@@ -490,7 +498,7 @@ def evaluate_s2b_entry(
     if close <= 0:
         return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, "K线价格无效")
 
-    if change_24h_pct < 25.0 or quote_volume_24h < 30_000_000.0:
+    if change_24h_pct < 25.0 or quote_volume_24h < float(min_quote_volume):
         return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, "未达 24h 涨幅/成交额监控门槛")
 
     if len(oi_values) < 4:
@@ -631,15 +639,30 @@ def evaluate_position_exit(
                 new_sl=min(sl, be_sl) if sl > 0 else be_sl,
             )
 
-        activation = float(position.get("trailing_activation") or 0.0)
-        callback_pct = float(position.get("trailing_callback_pct") or 2.5)
-        trough = min(float(position.get("trough_price") or entry), low_check)
-        activated = bool(position.get("trailing_activated")) or (activation > 0 and trough <= activation)
-        if activated and callback_pct > 0 and high_check >= trough * (1.0 + callback_pct / 100.0):
-            return PositionExitDecision(
-                action="CLOSE_ALL",
-                reason=f"2B 触发追踪止盈 (回撤 {callback_pct:.1f}%)",
-            )
+        # 仅在 2R 分批止盈 50% 后，才对剩余 50% 仓位启用追踪止盈
+        if partial_closed:
+            activation = float(position.get("trailing_activation") or 0.0)
+            callback_pct = float(position.get("trailing_callback_pct") or 2.5)
+            prev_trough = float(position.get("trough_price") or entry)
+            prev_activated = bool(position.get("trailing_activated"))
+            if prev_activated:
+                if callback_pct > 0 and high_check >= prev_trough * (1.0 + callback_pct / 100.0):
+                    return PositionExitDecision(
+                        action="CLOSE_ALL",
+                        reason=f"2B 触发追踪止盈 (回撤 {callback_pct:.1f}%)",
+                    )
+            else:
+                trough = min(prev_trough, low_check)
+                if (
+                    activation > 0
+                    and trough <= activation
+                    and callback_pct > 0
+                    and current_price >= trough * (1.0 + callback_pct / 100.0)
+                ):
+                    return PositionExitDecision(
+                        action="CLOSE_ALL",
+                        reason=f"2B 触发追踪止盈 (回撤 {callback_pct:.1f}%)",
+                    )
 
         if hold_ms >= S2B_MAX_HOLD_MS and pnl_pct < 1.0:
             return PositionExitDecision(
@@ -651,13 +674,27 @@ def evaluate_position_exit(
     elif strategy == "s2a_squeeze_long" and side == "LONG":
         activation = float(position.get("trailing_activation") or 0.0)
         callback_pct = float(position.get("trailing_callback_pct") or 1.8)
-        peak = max(float(position.get("peak_price") or entry), high_check)
-        activated = bool(position.get("trailing_activated")) or (activation > 0 and peak >= activation)
-        if activated and callback_pct > 0 and low_check <= peak * (1.0 - callback_pct / 100.0):
-            return PositionExitDecision(
-                action="CLOSE_ALL",
-                reason=f"2A 触发追踪止盈 (回撤 {callback_pct:.1f}%)",
-            )
+        prev_peak = float(position.get("peak_price") or entry)
+        prev_activated = bool(position.get("trailing_activated"))
+        if prev_activated:
+            if callback_pct > 0 and low_check <= prev_peak * (1.0 - callback_pct / 100.0):
+                return PositionExitDecision(
+                    action="CLOSE_ALL",
+                    reason=f"2A 触发追踪止盈 (回撤 {callback_pct:.1f}%)",
+                )
+        else:
+            # 同根 K 线内刚触发激活时仅用收盘价判定回撤，避免前视偏差
+            peak = max(prev_peak, high_check)
+            if (
+                activation > 0
+                and peak >= activation
+                and callback_pct > 0
+                and current_price <= peak * (1.0 - callback_pct / 100.0)
+            ):
+                return PositionExitDecision(
+                    action="CLOSE_ALL",
+                    reason=f"2A 触发追踪止盈 (回撤 {callback_pct:.1f}%)",
+                )
 
         peak_oi = float(position.get("peak_oi") or 0.0)
         if current_oi is not None and peak_oi > 0 and pnl_pct >= 1.0:

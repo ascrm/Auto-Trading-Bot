@@ -13,12 +13,11 @@
       <label class="inline-field inline-field-lg">
         <span>策略</span>
         <select id="bt-strategy">
-          <option value="s1_donchian">策略一 · 唐奇安突破</option>
-          <option value="s2a_squeeze_long">策略二 2A · 轧空做多</option>
-          <option value="s2b_exhaustion_short">策略二 2B · 撤退做空</option>
-          <option value="s2_both">策略二 · 2A+2B 组合</option>
+          <option value="s1_donchian">策略一 · 唐奇安通道突破 (1h)</option>
+          <option value="s2_oi_funding">策略二 · OI+资金费率异动 (15m)</option>
         </select>
       </label>
+      <button id="btn-strategy-info" class="btn btn-secondary btn-sm" type="button">策略核心</button>
       <label class="inline-field">
         <span>市场</span>
         <select id="bt-market">
@@ -26,13 +25,19 @@
           <option value="spot">现货</option>
         </select>
       </label>
-      <label class="inline-field inline-field-wide">
+      <div class="inline-field inline-field-symbol">
         <span>交易对</span>
-        <input id="bt-symbol" type="text" placeholder="ETHUSDT" value="ETHUSDT" />
-      </label>
+        <select id="bt-symbol-select">
+          <option value="__custom__">自定义输入...</option>
+        </select>
+        <input id="bt-symbol" class="hidden" type="text" placeholder="ETHUSDT" value="ETHUSDT" />
+      </div>
       <label class="inline-field">
         <span>初始资金</span>
-        <input id="bt-initial" type="number" step="10" min="10" value="500" />
+        <span class="input-with-unit">
+          <input id="bt-initial" type="number" step="10" min="10" value="500" />
+          <span class="input-unit">USDT</span>
+        </span>
       </label>
 
       <div id="bt-s1-controls" class="bt-group">
@@ -63,11 +68,19 @@
         <label class="inline-field">
           <span>回测天数</span>
           <select id="bt-days">
-            <option value="2">2 天</option>
-            <option value="5" selected>5 天</option>
-            <option value="7">7 天</option>
+            <option value="3">3 天</option>
+            <option value="7" selected>7 天</option>
             <option value="14">14 天</option>
+            <option value="28">28 天</option>
           </select>
+        </label>
+        <label class="checkbox-inline">
+          <input id="bt-s2a" type="checkbox" checked />
+          <span>2A 轧空做多</span>
+        </label>
+        <label class="checkbox-inline">
+          <input id="bt-s2b" type="checkbox" checked />
+          <span>2B 撤退做空</span>
         </label>
       </div>
 
@@ -84,6 +97,8 @@
       <div class="bt-stat"><span>成交笔数</span><strong id="bt-trades-count" class="num">--</strong></div>
       <div class="bt-stat"><span>手续费 / 资费</span><strong id="bt-fees" class="num">--</strong></div>
     </div>
+
+    <div id="bt-note" class="bt-note hidden"></div>
 
     <div class="canvas-wrap canvas-wrap-lg">
       <canvas id="bt-canvas"></canvas>
@@ -114,5 +129,15 @@
       </table>
     </div>
   </section>
+
+  <div id="strategy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="strategy-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="strategy-modal-title" class="section-title">策略核心内容</h2>
+        <button id="btn-close-strategy-modal" class="icon-btn" type="button" title="关闭">×</button>
+      </div>
+      <div id="strategy-modal-body" class="modal-body"></div>
+    </div>
+  </div>
 </main>
 {% endblock %}

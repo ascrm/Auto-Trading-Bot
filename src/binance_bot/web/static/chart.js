@@ -43,10 +43,13 @@
   }
 
   function setupCanvas(canvas) {
-    const rect = canvas.parentElement.getBoundingClientRect();
+    const parent = canvas.parentElement;
+    const style = window.getComputedStyle(parent);
+    const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
     const dpr = window.devicePixelRatio || 1;
-    const width = Math.max(300, Math.floor(rect.width));
-    const height = Math.max(160, Math.floor(rect.height));
+    const width = Math.max(300, Math.floor(parent.clientWidth - padX));
+    const height = Math.max(160, Math.floor(parent.clientHeight - padY));
     const targetW = Math.floor(width * dpr);
     const targetH = Math.floor(height * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -58,6 +61,14 @@
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     return { ctx, width, height };
+  }
+
+  function formatLineTimeLabel(raw, showYear) {
+    const text = String(raw || "");
+    if (text.length >= 16 && text[4] === "-" && text[7] === "-") {
+      return showYear ? text.slice(2, 16) : text.slice(5, 16);
+    }
+    return text;
   }
 
   function drawAxisTag(ctx, x, y, width, text, bgColor, textColor) {
@@ -488,15 +499,15 @@
       drawSeries("dc10_high", THEME.dc10, 1.0, [2, 3]);
       drawSeries("dc10_low", THEME.dc10, 1.0, [2, 3]);
 
-      // 成交标记（适配双向合约动作）
+      // 成交标记（适配双向合约动作，忽略现货/永续与斜杠格式差异）
       if (this.activeOrderSymbol && this.orders.length) {
-        const matchRaw = this.activeOrderSymbol.replace(" (永续)", "");
+        const normOrderSym = (s) => String(s || "").replace(" (永续)", "").replace("/", "").toUpperCase();
+        const matchRaw = normOrderSym(this.activeOrderSymbol);
         const barStepMs = visible.length >= 2 ? Math.abs(visible[1].ts - visible[0].ts) : 60000;
         const minTs = visible[0].ts - barStepMs;
         const maxTs = visible[visible.length - 1].ts + barStepMs;
         for (const o of this.orders) {
-          const oSym = String(o.symbol || "");
-          if (oSym !== this.activeOrderSymbol && oSym !== `${matchRaw} (永续)`) continue;
+          if (normOrderSym(o.symbol) !== matchRaw) continue;
           const oms = new Date(o.created_at.replace(" ", "T")).getTime();
           if (Number.isNaN(oms) || oms < minTs || oms > maxTs) continue;
           let nearest = 0;
@@ -597,7 +608,20 @@
     }
   }
 
-  function drawLineChart(canvasId, emptyId, points, lineColor) {
+  function clearLineChart(canvasId, emptyId, message) {
+    const canvas = document.getElementById(canvasId);
+    const empty = document.getElementById(emptyId);
+    if (empty) {
+      if (message) empty.textContent = message;
+      empty.classList.remove("hidden");
+    }
+    if (canvas) {
+      const { ctx, width, height } = setupCanvas(canvas);
+      ctx.clearRect(0, 0, width, height);
+    }
+  }
+
+  function drawLineChart(canvasId, emptyId, points, lineColor, options = {}) {
     const canvas = document.getElementById(canvasId);
     const empty = document.getElementById(emptyId);
     if (!canvas || !empty) return;
@@ -613,42 +637,147 @@
     ctx.fillStyle = THEME.panel;
     ctx.fillRect(0, 0, width, height);
 
-    const pad = { top: 16, right: 72, bottom: 26, left: 12 };
+    const pad = { top: 26, right: 86, bottom: 42, left: 16 };
     const plotW = Math.max(100, width - pad.left - pad.right);
     const plotH = Math.max(80, height - pad.top - pad.bottom);
 
     let minV = Infinity;
     let maxV = -Infinity;
-    for (const p of points) {
-      if (p.value < minV) minV = p.value;
-      if (p.value > maxV) maxV = p.value;
+    if (
+      Number.isFinite(options.yMin) &&
+      Number.isFinite(options.yMax) &&
+      options.yMax > options.yMin
+    ) {
+      minV = options.yMin;
+      maxV = options.yMax;
+    } else {
+      for (const p of points) {
+        if (p.value < minV) minV = p.value;
+        if (p.value > maxV) maxV = p.value;
+      }
+      const span = maxV - minV || 1;
+      minV -= span * 0.08;
+      maxV += span * 0.08;
     }
-    const span = maxV - minV || 1;
-    minV -= span * 0.08;
-    maxV += span * 0.08;
 
+    const allTimes = Array.isArray(options.allTimes) && options.allTimes.length
+      ? options.allTimes
+      : points.map((p) => p.time);
+    const totalCount = Math.max(points.length, allTimes.length, Number(options.totalCount) || 0);
     const yOf = (v) => pad.top + ((maxV - v) / (maxV - minV)) * plotH;
-    const xOf = (i) => pad.left + (i / (points.length - 1)) * plotW;
+    const xOf = (i) => pad.left + (i / Math.max(1, totalCount - 1)) * plotW;
+
+    const firstRaw = String(allTimes[0] || points[0].time || "");
+    const lastRaw = String(options.endLabel || allTimes[allTimes.length - 1] || points[points.length - 1].time || "");
+    const showYear = (
+      firstRaw.length >= 16 &&
+      lastRaw.length >= 16 &&
+      firstRaw[4] === "-" &&
+      lastRaw[4] === "-" &&
+      firstRaw.slice(0, 4) !== lastRaw.slice(0, 4)
+    );
 
     ctx.strokeStyle = THEME.grid;
     ctx.fillStyle = THEME.muted;
     ctx.font = "11px Consolas, monospace";
     ctx.lineWidth = 1;
+    ctx.textAlign = "left";
 
+    // 水平网格与纵轴刻度
     for (let r = 0; r <= 4; r++) {
       const val = minV + ((maxV - minV) * r) / 4;
       const y = Math.round(yOf(val)) + 0.5;
+      ctx.strokeStyle = THEME.grid;
       ctx.beginPath();
       ctx.moveTo(pad.left, y);
       ctx.lineTo(width - pad.right, y);
       ctx.stroke();
+      ctx.fillStyle = THEME.muted;
       ctx.fillText(val.toFixed(2), width - pad.right + 7, y + 4);
     }
 
-    ctx.fillText(points[0].time, pad.left, height - 7);
-    const lastLabel = points[points.length - 1].time;
-    const lw = ctx.measureText(lastLabel).width;
-    ctx.fillText(lastLabel, Math.max(pad.left, width - pad.right - lw), height - 7);
+    // 坐标轴基线
+    const axisX = Math.round(width - pad.right) + 0.5;
+    const axisY = Math.round(pad.top + plotH) + 0.5;
+    ctx.strokeStyle = THEME.divider;
+    ctx.beginPath();
+    ctx.moveTo(axisX, pad.top);
+    ctx.lineTo(axisX, axisY);
+    ctx.moveTo(pad.left, axisY);
+    ctx.lineTo(axisX, axisY);
+    ctx.stroke();
+
+    // 纵轴单位
+    const yUnit = options.yUnit || "净值 (USDT)";
+    ctx.fillStyle = THEME.muted;
+    ctx.font = "11px Microsoft YaHei UI, sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(yUnit, width - 6, 14);
+    ctx.textAlign = "left";
+
+    // 横轴均匀时间刻度（首尾必显且不裁切）
+    ctx.font = "11px Consolas, monospace";
+    const firstLabel = formatLineTimeLabel(firstRaw, showYear);
+    const lastLabel = formatLineTimeLabel(lastRaw, showYear);
+    const sampleW = Math.max(ctx.measureText(firstLabel).width, ctx.measureText(lastLabel).width, 68);
+    const maxTicks = Math.max(2, Math.min(7, Math.floor(plotW / (sampleW + 28)) + 1));
+    const tickY = axisY + 15;
+
+    const firstW = ctx.measureText(firstLabel).width;
+    const lastW = ctx.measureText(lastLabel).width;
+    const lastDrawX = Math.max(pad.left, width - pad.right - lastW);
+
+    ctx.strokeStyle = THEME.divider;
+    ctx.beginPath();
+    ctx.moveTo(Math.round(xOf(0)) + 0.5, axisY);
+    ctx.lineTo(Math.round(xOf(0)) + 0.5, axisY + 4);
+    ctx.moveTo(axisX, axisY);
+    ctx.lineTo(axisX, axisY + 4);
+    ctx.stroke();
+
+    ctx.fillStyle = THEME.muted;
+    ctx.fillText(firstLabel, pad.left, tickY);
+    let prevRight = pad.left + firstW;
+
+    for (let t = 1; t < maxTicks - 1; t++) {
+      const idx = Math.round((t / (maxTicks - 1)) * (totalCount - 1));
+      const raw = allTimes[Math.min(idx, allTimes.length - 1)] || "";
+      const label = formatLineTimeLabel(raw, showYear);
+      const tw = ctx.measureText(label).width;
+      const cx = xOf(idx);
+      const drawX = cx - tw / 2;
+      if (drawX <= prevRight + 12 || drawX + tw >= lastDrawX - 12) continue;
+
+      const gx = Math.round(cx) + 0.5;
+      ctx.strokeStyle = THEME.grid;
+      ctx.beginPath();
+      ctx.moveTo(gx, pad.top);
+      ctx.lineTo(gx, axisY);
+      ctx.stroke();
+
+      ctx.strokeStyle = THEME.divider;
+      ctx.beginPath();
+      ctx.moveTo(gx, axisY);
+      ctx.lineTo(gx, axisY + 4);
+      ctx.stroke();
+
+      ctx.fillStyle = THEME.muted;
+      ctx.fillText(label, drawX, tickY);
+      prevRight = drawX + tw;
+    }
+
+    if (lastDrawX > prevRight + 8) {
+      ctx.fillStyle = THEME.muted;
+      ctx.fillText(lastLabel, lastDrawX, tickY);
+    }
+
+    // 横轴单位
+    const xUnit = options.xUnit || (showYear ? "时间 (年-月-日 时:分)" : "时间 (月-日 时:分)");
+    ctx.fillStyle = THEME.muted;
+    ctx.font = "11px Microsoft YaHei UI, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(xUnit, pad.left + plotW / 2, height - 6);
+    ctx.textAlign = "left";
 
     const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
     grad.addColorStop(0, `${lineColor}33`);
@@ -676,11 +805,31 @@
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+
+    if (options.showHeadDot) {
+      const lastIdx = points.length - 1;
+      const lastPt = points[lastIdx];
+      const hx = xOf(lastIdx);
+      const hy = yOf(lastPt.value);
+      ctx.beginPath();
+      ctx.arc(hx, hy, 6, 0, Math.PI * 2);
+      ctx.fillStyle = `${lineColor}44`;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(hx, hy, 3, 0, Math.PI * 2);
+      ctx.fillStyle = lineColor;
+      ctx.fill();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      drawAxisTag(ctx, width - pad.right + 1, hy, pad.right - 2, lastPt.value.toFixed(2), lineColor, "#ffffff");
+    }
   }
 
   window.BotCharts = {
     KlineChart,
     drawLineChart,
+    clearLineChart,
     fmtPrice,
     fmtVol,
     fmtTimeLabel,

@@ -99,6 +99,8 @@ class TradingEngine:
         self._last_s2_quarter_key: int = -1
         self._s2_pool_cache: list[str] = []
         self._s2_pool_updated_at: float = 0.0
+        self._live_extremes: dict[str, dict] = {}
+        self._last_oi_check_at: dict[str, float] = {}
         self.last_scan_summary: dict = {
             "last_scan_at": None,
             "s1_pool_count": len(self.config.s1_pool),
@@ -138,6 +140,14 @@ class TradingEngine:
     @staticmethod
     def _utc_date_str() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _closed_bar_idx(candles: list[dict], interval_ms: int, now_ms: int) -> int:
+        if not candles:
+            return -1
+        if int(candles[-1]["ts"]) + interval_ms <= now_ms:
+            return len(candles) - 1
+        return len(candles) - 2
 
     @staticmethod
     def _to_finite_float(value, name: str) -> float:
@@ -501,27 +511,83 @@ class TradingEngine:
 
             cfg = self.config
             positions = self.cached_account.get("positions") or []
+            live_account = None
+            risk_preview = None
             if positions:
                 wallet_bal = float(self.cached_account.get("wallet_balance") or 0.0)
+                avail_margin = float(self.cached_account.get("available_margin") or 0.0)
                 total_upnl = 0.0
+                live_positions = []
                 for pos in positions:
                     sym = pos["symbol"]
                     mp_info = self.mark_prices.get(sym)
                     mark = float(mp_info["mark_price"]) if mp_info else float(pos.get("mark_price") or pos["entry_price"])
                     entry = float(pos["entry_price"])
                     qty = float(pos["qty"])
+                    margin = float(pos.get("margin") or 0.0)
                     side = pos["side"]
+                    strategy = str(pos.get("strategy") or "")
                     upnl = (mark - entry) * qty if side == "LONG" else (entry - mark) * qty
+                    upnl_pct = (upnl / margin * 100.0) if margin > 0 else 0.0
                     total_upnl += upnl
+
+                    ext = self._live_extremes.get(sym)
+                    if ext is None:
+                        ext = {
+                            "peak_price": max(float(pos.get("peak_price") or entry), mark),
+                            "trough_price": min(float(pos.get("trough_price") or entry), mark),
+                            "trailing_activated": bool(pos.get("trailing_activated")),
+                        }
+                        self._live_extremes[sym] = ext
+                    else:
+                        ext["peak_price"] = max(float(ext["peak_price"]), float(pos.get("peak_price") or entry), mark)
+                        ext["trough_price"] = min(float(ext["trough_price"]), float(pos.get("trough_price") or entry), mark)
+                        ext["trailing_activated"] = bool(ext["trailing_activated"] or pos.get("trailing_activated"))
+
+                    act = float(pos.get("trailing_activation") or 0.0)
+                    if not ext["trailing_activated"] and act > 0:
+                        if side == "LONG" and ext["peak_price"] >= act:
+                            ext["trailing_activated"] = True
+                        elif (
+                            side == "SHORT"
+                            and (strategy != "s2b_exhaustion_short" or pos.get("partial_closed"))
+                            and ext["trough_price"] <= act
+                        ):
+                            ext["trailing_activated"] = True
+
                     if self.running:
-                        dec = evaluate_position_exit(pos, mark, now_ms)
+                        pos_view = {**pos, **ext}
+                        dec = evaluate_position_exit(pos_view, mark, now_ms)
                         if dec.action in ("CLOSE_ALL", "PARTIAL_CLOSE_50"):
                             should_wakeup = True
-                if self.running:
-                    total_eq = wallet_bal + total_upnl
-                    peak = float(self.risk_state.get("peak_equity") or total_eq)
-                    if peak > 0 and (peak - total_eq) / peak * 100.0 >= cfg.max_drawdown_pct:
-                        should_wakeup = True
+
+                    live_positions.append(
+                        {
+                            "symbol": sym,
+                            "mark_price": mark,
+                            "unrealized_pnl": upnl,
+                            "unrealized_pnl_pct": upnl_pct,
+                        }
+                    )
+
+                total_eq = wallet_bal + total_upnl
+                peak = float(self.risk_state.get("peak_equity") or total_eq)
+                daily_start = float(self.risk_state.get("daily_start_equity") or total_eq)
+                drawdown_pct = max(0.0, (peak - total_eq) / peak * 100.0) if peak > 0 else 0.0
+                daily_loss_pct = max(0.0, (daily_start - total_eq) / daily_start * 100.0) if daily_start > 0 else 0.0
+                if self.running and peak > 0 and drawdown_pct >= cfg.max_drawdown_pct:
+                    should_wakeup = True
+
+                live_account = {
+                    "total_equity": total_eq,
+                    "available_margin": avail_margin,
+                    "unrealized_pnl": total_upnl,
+                    "positions": live_positions,
+                }
+                risk_preview = {
+                    "daily_loss_pct": daily_loss_pct,
+                    "drawdown_pct": drawdown_pct,
+                }
 
             now_mono = time.monotonic()
             if now_mono - self._last_mark_emit >= 1.0:
@@ -532,6 +598,8 @@ class TradingEngine:
                     "active_symbol": cfg.symbol,
                     "active_market": cfg.market,
                     "active_funding": dict(active_funding) if active_funding else None,
+                    "account": live_account,
+                    "risk_preview": risk_preview,
                 }
 
         if should_wakeup:
@@ -550,6 +618,12 @@ class TradingEngine:
                 return {"running": True, "message": "机器人已在运行中"}
             if self.risk_state.get("system_halted"):
                 raise ValueError("系统处于 Kill Switch 熔断停机状态，请先人工解除后再启动")
+            if not (
+                self.config.enable_s1_donchian
+                or self.config.enable_s2a_squeeze_long
+                or self.config.enable_s2b_exhaustion_short
+            ):
+                raise ValueError("请至少开启一个策略后再启动自动交易")
 
             self._stop_event.clear()
             self._trade_wakeup.clear()
@@ -659,72 +733,81 @@ class TradingEngine:
                 except Exception as exc:
                     self._logger.warning("拉取 %s 资金费率失败: %s", raw_sym, exc)
 
-        price_map = self._build_price_map()
-        account = self.exchange.get_futures_account_summary(price_map)
-        new_risk = evaluate_drawdown_guards(
-            cfg, self.risk_state, account["total_equity"], self._utc_date_str()
-        )
-        self._save_risk_state(new_risk)
+        acquired = self._trade_lock.acquire(blocking=False)
+        account = None
+        new_risk = None
+        try:
+            if acquired:
+                price_map = self._build_price_map()
+                account = self.exchange.get_futures_account_summary(price_map)
+                new_risk = evaluate_drawdown_guards(
+                    cfg, self.risk_state, account["total_equity"], self._utc_date_str()
+                )
+                self._save_risk_state(new_risk)
 
-        now_ts = datetime.now().timestamp()
-        if now_ts - self.last_snapshot_at >= 60.0:
-            self.storage.add_equity_snapshot(
-                mode="paper",
-                symbol="PORTFOLIO",
-                usdt_balance=account["available_margin"],
-                base_balance=len(account["positions"]),
-                price=float(ticker.get("last") or 0.0),
-                total_equity=account["total_equity"],
-            )
-            self.last_snapshot_at = now_ts
+                now_ts = datetime.now().timestamp()
+                if now_ts - self.last_snapshot_at >= 60.0:
+                    self.storage.add_equity_snapshot(
+                        mode="paper",
+                        symbol="PORTFOLIO",
+                        usdt_balance=account["available_margin"],
+                        base_balance=len(account["positions"]),
+                        price=float(ticker.get("last") or 0.0),
+                        total_equity=account["total_equity"],
+                    )
+                    self.last_snapshot_at = now_ts
 
-        active_key = symbol_key(cfg.symbol, cfg.market)
-        with self._state_lock:
-            if (
-                self.config.symbol != cfg.symbol
-                or self.config.market != cfg.market
-                or self.config.timeframe != cfg.timeframe
-            ):
-                return
+            active_key = symbol_key(cfg.symbol, cfg.market)
+            with self._state_lock:
+                if (
+                    self.config.symbol != cfg.symbol
+                    or self.config.market != cfg.market
+                    or self.config.timeframe != cfg.timeframe
+                ):
+                    return
 
-            merged_candles = list(candles)
-            if self.cached_candles and merged_candles:
-                rest_last_ts = int(merged_candles[-1]["ts"])
-                newer_bars = [b for b in self.cached_candles if int(b["ts"]) >= rest_last_ts]
-                if newer_bars:
-                    if int(newer_bars[0]["ts"]) == rest_last_ts:
-                        merged_candles[-1] = newer_bars[0]
-                        merged_candles.extend(newer_bars[1:])
-                    else:
-                        merged_candles.extend(newer_bars)
-                    if len(merged_candles) > CHART_CANDLE_LIMIT:
-                        merged_candles = merged_candles[-CHART_CANDLE_LIMIT:]
+                merged_candles = list(candles)
+                if self.cached_candles and merged_candles:
+                    rest_last_ts = int(merged_candles[-1]["ts"])
+                    newer_bars = [b for b in self.cached_candles if int(b["ts"]) >= rest_last_ts]
+                    if newer_bars:
+                        if int(newer_bars[0]["ts"]) == rest_last_ts:
+                            merged_candles[-1] = newer_bars[0]
+                            merged_candles.extend(newer_bars[1:])
+                        else:
+                            merged_candles.extend(newer_bars)
+                        if len(merged_candles) > CHART_CANDLE_LIMIT:
+                            merged_candles = merged_candles[-CHART_CANDLE_LIMIT:]
 
-            self.cached_candles = merged_candles
-            self.cached_indicators = compute_chart_indicators(merged_candles)
+                self.cached_candles = merged_candles
+                self.cached_indicators = compute_chart_indicators(merged_candles)
 
-            prev_event_ms = self.cached_ticker.get("event_ms") or 0
-            if (
-                self.ws_status.get(cfg.market) == "connected"
-                and prev_event_ms
-                and self.cached_ticker.get("last")
-            ):
-                ticker["last"] = self.cached_ticker["last"]
-                ticker["event_ms"] = prev_event_ms
+                prev_event_ms = self.cached_ticker.get("event_ms") or 0
+                if (
+                    self.ws_status.get(cfg.market) == "connected"
+                    and prev_event_ms
+                    and self.cached_ticker.get("last")
+                ):
+                    ticker["last"] = self.cached_ticker["last"]
+                    ticker["event_ms"] = prev_event_ms
 
-            self.cached_ticker = ticker
-            self.cached_account = account
-            self.risk_state = new_risk
-            self.watchlist_quotes[active_key] = {
-                "price": ticker.get("last"),
-                "change_pct": ticker.get("change_pct"),
-                "high": ticker.get("high"),
-                "low": ticker.get("low"),
-                "volume": ticker.get("volume"),
-                "updated_ms": prev_event_ms or int(time.time() * 1000),
-            }
-            self.last_tick_at = self._now_ms_str()
-            self.last_error = None
+                self.cached_ticker = ticker
+                if account is not None and new_risk is not None:
+                    self.cached_account = account
+                    self.risk_state = new_risk
+                self.watchlist_quotes[active_key] = {
+                    "price": ticker.get("last"),
+                    "change_pct": ticker.get("change_pct"),
+                    "high": ticker.get("high"),
+                    "low": ticker.get("low"),
+                    "volume": ticker.get("volume"),
+                    "updated_ms": prev_event_ms or int(time.time() * 1000),
+                }
+                self.last_tick_at = self._now_ms_str()
+                self.last_error = None
+        finally:
+            if acquired:
+                self._trade_lock.release()
 
         threading.Thread(
             target=self._seed_other_watchlist_quotes,
@@ -771,6 +854,9 @@ class TradingEngine:
                     self.exchange.close_paper_position(sym, mark, "Kill Switch 熔断全平", 1.0)
                 except Exception as exc:
                     self._log("ERROR", f"熔断平仓 {sym} 失败: {exc}")
+                with self._state_lock:
+                    self._live_extremes.pop(sym, None)
+                    self._last_oi_check_at.pop(sym, None)
             risk_state["system_halted"] = True
             risk_state["halt_reason"] = halt_reason
             risk_state["kill_switch_triggered"] = False
@@ -792,9 +878,14 @@ class TradingEngine:
             if mark <= 0:
                 continue
 
+            with self._state_lock:
+                ext = dict(self._live_extremes.get(sym) or {})
+
             updates: dict = {}
-            peak_p = max(float(pos.get("peak_price") or pos["entry_price"]), mark)
-            trough_p = min(float(pos.get("trough_price") or pos["entry_price"]), mark)
+            stored_peak = float(pos.get("peak_price") or pos["entry_price"])
+            stored_trough = float(pos.get("trough_price") or pos["entry_price"])
+            peak_p = max(stored_peak, float(ext.get("peak_price") or pos["entry_price"]), mark)
+            trough_p = min(stored_trough, float(ext.get("trough_price") or pos["entry_price"]), mark)
             if peak_p != float(pos.get("peak_price") or 0.0):
                 updates["peak_price"] = peak_p
                 pos["peak_price"] = peak_p
@@ -803,16 +894,44 @@ class TradingEngine:
                 pos["trough_price"] = trough_p
 
             act = float(pos.get("trailing_activation") or 0.0)
+            ext_activated = bool(ext.get("trailing_activated"))
             if not pos.get("trailing_activated") and act > 0:
-                if (pos["side"] == "LONG" and peak_p >= act) or (
-                    pos["side"] == "SHORT" and trough_p <= act
+                if pos["side"] == "LONG" and (peak_p >= act or ext_activated):
+                    updates["trailing_activated"] = True
+                    pos["trailing_activated"] = True
+                elif (
+                    pos["side"] == "SHORT"
+                    and (pos.get("strategy") != "s2b_exhaustion_short" or pos.get("partial_closed"))
+                    and (trough_p <= act or ext_activated)
                 ):
                     updates["trailing_activated"] = True
                     pos["trailing_activated"] = True
 
-            dec = evaluate_position_exit(pos, mark, now_ms)
+            current_oi = None
+            if pos.get("strategy") == "s2a_squeeze_long":
+                now_mono = time.monotonic()
+                if now_mono - self._last_oi_check_at.get(sym, 0.0) >= 300.0:
+                    self._last_oi_check_at[sym] = now_mono
+                    try:
+                        oi_rows = self.exchange.fetch_open_interest_hist(sym, period="5m", limit=12)
+                        if oi_rows:
+                            opened_ms = int(pos.get("opened_at_ms") or 0)
+                            post_ois = [float(r["value"]) for r in oi_rows if int(r["ts"]) >= opened_ms]
+                            if post_ois:
+                                peak_oi = max(float(pos.get("peak_oi") or 0.0), max(post_ois))
+                                if peak_oi != float(pos.get("peak_oi") or 0.0):
+                                    updates["peak_oi"] = peak_oi
+                                    pos["peak_oi"] = peak_oi
+                            current_oi = float(oi_rows[-1]["value"])
+                    except Exception as exc:
+                        self._logger.warning("[2A] 巡检 %s OI 失败: %s", sym, exc)
+
+            dec = evaluate_position_exit(pos, mark, now_ms, current_oi=current_oi)
             if dec.action == "CLOSE_ALL":
                 order = self.exchange.close_paper_position(sym, mark, dec.reason, 1.0)
+                with self._state_lock:
+                    self._live_extremes.pop(sym, None)
+                    self._last_oi_check_at.pop(sym, None)
                 pnl_val = float(order.get("pnl") or 0.0)
                 self._log("TRADE", f"平仓 {sym} {pos['side']} @ {order['price']:.4f} 净盈亏 {pnl_val:+.2f}U ({dec.reason})")
                 if dec.is_stop_loss:
@@ -825,6 +944,8 @@ class TradingEngine:
                 order = self.exchange.close_paper_position(sym, mark, dec.reason, 0.5)
                 if dec.new_sl is not None:
                     updates["stop_loss"] = dec.new_sl
+                if act > 0 and trough_p <= act:
+                    updates["trailing_activated"] = True
                 if updates:
                     self.exchange.update_paper_position(sym, updates)
                 pnl_val = float(order.get("pnl") or 0.0)
@@ -834,6 +955,11 @@ class TradingEngine:
                 self.exchange.update_paper_position(sym, updates)
 
         account = self.exchange.get_futures_account_summary(self._build_price_map())
+        if changed:
+            risk_state = evaluate_drawdown_guards(
+                cfg, self.risk_state, account["total_equity"], self._utc_date_str()
+            )
+            self._save_risk_state(risk_state)
         now_ts = datetime.now().timestamp()
         if now_ts - self.last_snapshot_at >= 60.0:
             self.storage.add_equity_snapshot(
@@ -847,6 +973,8 @@ class TradingEngine:
             self.last_snapshot_at = now_ts
 
         with self._state_lock:
+            if changed:
+                self.risk_state = risk_state
             self.cached_account = account
             self.last_tick_at = self._now_ms_str()
         return changed
@@ -857,6 +985,8 @@ class TradingEngine:
         for raw in cfg.s1_pool:
             sym = to_binance_symbol(raw)
             info = ticker_map.get(sym)
+            if ticker_map and info is None:
+                continue
             if info is not None and float(info.get("quote_volume") or 0.0) < cfg.s1_min_quote_volume:
                 continue
             if sym not in seen:
@@ -901,7 +1031,7 @@ class TradingEngine:
     def _scan_s1_pool(self, cfg: BotConfig, ticker_map: dict[str, dict], force: bool) -> tuple[bool, int]:
         if not cfg.enable_s1_donchian:
             return False, 0
-        hour_key = int(time.time() // 3600)
+        hour_key = int((time.time() - 15) // 3600)
         if not force and hour_key == self._last_s1_hour_key:
             return False, self.last_scan_summary.get("s1_pool_count", 0)
         self._last_s1_hour_key = hour_key
@@ -917,18 +1047,29 @@ class TradingEngine:
         for sym in scan_syms:
             if not force and self._stop_event.is_set():
                 break
+            pos = pos_map.get(sym)
+            if pos is not None and pos.get("strategy") != "s1_donchian":
+                continue
+            if pos is None and (
+                len(pos_map) >= cfg.max_concurrent_positions
+                or self.risk_state.get("system_halted")
+                or self.risk_state.get("daily_breaker_active")
+            ):
+                continue
             try:
                 candles = self.exchange.fetch_ohlcv(sym, "1h", limit=250, market="futures")
-                if len(candles) < 205:
+                bar_idx = self._closed_bar_idx(candles, 3600_000, now_ms)
+                if bar_idx < 200:
                     continue
-                pos = pos_map.get(sym)
-                if pos is not None and pos.get("strategy") == "s1_donchian":
-                    bar = candles[-2]
+                if pos is not None:
+                    bar = candles[bar_idx]
+                    if int(bar["ts"]) + 3600_000 <= int(pos.get("opened_at_ms") or 0):
+                        continue
                     peak_p = max(float(pos.get("peak_price") or pos["entry_price"]), float(bar["high"]))
                     trough_p = min(float(pos.get("trough_price") or pos["entry_price"]), float(bar["low"]))
                     pos["peak_price"] = peak_p
                     pos["trough_price"] = trough_p
-                    dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=-2)
+                    dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=bar_idx)
                     updates = {"peak_price": peak_p, "trough_price": trough_p}
                     if dec.action == "UPDATE_SL" and dec.new_sl is not None:
                         updates["stop_loss"] = dec.new_sl
@@ -937,12 +1078,7 @@ class TradingEngine:
                     self.exchange.update_paper_position(sym, updates)
                     continue
 
-                if pos is not None or len(pos_map) >= cfg.max_concurrent_positions:
-                    continue
-                if self.risk_state.get("system_halted") or self.risk_state.get("daily_breaker_active"):
-                    continue
-
-                sig = evaluate_s1_entry(sym, candles, enable_short=cfg.s1_enable_short, bar_idx=-2)
+                sig = evaluate_s1_entry(sym, candles, enable_short=cfg.s1_enable_short, bar_idx=bar_idx)
                 if sig.action not in ("OPEN_LONG", "OPEN_SHORT"):
                     continue
 
@@ -1002,7 +1138,7 @@ class TradingEngine:
     ) -> tuple[bool, int]:
         if not (cfg.enable_s2a_squeeze_long or cfg.enable_s2b_exhaustion_short):
             return False, 0
-        quarter_key = int(time.time() // 900)
+        quarter_key = int((time.time() - 15) // 900)
         if not force and quarter_key == self._last_s2_quarter_key:
             return False, self.last_scan_summary.get("s2_pool_count", 0)
         self._last_s2_quarter_key = quarter_key
@@ -1023,21 +1159,28 @@ class TradingEngine:
             try:
                 pos = pos_map.get(sym)
                 if pos is not None and pos.get("strategy") == "s2a_squeeze_long":
+                    self._last_oi_check_at[sym] = time.monotonic()
                     oi_rows = self.exchange.fetch_open_interest_hist(sym, period="5m", limit=12)
                     if oi_rows:
+                        opened_ms = int(pos.get("opened_at_ms") or 0)
+                        post_ois = [float(r["value"]) for r in oi_rows if int(r["ts"]) >= opened_ms]
+                        old_peak_oi = float(pos.get("peak_oi") or 0.0)
+                        peak_oi = max(old_peak_oi, max(post_ois)) if post_ois else old_peak_oi
                         latest_oi = float(oi_rows[-1]["value"])
-                        peak_oi = max(float(pos.get("peak_oi") or 0.0), latest_oi)
                         pos["peak_oi"] = peak_oi
                         mark = self._get_symbol_price(sym, float(pos["entry_price"]))
                         dec = evaluate_position_exit(pos, mark, now_ms, current_oi=latest_oi)
                         if dec.action == "CLOSE_ALL":
                             order = self.exchange.close_paper_position(sym, mark, dec.reason, 1.0)
+                            with self._state_lock:
+                                self._live_extremes.pop(sym, None)
+                                self._last_oi_check_at.pop(sym, None)
                             pnl_val = float(order.get("pnl") or 0.0)
                             self._log("TRADE", f"[2A] 主动止盈 {sym} @ {order['price']:.4f} 净盈亏 {pnl_val:+.2f}U ({dec.reason})")
                             account = self.exchange.get_futures_account_summary(self._build_price_map())
                             pos_map = account["position_map"]
                             changed = True
-                        else:
+                        elif peak_oi > old_peak_oi:
                             self.exchange.update_paper_position(sym, {"peak_oi": peak_oi})
                     continue
 
@@ -1049,11 +1192,35 @@ class TradingEngine:
                 tinfo = ticker_map.get(sym) or {}
                 chg_24h = float(tinfo.get("change_pct") or 0.0)
                 qvol_24h = float(tinfo.get("quote_volume") or 0.0)
+                if not cfg.enable_s2a_squeeze_long and (
+                    chg_24h < 25.0 or qvol_24h < cfg.s2_min_quote_volume
+                ):
+                    continue
 
                 candles = self.exchange.fetch_ohlcv(sym, "15m", limit=110, market="futures")
+                bar_idx = self._closed_bar_idx(candles, 900_000, now_ms)
+                if bar_idx < 15:
+                    continue
+
+                # 先用已闭合 15m K 线预筛必要条件，避免对无信号币种请求 OI 与买卖比
+                bar = candles[bar_idx]
+                bar_open = float(bar["open"])
+                close = float(bar["close"])
+                maybe_2a = False
+                if cfg.enable_s2a_squeeze_long and bar_open > 0 and close > 0:
+                    gain = (close - bar_open) / bar_open
+                    prev_12_high = max(float(c["high"]) for c in candles[bar_idx - 12 : bar_idx])
+                    maybe_2a = 0.015 <= gain <= 0.05 and close > prev_12_high
+                maybe_2b = False
+                if cfg.enable_s2b_exhaustion_short and chg_24h >= 25.0 and qvol_24h >= cfg.s2_min_quote_volume:
+                    prev_4_low = min(float(c["low"]) for c in candles[bar_idx - 4 : bar_idx])
+                    maybe_2b = close < prev_4_low
+                if not (maybe_2a or maybe_2b):
+                    continue
+
                 oi_rows = self.exchange.fetch_open_interest_hist(sym, period="5m", limit=30)
                 ratio_rows = self.exchange.fetch_taker_ratio_hist(sym, period="5m", limit=12)
-                if len(candles) < 30 or len(oi_rows) < 4 or len(ratio_rows) < 3:
+                if len(oi_rows) < 4 or len(ratio_rows) < 3:
                     continue
 
                 oi_vals = [float(r["value"]) for r in oi_rows]
@@ -1066,11 +1233,11 @@ class TradingEngine:
                 next_funding_ms = int(mp_info.get("next_funding_ms") or 0)
 
                 sig = None
-                if cfg.enable_s2a_squeeze_long:
-                    cand = evaluate_s2a_entry(sym, candles, oi_vals, ratio_vals, funding_rate, bar_idx=-2)
+                if maybe_2a:
+                    cand = evaluate_s2a_entry(sym, candles, oi_vals, ratio_vals, funding_rate, bar_idx=bar_idx)
                     if cand.action == "OPEN_LONG":
                         sig = cand
-                if sig is None and cfg.enable_s2b_exhaustion_short and chg_24h >= 25.0:
+                if sig is None and maybe_2b:
                     cand = evaluate_s2b_entry(
                         sym,
                         candles,
@@ -1079,7 +1246,8 @@ class TradingEngine:
                         funding_rate,
                         chg_24h,
                         qvol_24h,
-                        bar_idx=-2,
+                        bar_idx=bar_idx,
+                        min_quote_volume=cfg.s2_min_quote_volume,
                     )
                     if cand.action == "OPEN_SHORT":
                         sig = cand
@@ -1141,10 +1309,10 @@ class TradingEngine:
             changed = self._monitor_open_positions(cfg)
 
             need_tickers = force_scan
-            if cfg.enable_s1_donchian and int(time.time() // 3600) != self._last_s1_hour_key:
+            if cfg.enable_s1_donchian and int((time.time() - 15) // 3600) != self._last_s1_hour_key:
                 need_tickers = True
             if (cfg.enable_s2a_squeeze_long or cfg.enable_s2b_exhaustion_short) and int(
-                time.time() // 900
+                (time.time() - 15) // 900
             ) != self._last_s2_quarter_key:
                 need_tickers = True
 
@@ -1200,7 +1368,7 @@ class TradingEngine:
             atr_val = 0.0
             with self._state_lock:
                 atr_series = self.cached_indicators.get("atr14") or []
-                if atr_series and atr_series[-2] is not None:
+                if len(atr_series) >= 2 and atr_series[-2] is not None:
                     atr_val = float(atr_series[-2])
             if cfg.market == "futures" and atr_val > 0:
                 sl_dist = max(0.015, min(0.05, (2.0 * atr_val) / current_price))
@@ -1213,10 +1381,19 @@ class TradingEngine:
             )
 
             account = self.exchange.get_futures_account_summary(self._build_price_map({raw_sym: current_price}))
+            fresh_risk = evaluate_drawdown_guards(
+                cfg, self.risk_state, account["total_equity"], self._utc_date_str()
+            )
+            if fresh_risk["kill_switch_triggered"]:
+                raise ValueError("当前净值回撤已达 Kill Switch 阈值，禁止开新仓，请先执行巡检或解除熔断")
+            self._save_risk_state(fresh_risk)
+            with self._state_lock:
+                self.risk_state = fresh_risk
+
             mp_info = self.mark_prices.get(raw_sym) or {}
             ok, notional, _, msg = check_entry_risk(
                 cfg=cfg,
-                risk_state=self.risk_state,
+                risk_state=fresh_risk,
                 positions=account["position_map"],
                 symbol=raw_sym,
                 side=norm_side,
@@ -1264,7 +1441,14 @@ class TradingEngine:
             pnl_val = float(order.get("pnl") or 0.0)
             self._log("TRADE", f"手动平仓 {raw_sym} @ {order['price']:.4f} 净盈亏 {pnl_val:+.2f}U")
             refreshed = self.exchange.get_futures_account_summary(self._build_price_map())
+            fresh_risk = evaluate_drawdown_guards(
+                cfg, self.risk_state, refreshed["total_equity"], self._utc_date_str()
+            )
+            self._save_risk_state(fresh_risk)
             with self._state_lock:
+                self._live_extremes.pop(raw_sym, None)
+                self._last_oi_check_at.pop(raw_sym, None)
+                self.risk_state = fresh_risk
                 self.cached_account = refreshed
 
         self._broadcast_full_state()
@@ -1297,7 +1481,18 @@ class TradingEngine:
         """统一执行策略一或策略二（2A/2B）的历史回测。"""
         cfg = self.config
         strategy = str(params.get("strategy") or "s1_donchian").strip()
-        if strategy not in ALLOWED_STRATEGIES:
+        if strategy == "s2_oi_funding":
+            enable_2a = bool(params.get("enable_2a", True))
+            enable_2b = bool(params.get("enable_2b", True))
+            if enable_2a and enable_2b:
+                strategy = "s2_both"
+            elif enable_2a:
+                strategy = "s2a_squeeze_long"
+            elif enable_2b:
+                strategy = "s2b_exhaustion_short"
+            else:
+                raise ValueError("策略二至少需勾选 2A 或 2B 中的一个子策略")
+        elif strategy not in ALLOWED_STRATEGIES:
             raise ValueError(f"策略不支持，仅支持: {', '.join(ALLOWED_STRATEGIES)}")
 
         symbol = normalize_symbol(params.get("symbol") or "ETH/USDT")
@@ -1327,18 +1522,20 @@ class TradingEngine:
                 enable_short=enable_short,
             )
 
-        # 策略二仅支持 U 本位合约公开衍生品历史回测
+        # 策略二仅支持 U 本位合约公开衍生品历史回测，并额外向前补足预热窗口
         try:
-            days = max(2, min(int(params.get("days") or 5), 14))
+            days = max(2, min(int(params.get("days") or 7), 28))
         except (TypeError, ValueError) as exc:
             raise ValueError("回测天数必须是整数") from exc
         end_ms = int(time.time() * 1000)
-        start_ms = end_ms - days * 24 * 3600 * 1000
+        eval_start_ms = end_ms - days * 24 * 3600 * 1000
+        kline_start_ms = eval_start_ms - 24 * 3600 * 1000
+        deriv_start_ms = eval_start_ms - 2 * 3600 * 1000
         candles_15m = self.exchange.fetch_ohlcv_range(
-            symbol, "15m", start_time=start_ms, end_time=end_ms, market="futures"
+            symbol, "15m", start_time=kline_start_ms, end_time=end_ms, market="futures"
         )
         oi_hist, ratio_hist, fund_hist = self.exchange.fetch_derivatives_range(
-            symbol, start_time=start_ms, end_time=end_ms
+            symbol, start_time=deriv_start_ms, end_time=end_ms
         )
         return simulate_s2_backtest(
             candles_15m=candles_15m,
@@ -1502,6 +1699,8 @@ class TradingEngine:
             with self._state_lock:
                 self.config = new_cfg
                 self._rebuild_symbol_map(new_cfg)
+                self._s2_pool_cache = []
+                self._s2_pool_updated_at = 0.0
                 if chart_changed:
                     self.cached_candles = []
                     self.cached_indicators = {}
@@ -1536,7 +1735,11 @@ class TradingEngine:
             self.cooldowns = {}
             self._last_s1_hour_key = -1
             self._last_s2_quarter_key = -1
+            self._s2_pool_cache = []
+            self._s2_pool_updated_at = 0.0
             with self._state_lock:
+                self._live_extremes.clear()
+                self._last_oi_check_at.clear()
                 self.risk_state = new_risk
                 self.cached_account = self.exchange.get_futures_account_summary(self._build_price_map())
         self._logger.info("已重置合约模拟账户，初始资金 %.2f USDT", self.config.paper_initial_usdt)

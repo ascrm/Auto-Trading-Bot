@@ -291,41 +291,46 @@ class BinanceFuturesClient:
     def fetch_derivatives_range(
         self, symbol: str, start_time: int, end_time: int
     ) -> tuple[list[dict], list[dict], list[dict]]:
-        """分页拉取指定时间范围的 5m OI、5m 主动买卖比与资金费率历史。"""
+        """按倒序游标分页拉取指定时间范围的 5m OI、5m 主动买卖比与资金费率历史。"""
+        # 币安衍生品接口同时传 startTime/endTime 时返回靠近 endTime 的最新 500 条，必须向前翻页
         oi_map: dict[int, dict] = {}
-        cursor = int(start_time)
-        while cursor < end_time:
+        end_cursor = int(end_time)
+        for _ in range(30):
+            if end_cursor <= start_time:
+                break
             batch = self.fetch_open_interest_hist(
-                symbol, period="5m", limit=500, start_time=cursor, end_time=end_time
+                symbol, period="5m", limit=500, start_time=start_time, end_time=end_cursor
             )
             if not batch:
                 break
             for item in batch:
                 oi_map[item["ts"]] = item
-            last_ts = batch[-1]["ts"]
-            if last_ts <= cursor or len(batch) < 500:
+            first_ts = min(item["ts"] for item in batch)
+            if first_ts >= end_cursor or len(batch) < 500:
                 break
-            cursor = last_ts + 5 * 60 * 1000
-            time.sleep(0.05)
+            end_cursor = first_ts - 1
+            time.sleep(0.03)
 
         ratio_map: dict[int, dict] = {}
-        cursor = int(start_time)
-        while cursor < end_time:
+        end_cursor = int(end_time)
+        for _ in range(30):
+            if end_cursor <= start_time:
+                break
             batch = self.fetch_taker_ratio_hist(
-                symbol, period="5m", limit=500, start_time=cursor, end_time=end_time
+                symbol, period="5m", limit=500, start_time=start_time, end_time=end_cursor
             )
             if not batch:
                 break
             for item in batch:
                 ratio_map[item["ts"]] = item
-            last_ts = batch[-1]["ts"]
-            if last_ts <= cursor or len(batch) < 500:
+            first_ts = min(item["ts"] for item in batch)
+            if first_ts >= end_cursor or len(batch) < 500:
                 break
-            cursor = last_ts + 5 * 60 * 1000
-            time.sleep(0.05)
+            end_cursor = first_ts - 1
+            time.sleep(0.03)
 
         fund_hist = self.fetch_funding_rate_hist(
-            symbol, limit=200, start_time=start_time, end_time=end_time
+            symbol, limit=1000, start_time=start_time, end_time=end_time
         )
         return (
             [oi_map[k] for k in sorted(oi_map)],

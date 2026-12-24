@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import datetime, timezone
 
 from binance_bot.config import BotConfig
@@ -23,6 +24,28 @@ def _utc_date(ts_ms: int) -> str:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
+def _short_reject_label(reason: str) -> str:
+    if "OI 增幅不足" in reason:
+        return "OI增幅不足"
+    if "15m 涨幅" in reason:
+        return "15m涨幅不符"
+    if "近 12 根新高" in reason:
+        return "未破3h新高"
+    if "主动买卖比" in reason:
+        return "买卖比不达标"
+    if "24h 涨幅/成交额" in reason:
+        return "24h涨幅/量不足"
+    if "前 4 根低点" in reason:
+        return "未破4根低点"
+    if "回落" in reason:
+        return "高点回落不符"
+    if "资金费率" in reason:
+        return "资金费率拦截"
+    if "OI 历史数据不足" in reason:
+        return "OI数据不足"
+    return reason[:12]
+
+
 def _finalize_summary(
     symbol: str,
     strategy: str,
@@ -39,6 +62,9 @@ def _finalize_summary(
     equity_curve: list[dict],
     closed_pnls: list[float],
     open_position: dict | None,
+    oi_points: int | None = None,
+    ratio_points: int | None = None,
+    note: str = "",
 ) -> dict:
     base_price = float(candles[start_idx]["close"])
     final_price = float(candles[end_idx]["close"])
@@ -90,6 +116,9 @@ def _finalize_summary(
             "total_fees": round(total_fees, 4),
             "funding_pnl": round(funding_pnl, 4),
             "open_position_qty": round(float(open_position["qty"]), 6) if open_position else 0.0,
+            "oi_points": oi_points,
+            "ratio_points": ratio_points,
+            "note": note,
         },
         "equity_curve": equity_curve,
         "trades": list(reversed(trades)),
@@ -180,19 +209,21 @@ def simulate_s1_backtest(
     for i in range(start_idx, end_idx + 1):
         bar = candles[i]
         ts = int(bar["ts"])
+        bar_open = float(bar["open"])
         high = float(bar["high"])
         low = float(bar["low"])
         close = float(bar["close"])
 
         if pos is not None:
-            # 先按当前 K 线极值校验硬止损
+            # 先按当前 K 线极值校验硬止损，跳空开盘按开盘价成交
             sl_price = float(pos["stop_loss"])
             hit_sl = (pos["side"] == "LONG" and low <= sl_price) or (
                 pos["side"] == "SHORT" and high >= sl_price
             )
             if hit_sl:
                 is_loss = (sl_price < pos["entry_price"]) if pos["side"] == "LONG" else (sl_price > pos["entry_price"])
-                _close_pos(ts, sl_price, "触发止损" if is_loss else "触发保本/追踪止盈", is_loss)
+                fill_ref = min(bar_open, sl_price) if pos["side"] == "LONG" else max(bar_open, sl_price)
+                _close_pos(ts, fill_ref, "触发止损" if is_loss else "触发保本/追踪止盈", is_loss)
             else:
                 pos["peak_price"] = max(float(pos["peak_price"]), high)
                 pos["trough_price"] = min(float(pos["trough_price"]), low)
@@ -268,6 +299,13 @@ def simulate_s1_backtest(
         equity_curve.append({"time": _fmt_ts(ts), "equity": round(equity, 4)})
 
     final_equity = cash + _unrealized_pnl(pos, float(candles[end_idx]["close"]))
+    start_t = _fmt_ts(int(candles[start_idx]["ts"]))
+    end_t = _fmt_ts(int(candles[end_idx]["ts"]))
+    bars = max(0, end_idx - start_idx + 1)
+    if trades:
+        note = f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 {timeframe} K线 · 触发 {len(trades)} 笔成交"
+    else:
+        note = f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 {timeframe} K线 · 未触发唐奇安突破信号"
     return _finalize_summary(
         symbol=symbol,
         strategy="s1_donchian",
@@ -284,6 +322,7 @@ def simulate_s1_backtest(
         equity_curve=equity_curve,
         closed_pnls=closed_pnls,
         open_position=pos,
+        note=note,
     )
 
 
@@ -325,6 +364,7 @@ def simulate_s2_backtest(
     trades: list[dict] = []
     closed_pnls: list[float] = []
     equity_curve: list[dict] = []
+    reject_counts: Counter = Counter()
 
     oi_ptr = 0
     oi_vals: list[float] = []
@@ -390,6 +430,7 @@ def simulate_s2_backtest(
         bar = candles_15m[i]
         ts = int(bar["ts"])
         bar_close_ts = ts + 15 * 60 * 1000
+        bar_open = float(bar["open"])
         high = float(bar["high"])
         low = float(bar["low"])
         close = float(bar["close"])
@@ -415,11 +456,14 @@ def simulate_s2_backtest(
 
         latest_oi = oi_vals[-1] if oi_vals else None
         if pos is not None:
-            pos["peak_price"] = max(float(pos["peak_price"]), high)
-            pos["trough_price"] = min(float(pos["trough_price"]), low)
             if latest_oi is not None:
                 pos["peak_oi"] = max(float(pos.get("peak_oi") or 0.0), latest_oi)
 
+            prev_peak = float(pos["peak_price"])
+            prev_trough = float(pos["trough_price"])
+            prev_activated = bool(pos.get("trailing_activated"))
+
+            # 先评估出场再更新当根 K 线极值，避免破坏同根 K 线先后顺序判定
             dec = evaluate_position_exit(
                 pos,
                 current_price=close,
@@ -429,22 +473,50 @@ def simulate_s2_backtest(
                 bar_low=low,
             )
             if dec.action == "CLOSE_ALL":
-                exit_raw = (
-                    float(pos["stop_loss"])
-                    if dec.reason.startswith("触发") and float(pos["stop_loss"]) > 0
-                    else close
-                )
+                if dec.reason.startswith("触发") and float(pos["stop_loss"]) > 0:
+                    sl_val = float(pos["stop_loss"])
+                    exit_raw = min(bar_open, sl_val) if pos["side"] == "LONG" else max(bar_open, sl_val)
+                elif "追踪止盈" in dec.reason:
+                    if prev_activated:
+                        cb = float(pos.get("trailing_callback_pct") or 0.0)
+                        trig = (
+                            min(bar_open, prev_peak * (1.0 - cb / 100.0))
+                            if pos["side"] == "LONG"
+                            else max(bar_open, prev_trough * (1.0 + cb / 100.0))
+                        )
+                        exit_raw = max(low, min(high, trig))
+                    else:
+                        exit_raw = close
+                else:
+                    exit_raw = close
                 _close_part(ts, exit_raw, 1.0, dec.reason, dec.is_stop_loss)
             elif dec.action == "PARTIAL_CLOSE_50":
+                target_px = float(pos["entry_price"]) - 2.0 * abs(
+                    float(pos["entry_price"]) - float(pos["init_stop_loss"])
+                )
+                exit_raw = max(low, min(high, min(bar_open, target_px)))
                 if dec.new_sl is not None:
                     pos["stop_loss"] = dec.new_sl
-                _close_part(ts, close, 0.5, dec.reason, False)
+                _close_part(ts, exit_raw, 0.5, dec.reason, False)
+                if pos is not None:
+                    pos["trough_price"] = min(float(pos["trough_price"]), low)
+                    act = float(pos.get("trailing_activation") or 0.0)
+                    if act > 0 and pos["trough_price"] <= act:
+                        pos["trailing_activated"] = True
+
             if pos is not None:
+                pos["peak_price"] = max(float(pos["peak_price"]), high)
+                pos["trough_price"] = min(float(pos["trough_price"]), low)
                 act = float(pos.get("trailing_activation") or 0.0)
-                if pos["side"] == "LONG" and act > 0 and pos["peak_price"] >= act:
-                    pos["trailing_activated"] = True
-                elif pos["side"] == "SHORT" and act > 0 and pos["trough_price"] <= act:
-                    pos["trailing_activated"] = True
+                if act > 0:
+                    if pos["side"] == "LONG" and pos["peak_price"] >= act:
+                        pos["trailing_activated"] = True
+                    elif (
+                        pos["side"] == "SHORT"
+                        and (pos["strategy"] != "s2b_exhaustion_short" or pos.get("partial_closed"))
+                        and pos["trough_price"] <= act
+                    ):
+                        pos["trailing_activated"] = True
 
         equity = cash + _unrealized_pnl(pos, close)
         risk_state = evaluate_drawdown_guards(cfg, risk_state, equity, _utc_date(ts))
@@ -466,6 +538,8 @@ def simulate_s2_backtest(
                 )
                 if cand.action == "OPEN_LONG":
                     sig = cand
+                else:
+                    reject_counts[_short_reject_label(cand.reason)] += 1
             if sig is None and run_2b:
                 base_24h = float(candles_15m[i - 96]["close"])
                 chg_24h = ((close - base_24h) / base_24h * 100.0) if base_24h > 0 else 0.0
@@ -482,9 +556,12 @@ def simulate_s2_backtest(
                     qvol_24h,
                     bar_idx=i,
                     atr_series=atr_series,
+                    min_quote_volume=cfg.s2_min_quote_volume,
                 )
                 if cand.action == "OPEN_SHORT":
                     sig = cand
+                else:
+                    reject_counts[_short_reject_label(cand.reason)] += 1
 
             if sig is not None:
                 side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
@@ -547,6 +624,25 @@ def simulate_s2_backtest(
         equity_curve.append({"time": _fmt_ts(ts), "equity": round(equity, 4)})
 
     final_equity = cash + _unrealized_pnl(pos, float(candles_15m[end_idx]["close"]))
+    start_t = _fmt_ts(int(candles_15m[start_idx]["ts"]))
+    end_t = _fmt_ts(int(candles_15m[end_idx]["ts"]))
+    bars = max(0, end_idx - start_idx + 1)
+    if trades:
+        note = (
+            f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 15m K线 · "
+            f"OI {len(oi_sorted)} 条 / 买卖比 {len(ratio_sorted)} 条 · 触发 {len(trades)} 笔成交"
+        )
+    elif len(oi_sorted) < 4 or len(ratio_sorted) < 3:
+        note = (
+            f"区间 {start_t} ~ {end_t} · 该合约缺少衍生品历史数据"
+            f"（OI {len(oi_sorted)} 条 / 买卖比 {len(ratio_sorted)} 条），无法触发策略二信号"
+        )
+    else:
+        top_reasons = "、".join(f"{k}({v}次)" for k, v in reject_counts.most_common(3))
+        note = (
+            f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 15m K线（OI {len(oi_sorted)} 条）未触发信号；"
+            f"主要过滤：{top_reasons}。策略二专注高波动异动币，可换波动更大的合约或拉长天数"
+        )
     return _finalize_summary(
         symbol=symbol,
         strategy=sub_strategy,
@@ -563,4 +659,7 @@ def simulate_s2_backtest(
         equity_curve=equity_curve,
         closed_pnls=closed_pnls,
         open_position=pos,
+        oi_points=len(oi_sorted),
+        ratio_points=len(ratio_sorted),
+        note=note,
     )
