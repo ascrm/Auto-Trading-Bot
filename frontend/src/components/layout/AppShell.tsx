@@ -3,7 +3,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { AlertTriangle, PauseCircle, RefreshCw, Search, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
-import { controlStrategy, fetchHealth, fetchTradingSnapshot } from "@/api/endpoints";
+import {
+  controlStrategy,
+  fetchHealth,
+  fetchTradingSnapshot,
+  fetchWatchlist,
+  saveWatchlist,
+} from "@/api/endpoints";
 import { CommandMenu } from "@/components/layout/CommandMenu";
 import { KillSwitchModal } from "@/components/layout/KillSwitchModal";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +20,7 @@ import { wsClient } from "@/services/wsClient";
 import { isUpstreamDegraded, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
+import { setWatchlistSyncHandler, useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { KLineInterval } from "@/types/market";
 
 const NAV_ITEMS = [
@@ -67,12 +74,38 @@ export function AppShell() {
   const latencyMs = useMarketStore((s) => s.latencyMs);
   const health = useMarketStore((s) => s.health);
   const setIntervalTf = useMarketStore((s) => s.setInterval);
-  const setWatchlist = useMarketStore((s) => s.setWatchlist);
   const setHealth = useMarketStore((s) => s.setHealth);
 
   const mode = useTradingStore((s) => s.mode);
   const halted = useTradingStore((s) => s.killSwitchState.systemHalted);
   const applySnapshot = useTradingStore((s) => s.applySnapshot);
+
+  // 注册自选与标签的串行化后端同步钩子，并在模式切换时水合对应数据源
+  useEffect(() => {
+    setWatchlistSyncHandler(async (items, tags) => {
+      try {
+        const res = await saveWatchlist(items, tags);
+        if (res.engineSynced === false && res.syncWarning) {
+          toast.warning(res.syncWarning);
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "保存自选列表失败");
+      }
+    });
+    return () => setWatchlistSyncHandler(null);
+  }, []);
+
+  useEffect(() => {
+    if (mockMode) {
+      useWatchlistStore.getState().loadMockCache();
+      return;
+    }
+    void fetchWatchlist()
+      .then((res) => {
+        useWatchlistStore.getState().hydrate(res.items, res.tags);
+      })
+      .catch(() => undefined);
+  }, [mockMode]);
 
   // 全局单例 WS 连接与断线重连快照对齐（切换路由不卸载）
   useEffect(() => {
@@ -80,7 +113,6 @@ export function AppShell() {
       void fetchTradingSnapshot()
         .then((snap) => {
           applySnapshot(snap);
-          if (snap.watchlist?.length) setWatchlist(snap.watchlist);
         })
         .catch(() => undefined);
       void fetchHealth()
@@ -120,7 +152,7 @@ export function AppShell() {
       offReconnected();
       window.clearInterval(healthTimer);
     };
-  }, [applySnapshot, queryClient, setHealth, setWatchlist]);
+  }, [applySnapshot, queryClient, setHealth]);
 
   // 全局快捷键：Ctrl/Cmd+K 命令面板 + 盘面页数字键 1-6 切换周期
   useEffect(() => {

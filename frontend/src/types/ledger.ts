@@ -1,4 +1,4 @@
-import type { MarketType, WatchlistItem } from "./market";
+import type { MarketType, WatchlistItem, WatchlistTag } from "./market";
 import type { TradingMode } from "./trading";
 
 export type RecordTab = "fills" | "closed_pnl" | "funding" | "transfers";
@@ -84,6 +84,7 @@ export interface BotConfigDTO {
   market: MarketType;
   timeframe: string;
   watchlist: WatchlistItem[];
+  watchlist_tags?: WatchlistTag[];
   paper_initial_usdt: number;
   leverage: number;
   risk_per_trade_pct: number;

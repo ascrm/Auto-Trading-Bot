@@ -1,4 +1,4 @@
-import type { MarketType, WatchlistItem } from "./market";
+import type { MarketType, WatchlistItem, WatchlistTag } from "./market";
 
 export type TradingMode = "PAPER" | "TESTNET" | "LIVE";
 
@@ -72,6 +72,7 @@ export interface TradingSnapshot {
   strategies: StrategyStatus[];
   killSwitchState: KillSwitchState;
   watchlist: WatchlistItem[];
+  watchlistTags?: WatchlistTag[];
   activeSymbol: string;
   activeMarket: MarketType;
   serverTs: number;

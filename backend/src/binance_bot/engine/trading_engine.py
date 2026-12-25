@@ -28,6 +28,8 @@ from binance_bot.config.settings import (
     load_config,
     save_config,
     to_binance_symbol,
+    validate_watchlist,
+    validate_watchlist_tags,
 )
 from binance_bot.core.risk import check_entry_risk, evaluate_drawdown_guards
 from binance_bot.core.strategy import (
@@ -317,6 +319,7 @@ class TradingEngine:
                 "haltReason": str(self.risk_state.get("halt_reason") or ""),
             },
             "watchlist": self.config.watchlist,
+            "watchlistTags": self.config.watchlist_tags,
             "activeSymbol": self.config.symbol,
             "activeMarket": self.config.market,
             "serverTs": now_ms,
@@ -1366,6 +1369,17 @@ class TradingEngine:
                         self.market_ws.update_watchlist(new_cfg.watchlist)
                     if p.get("webhookUrl") is not None:
                         self.notifier.update_webhook(str(p["webhookUrl"]))
+                dto = await self._publish_account_snapshot(force=True)
+                return BusReply(cmd.cmd_id, True, data=dto)
+
+            if act == "UPDATE_WATCHLIST":
+                new_tags = validate_watchlist_tags(p.get("tags"))
+                valid_tag_ids = {t["id"] for t in new_tags}
+                new_items = validate_watchlist(p.get("items"), valid_tag_ids=valid_tag_ids)
+                self.config.watchlist_tags = new_tags
+                self.config.watchlist = new_items
+                if self.market_ws is not None:
+                    self.market_ws.update_watchlist(new_items)
                 dto = await self._publish_account_snapshot(force=True)
                 return BusReply(cmd.cmd_id, True, data=dto)
 

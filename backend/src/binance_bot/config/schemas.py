@@ -57,6 +57,46 @@ class TickerData(CamelModel):
     ts: int
 
 
+TagColorLiteral = Literal["blue", "green", "yellow", "red", "purple", "cyan", "slate"]
+
+
+class WatchlistTagDTO(CamelModel):
+    id: str = ""
+    name: str
+    color: TagColorLiteral = "blue"
+    order: int = 0
+
+
+class WatchlistItemDTO(CamelModel):
+    symbol: str
+    market: Literal["spot", "futures"] = "futures"
+    label: str = ""
+    tagIds: list[str] = Field(default_factory=list)
+    addedAtTs: int = 0
+
+
+class WatchlistStateResponse(CamelModel):
+    items: list[WatchlistItemDTO] = Field(default_factory=list)
+    tags: list[WatchlistTagDTO] = Field(default_factory=list)
+    engineSynced: bool = True
+    syncWarning: str = ""
+
+
+class WatchlistStateUpdateRequest(CamelModel):
+    items: list[WatchlistItemDTO] = Field(default_factory=list)
+    tags: list[WatchlistTagDTO] = Field(default_factory=list)
+
+
+class MarketSymbolDTO(CamelModel):
+    symbol: str
+    baseAsset: str
+    quoteAsset: str = "USDT"
+    market: Literal["spot", "futures"]
+    lastPrice: float | None = None
+    changePct24h: float | None = None
+    quoteVolume24h: float | None = None
+
+
 class AccountBalance(CamelModel):
     walletBalance: float
     availableBalance: float
@@ -126,7 +166,8 @@ class TradingSnapshotDTO(CamelModel):
     openOrders: list[OrderDTO]
     strategies: list[StrategyStatusDTO]
     killSwitchState: KillSwitchStateDTO
-    watchlist: list[dict[str, str]] = Field(default_factory=list)
+    watchlist: list[WatchlistItemDTO] = Field(default_factory=list)
+    watchlistTags: list[WatchlistTagDTO] = Field(default_factory=list)
     activeSymbol: str = "BTC/USDT"
     activeMarket: str = "spot"
     serverTs: int = 0

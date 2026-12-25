@@ -36,10 +36,45 @@ export interface SignalMarker {
   reason: string;
 }
 
+export type TagColorKey =
+  | "blue"
+  | "green"
+  | "yellow"
+  | "red"
+  | "purple"
+  | "cyan"
+  | "slate";
+
+export interface WatchlistTag {
+  id: string;
+  name: string;
+  color: TagColorKey;
+  order: number;
+}
+
 export interface WatchlistItem {
   symbol: string;
   market: MarketType;
   label: string;
+  tagIds: string[];
+  addedAtTs: number;
+}
+
+export interface MarketSymbolItem {
+  symbol: string;
+  baseAsset: string;
+  quoteAsset: string;
+  market: MarketType;
+  lastPrice?: number | null;
+  changePct24h?: number | null;
+  quoteVolume24h?: number | null;
+}
+
+export interface WatchlistStateResponse {
+  items: WatchlistItem[];
+  tags: WatchlistTag[];
+  engineSynced?: boolean;
+  syncWarning?: string;
 }
 
 export type WsConnectionStatus = "CONNECTED" | "CONNECTING" | "STALE" | "DISCONNECTED";

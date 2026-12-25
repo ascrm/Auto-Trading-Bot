@@ -8,6 +8,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from redis.exceptions import RedisError
 
 from binance_bot.bus.base import (
@@ -19,7 +20,18 @@ from binance_bot.bus.base import (
 )
 from binance_bot.bus.memory_bus import InMemoryBus
 from binance_bot.bus.redis_bus import RedisBus
-from binance_bot.config.settings import BotConfig, EnvSettings
+from binance_bot.config.schemas import (
+    BacktestRunRequest,
+    WatchlistItemDTO,
+    WatchlistStateUpdateRequest,
+    WatchlistTagDTO,
+)
+from binance_bot.config.settings import (
+    BotConfig,
+    EnvSettings,
+    validate_watchlist,
+    validate_watchlist_tags,
+)
 from binance_bot.core.strategy import TradeSignal
 from binance_bot.data.repository import TradingRepository
 from binance_bot.engine import trading_engine as engine_mod
@@ -32,9 +44,11 @@ from binance_bot.execution.base import (
     round_tick,
 )
 from binance_bot.execution.binance_broker import LIVE_POS_META_KEY, BinanceBroker
+from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.execution.paper_broker import PaperBroker
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
-from binance_bot.gateway.rest_routes import get_health
+from binance_bot.gateway import rest_routes as rest_mod
+from binance_bot.gateway.rest_routes import ApiError, get_health, get_watchlist, run_backtest, update_watchlist
 
 
 def test_decimal_step_and_tick_rounding() -> None:
@@ -381,3 +395,175 @@ async def test_trading_engine_s2_concurrency_lock_and_scan_once_dto(tmp_path, mo
     finally:
         await bus.close()
         await repo.close()
+
+
+def test_watchlist_and_tags_validation_and_empty_allowed() -> None:
+    with pytest.raises(ValueError, match="重复"):
+        validate_watchlist_tags(
+            [
+                {"id": "t1", "name": "主流", "color": "blue", "order": 0},
+                {"id": "t2", "name": "主流", "color": "green", "order": 1},
+            ]
+        )
+
+    with pytest.raises(ValueError, match="1–12"):
+        validate_watchlist_tags([{"name": "超过十二个字符的标签名称啊", "color": "blue"}])
+
+    tags = validate_watchlist_tags(
+        [
+            {"id": "t_b", "name": "趋势", "color": "green", "order": 2},
+            {"id": "t_a", "name": "主流", "color": "blue", "order": 0},
+        ]
+    )
+    assert [t["id"] for t in tags] == ["t_a", "t_b"]
+    assert [t["order"] for t in tags] == [0, 1]
+
+    # 旧斜杠格式自动标准化为无斜杠，并自动剔除不存在的孤儿标签 ID
+    items = validate_watchlist(
+        [
+            {
+                "symbol": "BTC/USDT",
+                "market": "spot",
+                "label": "BTC",
+                "tagIds": ["t_a", "orphan_id", "t_a"],
+                "addedAtTs": 100,
+            }
+        ],
+        valid_tag_ids={"t_a"},
+    )
+    assert len(items) == 1
+    assert items[0]["symbol"] == "BTCUSDT"
+    assert items[0]["tagIds"] == ["t_a"]
+
+    # 显式传入空自选数组时必须保持为空，不得回填默认币
+    assert validate_watchlist([], fallback_symbol="BTC/USDT", fallback_market="spot") == []
+    cfg = BotConfig(watchlist=[], watchlist_tags=[])
+    assert cfg.watchlist == []
+    assert cfg.watchlist_tags == []
+
+
+async def test_watchlist_rest_and_engine_sync(tmp_path, monkeypatch) -> None:
+    cfg_path = tmp_path / "config.json"
+    state = {"cfg": BotConfig()}
+
+    async def _fake_load_cfg() -> BotConfig:
+        return state["cfg"]
+
+    def _fake_save_config(cfg: BotConfig) -> None:
+        state["cfg"] = cfg
+        cfg_path.write_text(cfg.model_dump_json(), encoding="utf-8")
+
+    monkeypatch.setattr(rest_mod, "_load_cfg", _fake_load_cfg)
+    monkeypatch.setattr(rest_mod, "save_config", _fake_save_config)
+
+    repo = TradingRepository(db_path=tmp_path / "wl_eng.db")
+    await repo.connect()
+    bus = InMemoryBus()
+    await bus.connect()
+    try:
+        engine = TradingEngine(
+            env=EnvSettings(run_mode="PAPER"),
+            bus=bus,
+            repository=repo,
+            config=BotConfig(),
+        )
+        engine.market_ws = MagicMock()
+        consumer = asyncio.create_task(engine.bus.consume_commands("wl-c1", engine._handle_command))
+
+        req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(bus=bus)))
+        body = WatchlistStateUpdateRequest(
+            tags=[WatchlistTagDTO(id="tag_core", name="主流核心", color="blue", order=0)],
+            items=[
+                WatchlistItemDTO(
+                    symbol="ETH/USDT",
+                    market="futures",
+                    label="ETH 永续",
+                    tagIds=["tag_core"],
+                    addedAtTs=1735000000000,
+                )
+            ],
+        )
+        saved = await update_watchlist(body, req)
+        assert saved["engineSynced"] is True
+        assert saved["items"][0]["symbol"] == "ETHUSDT"
+        assert saved["tags"][0]["id"] == "tag_core"
+        assert cfg_path.exists()
+
+        fetched = await get_watchlist()
+        assert fetched["items"][0]["symbol"] == "ETHUSDT"
+        assert fetched["tags"][0]["name"] == "主流核心"
+        assert engine.config.watchlist[0]["symbol"] == "ETHUSDT"
+        assert engine.config.watchlist_tags[0]["id"] == "tag_core"
+        engine.market_ws.update_watchlist.assert_called_once()
+
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await engine.rest.close()
+    finally:
+        await bus.close()
+        await repo.close()
+
+
+async def test_backtest_run_rejects_symbol_not_in_watchlist(monkeypatch) -> None:
+    cfg = BotConfig(
+        watchlist=[
+            {"symbol": "ETHUSDT", "market": "futures", "label": "ETH", "tagIds": [], "addedAtTs": 0}
+        ],
+        watchlist_tags=[],
+    )
+
+    async def _fake_load_cfg() -> BotConfig:
+        return cfg
+
+    monkeypatch.setattr(rest_mod, "_load_cfg", _fake_load_cfg)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(backtest_manager=AsyncMock())))
+
+    with pytest.raises(ApiError) as exc_info:
+        await run_backtest(
+            BacktestRunRequest(strategy="s1_donchian", symbol="PEPEUSDT", market="futures"),
+            req,
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == "SYMBOL_NOT_IN_WATCHLIST"
+
+    with pytest.raises(ApiError) as exc_info_mkt:
+        await run_backtest(
+            BacktestRunRequest(strategy="s1_donchian", symbol="ETHUSDT", market="spot"),
+            req,
+        )
+    assert exc_info_mkt.value.status_code == 400
+    assert exc_info_mkt.value.code == "SYMBOL_NOT_IN_WATCHLIST"
+
+
+async def test_fetch_market_symbols_merges_and_sorts_by_volume() -> None:
+    rest = BinanceRestClient(env=EnvSettings(run_mode="PAPER"))
+    rest._futures_meta = {
+        "ETHUSDT": {"baseAsset": "ETH", "quoteAsset": "USDT"},
+        "SOLUSDT": {"baseAsset": "SOL", "quoteAsset": "USDT"},
+    }
+    rest._spot_meta = {
+        "BTCUSDT": {"baseAsset": "BTC", "quoteAsset": "USDT"},
+    }
+    rest._spot_meta_updated_at = time.monotonic()
+    rest.fetch_exchange_info_rules = AsyncMock(return_value={})
+    rest.fetch_all_futures_tickers = AsyncMock(
+        return_value=[
+            {"symbol": "ETHUSDT", "last": 3300.0, "change_pct": 2.5, "quote_volume": 8_000_000_000.0},
+            {"symbol": "SOLUSDT", "last": 210.0, "change_pct": -1.2, "quote_volume": 3_000_000_000.0},
+            {"symbol": "DELISTEDUSDT", "last": 1.0, "change_pct": 0.0, "quote_volume": 99_000_000_000.0},
+        ]
+    )
+    rest.fetch_all_spot_tickers = AsyncMock(
+        return_value=[
+            {"symbol": "BTCUSDT", "last": 94000.0, "change_pct": 1.4, "quote_volume": 12_000_000_000.0},
+            {"symbol": "BTCUPUSDT", "last": 10.0, "change_pct": 5.0, "quote_volume": 500_000_000.0},
+        ]
+    )
+
+    symbols = await rest.fetch_market_symbols("all")
+    assert [(s["market"], s["symbol"]) for s in symbols] == [
+        ("spot", "BTCUSDT"),
+        ("futures", "ETHUSDT"),
+        ("futures", "SOLUSDT"),
+    ]
+    await rest.close()

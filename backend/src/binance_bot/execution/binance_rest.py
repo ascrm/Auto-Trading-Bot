@@ -52,6 +52,11 @@ class BinanceRestClient:
         self._session: aiohttp.ClientSession | None = None
         self._rules_cache: dict[str, SymbolRules] = {}
         self._rules_updated_at: float = 0.0
+        self._futures_meta: dict[str, dict[str, str]] = {}
+        self._spot_meta: dict[str, dict[str, str]] = {}
+        self._spot_meta_updated_at: float = 0.0
+        self._market_symbols_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._market_symbols_lock = asyncio.Lock()
         self._logger = get_logger("execution.rest")
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -117,10 +122,20 @@ class BinanceRestClient:
             return self._rules_cache
         data = await self._get_json(self.futures_base, "/fapi/v1/exchangeInfo", weight=1)
         rules_map: dict[str, SymbolRules] = {}
+        futures_meta: dict[str, dict[str, str]] = {}
         for item in data.get("symbols") or []:
             sym = str(item.get("symbol") or "").upper()
             if not sym:
                 continue
+            if (
+                str(item.get("status") or "").upper() == "TRADING"
+                and str(item.get("contractType") or "").upper() == "PERPETUAL"
+                and str(item.get("quoteAsset") or "").upper() == "USDT"
+            ):
+                futures_meta[sym] = {
+                    "baseAsset": str(item.get("baseAsset") or sym[:-4]).upper(),
+                    "quoteAsset": "USDT",
+                }
             tick = D("0.01")
             step = D("0.001")
             min_qty = D("0.001")
@@ -142,6 +157,8 @@ class BinanceRestClient:
                 min_qty=min_qty,
             )
         self._rules_cache = rules_map
+        if futures_meta:
+            self._futures_meta = futures_meta
         self._rules_updated_at = now
         return rules_map
 
@@ -253,6 +270,152 @@ class BinanceRestClient:
                 }
             )
         return result
+
+    async def fetch_all_spot_tickers(self) -> list[dict[str, Any]]:
+        """拉取全部 USDT 现货交易对 24h 行情。"""
+        rows = await self._get_json(SPOT_REST_BASE, "/api/v3/ticker/24hr", weight=40)
+        if not isinstance(rows, list):
+            return []
+        result: list[dict[str, Any]] = []
+        for raw in rows:
+            sym = str(raw.get("symbol") or "").upper()
+            last = _safe_float(raw.get("lastPrice"))
+            if not sym.endswith("USDT") or last <= 0:
+                continue
+            result.append(
+                {
+                    "symbol": sym,
+                    "last": last,
+                    "change_pct": _safe_float(raw.get("priceChangePercent")),
+                    "high": _safe_float(raw.get("highPrice")),
+                    "low": _safe_float(raw.get("lowPrice")),
+                    "quote_volume": _safe_float(raw.get("quoteVolume")),
+                }
+            )
+        return result
+
+    async def _ensure_spot_meta(self) -> dict[str, dict[str, str]]:
+        now = time.monotonic()
+        if self._spot_meta and (now - self._spot_meta_updated_at) < 86400.0:
+            return self._spot_meta
+        try:
+            data = await self._get_json(
+                SPOT_REST_BASE,
+                "/api/v3/exchangeInfo",
+                params={"symbolStatus": "TRADING"},
+                weight=20,
+            )
+            spot_meta: dict[str, dict[str, str]] = {}
+            for item in data.get("symbols") or []:
+                sym = str(item.get("symbol") or "").upper()
+                if not sym:
+                    continue
+                if str(item.get("quoteAsset") or "").upper() != "USDT":
+                    continue
+                if item.get("isSpotTradingAllowed") is False:
+                    continue
+                spot_meta[sym] = {
+                    "baseAsset": str(item.get("baseAsset") or sym[:-4]).upper(),
+                    "quoteAsset": "USDT",
+                }
+            if spot_meta:
+                self._spot_meta = spot_meta
+                self._spot_meta_updated_at = now
+        except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError) as exc:
+            self._logger.warning("fetch_spot_exchange_info_failed", error=str(exc))
+        return self._spot_meta
+
+    async def _build_market_symbol_rows(self, market: str) -> list[dict[str, Any]]:
+        if market == "futures":
+            await self.fetch_exchange_info_rules(force=False)
+            tickers = await self.fetch_all_futures_tickers()
+            meta = self._futures_meta
+            items: list[dict[str, Any]] = []
+            for tk in tickers:
+                sym = str(tk["symbol"]).upper()
+                last = float(tk.get("last") or 0.0)
+                if last <= 0:
+                    continue
+                if meta and sym not in meta:
+                    continue
+                base = meta[sym]["baseAsset"] if sym in meta else sym[:-4]
+                items.append(
+                    {
+                        "symbol": sym,
+                        "baseAsset": base,
+                        "quoteAsset": "USDT",
+                        "market": "futures",
+                        "lastPrice": last,
+                        "changePct24h": float(tk.get("change_pct") or 0.0),
+                        "quoteVolume24h": float(tk.get("quote_volume") or 0.0),
+                    }
+                )
+            return items
+
+        meta = await self._ensure_spot_meta()
+        tickers = await self.fetch_all_spot_tickers()
+        leveraged_suffixes = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
+        items = []
+        for tk in tickers:
+            sym = str(tk["symbol"]).upper()
+            last = float(tk.get("last") or 0.0)
+            if last <= 0:
+                continue
+            if meta:
+                if sym not in meta:
+                    continue
+                base = meta[sym]["baseAsset"]
+            else:
+                if sym.endswith(leveraged_suffixes):
+                    continue
+                base = sym[:-4]
+            items.append(
+                {
+                    "symbol": sym,
+                    "baseAsset": base,
+                    "quoteAsset": "USDT",
+                    "market": "spot",
+                    "lastPrice": last,
+                    "changePct24h": float(tk.get("change_pct") or 0.0),
+                    "quoteVolume24h": float(tk.get("quote_volume") or 0.0),
+                }
+            )
+        return items
+
+    async def fetch_market_symbols(self, market: str = "all") -> list[dict[str, Any]]:
+        """返回活跃永续与现货交易对目录及 24h 行情（5 分钟缓存，按成交额降序）。"""
+        req_mkt = str(market or "all").strip().lower()
+        targets = ("futures", "spot") if req_mkt == "all" else (normalize_market(req_mkt),)
+        ttl_sec = 300.0
+
+        async with self._market_symbols_lock:
+            now = time.monotonic()
+            missing: list[str] = []
+            for mkt in targets:
+                cached = self._market_symbols_cache.get(mkt)
+                if cached is None or (now - cached[0]) >= ttl_sec:
+                    missing.append(mkt)
+
+            if missing:
+                results = await asyncio.gather(
+                    *[self._build_market_symbol_rows(mkt) for mkt in missing],
+                    return_exceptions=True,
+                )
+                for mkt, res in zip(missing, results, strict=True):
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
+                    if isinstance(res, BaseException):
+                        self._logger.warning("fetch_market_symbols_failed", market=mkt, error=str(res))
+                        continue
+                    self._market_symbols_cache[mkt] = (now, res)
+
+            merged: list[dict[str, Any]] = []
+            for mkt in targets:
+                cached = self._market_symbols_cache.get(mkt)
+                if cached is not None:
+                    merged.extend(cached[1])
+            merged.sort(key=lambda r: float(r.get("quoteVolume24h") or 0.0), reverse=True)
+            return merged
 
     async def fetch_open_interest_hist(
         self,

@@ -2,19 +2,69 @@ import * as React from "react";
 import * as SliderPrimitive from "@radix-ui/react-slider";
 import { cn } from "@/utils/cn";
 
+const SLIDER_STOPS = [0, 25, 50, 75, 100];
+
+export interface SliderProps
+  extends React.ComponentPropsWithoutRef<typeof SliderPrimitive.Root> {
+  showStops?: boolean;
+  showTooltip?: boolean;
+}
+
 export const Slider = React.forwardRef<
   React.ComponentRef<typeof SliderPrimitive.Root>,
-  React.ComponentPropsWithoutRef<typeof SliderPrimitive.Root>
->(({ className, ...props }, ref) => (
-  <SliderPrimitive.Root
-    ref={ref}
-    className={cn("relative flex w-full touch-none select-none items-center", className)}
-    {...props}
-  >
-    <SliderPrimitive.Track className="relative h-1 w-full grow overflow-hidden rounded-full bg-hover">
-      <SliderPrimitive.Range className="absolute h-full bg-accent" />
-    </SliderPrimitive.Track>
-    <SliderPrimitive.Thumb className="block h-4 w-4 rounded-full border border-accent bg-ink shadow transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-50" />
-  </SliderPrimitive.Root>
-));
+  SliderProps
+>(({ className, showStops = true, showTooltip = true, value, defaultValue, min = 0, max = 100, ...props }, ref) => {
+  const [dragging, setDragging] = React.useState(false);
+  const currentVal = value?.[0] ?? defaultValue?.[0] ?? min;
+  const span = Math.max(1, max - min);
+  const currentPct = Math.min(100, Math.max(0, ((currentVal - min) / span) * 100));
+
+  return (
+    <SliderPrimitive.Root
+      ref={ref}
+      value={value}
+      defaultValue={defaultValue}
+      min={min}
+      max={max}
+      onPointerDown={() => setDragging(true)}
+      onPointerUp={() => setDragging(false)}
+      onPointerCancel={() => setDragging(false)}
+      className={cn("group relative flex w-full touch-none select-none items-center py-1.5", className)}
+      {...props}
+    >
+      <SliderPrimitive.Track className="relative h-1 w-full grow rounded-full bg-[#242C38]">
+        <SliderPrimitive.Range className="absolute h-full rounded-full bg-accent" />
+        {showStops
+          ? SLIDER_STOPS.map((stop) => {
+              const reached = currentPct >= stop;
+              return (
+                <span
+                  key={stop}
+                  style={{ left: `${stop}%` }}
+                  className={cn(
+                    "pointer-events-none absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full border transition-colors",
+                    reached
+                      ? "border-accent bg-accent"
+                      : "border-line-strong bg-panel"
+                  )}
+                />
+              );
+            })
+          : null}
+      </SliderPrimitive.Track>
+      <SliderPrimitive.Thumb className="relative block h-3.5 w-3.5 rounded-full border-2 border-ink bg-accent shadow-md transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/35 disabled:pointer-events-none disabled:opacity-50">
+        {showTooltip ? (
+          <span
+            className={cn(
+              "num pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 rounded border border-accent/60 bg-canvas px-1.5 py-0.5 text-[10px] leading-none text-ink shadow-lg transition-opacity",
+              dragging ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+            )}
+          >
+            {Math.round(currentPct)}%
+          </span>
+        ) : null}
+      </SliderPrimitive.Thumb>
+    </SliderPrimitive.Root>
+  );
+});
 Slider.displayName = "Slider";

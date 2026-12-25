@@ -10,7 +10,7 @@ import type { WsClientMessage, WsServerMessage } from "@/types/ws";
 class TradingWsClient {
   private ws: WebSocket | null = null;
   private mockEngine = new MockWsEngine();
-  private channels = new Set<string>();
+  private channelRefs = new Map<string, number>();
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private staleTimer: number | null = null;
@@ -71,9 +71,12 @@ class TradingWsClient {
   subscribe(channels: string[]): void {
     const fresh: string[] = [];
     for (const ch of channels) {
-      if (!ch || this.channels.has(ch)) continue;
-      this.channels.add(ch);
-      fresh.push(ch);
+      if (!ch) continue;
+      const prev = this.channelRefs.get(ch) ?? 0;
+      this.channelRefs.set(ch, prev + 1);
+      if (prev === 0) {
+        fresh.push(ch);
+      }
     }
     if (fresh.length > 0 && !this.isMock) {
       this.send({ type: "SUBSCRIBE", channels: fresh });
@@ -83,9 +86,14 @@ class TradingWsClient {
   unsubscribe(channels: string[]): void {
     const removed: string[] = [];
     for (const ch of channels) {
-      if (!this.channels.has(ch)) continue;
-      this.channels.delete(ch);
-      removed.push(ch);
+      const prev = this.channelRefs.get(ch) ?? 0;
+      if (prev <= 0) continue;
+      if (prev === 1) {
+        this.channelRefs.delete(ch);
+        removed.push(ch);
+      } else {
+        this.channelRefs.set(ch, prev - 1);
+      }
     }
     if (removed.length > 0 && !this.isMock) {
       this.send({ type: "UNSUBSCRIBE", channels: removed });
@@ -165,8 +173,8 @@ class TradingWsClient {
       useMarketStore.getState().setWsStatus("CONNECTED");
       this.lastMessageTs = Date.now();
 
-      if (this.channels.size > 0) {
-        this.send({ type: "SUBSCRIBE", channels: Array.from(this.channels) });
+      if (this.channelRefs.size > 0) {
+        this.send({ type: "SUBSCRIBE", channels: Array.from(this.channelRefs.keys()) });
       }
       this.startHeartbeat();
       if (shouldSync) {

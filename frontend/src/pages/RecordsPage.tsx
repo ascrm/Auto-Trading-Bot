@@ -8,7 +8,9 @@ import { fetchRecordsList, fetchRecordsSummary } from "@/api/endpoints";
 import { VirtualDataTable } from "@/components/tables/VirtualDataTable";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { DateRangePicker } from "@/components/ui/date-picker";
 import { Input } from "@/components/ui/input";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import {
   Select,
   SelectContent,
@@ -17,7 +19,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useMarketStore } from "@/stores/useMarketStore";
+import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type {
   ClosedPnlRecord,
   FillRecord,
@@ -72,7 +74,7 @@ const VALID_RANGES: RangePreset[] = ["today", "7d", "30d", "all", "custom"];
 const PAGE_SIZE = 500;
 
 export function RecordsPage() {
-  const watchlist = useMarketStore((s) => s.watchlist);
+  const watchlist = useWatchlistStore((s) => s.items);
   const [searchParams, setSearchParams] = useSearchParams();
 
   const rawTab = searchParams.get("tab") as RecordTab | null;
@@ -585,56 +587,40 @@ export function RecordsPage() {
       ) : null}
 
       {/* 多维筛选条 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 rounded border border-line bg-panel px-3 py-2">
-        <div className="flex items-center gap-1 rounded border border-line bg-canvas p-0.5">
-          {(
-            [
-              ["today", "今日"],
-              ["7d", "7D"],
-              ["30d", "30D"],
-              ["all", "全部"],
-              ["custom", "自定义"],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => patchParams({ range: key })}
-              className={cn(
-                "rounded px-2.5 py-1 text-xs font-medium transition-colors",
-                range === key
-                  ? "bg-accent text-white"
-                  : "text-muted hover:text-ink"
-              )}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-3 py-2">
+        <SegmentedControl<RangePreset>
+          size="sm"
+          aria-label="时间范围"
+          value={range}
+          onValueChange={(v) => patchParams({ range: v })}
+          options={[
+            { value: "today", label: "今日" },
+            { value: "7d", label: "7D" },
+            { value: "30d", label: "30D" },
+            { value: "all", label: "全部" },
+            { value: "custom", label: "自定义" },
+          ]}
+        />
 
         {range === "custom" ? (
-          <div className="flex items-center gap-1.5 text-xs text-muted">
-            <Input
-              type="date"
-              value={customStart}
-              onChange={(e) => patchParams({ start: e.target.value || null })}
-              className="num h-8 w-[142px]"
-            />
-            <span>至</span>
-            <Input
-              type="date"
-              value={customEnd}
-              onChange={(e) => patchParams({ end: e.target.value || null })}
-              className="num h-8 w-[142px]"
-            />
-          </div>
+          <DateRangePicker
+            size="sm"
+            value={{ start: customStart, end: customEnd }}
+            onChange={(next) =>
+              patchParams({
+                start: next.start || null,
+                end: next.end || null,
+              })
+            }
+            className="w-[248px]"
+          />
         ) : null}
 
         <Select
           value={symbol}
           onValueChange={(v) => patchParams({ symbol: v })}
         >
-          <SelectTrigger className="w-[136px]">
+          <SelectTrigger size="sm" className="w-[136px]">
             <SelectValue placeholder="交易对" />
           </SelectTrigger>
           <SelectContent>
@@ -648,7 +634,7 @@ export function RecordsPage() {
         </Select>
 
         <Select value={side} onValueChange={(v) => patchParams({ side: v })}>
-          <SelectTrigger className="w-[126px]">
+          <SelectTrigger size="sm" className="w-[126px]">
             <SelectValue placeholder="方向" />
           </SelectTrigger>
           <SelectContent>
@@ -668,7 +654,7 @@ export function RecordsPage() {
           value={strategy}
           onValueChange={(v) => patchParams({ strategy: v })}
         >
-          <SelectTrigger className="w-[178px]">
+          <SelectTrigger size="sm" className="w-[178px]">
             <SelectValue placeholder="策略来源" />
           </SelectTrigger>
           <SelectContent>
@@ -680,15 +666,16 @@ export function RecordsPage() {
           </SelectContent>
         </Select>
 
-        <div className="relative min-w-[180px] max-w-[360px] flex-1">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-          <Input
-            value={keyword}
-            onChange={(e) => patchParams({ q: e.target.value || null })}
-            placeholder="搜索单号 / 原因 / 备注"
-            className="pl-8"
-          />
-        </div>
+        <Input
+          size="sm"
+          prefix={<Search className="h-3.5 w-3.5" />}
+          clearable
+          onClear={() => patchParams({ q: null })}
+          value={keyword}
+          onChange={(e) => patchParams({ q: e.target.value || null })}
+          placeholder="搜索单号 / 原因 / 备注"
+          className="min-w-[180px] max-w-[360px] flex-1"
+        />
 
         <Button
           variant="outline"

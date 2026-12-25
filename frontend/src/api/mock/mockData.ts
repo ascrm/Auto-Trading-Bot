@@ -4,7 +4,16 @@ import type {
   BacktestResult,
   BacktestStrategyMeta,
 } from "@/types/backtest";
-import type { KLineBar, KLineInterval, SignalMarker, TickerData } from "@/types/market";
+import type {
+  KLineBar,
+  KLineInterval,
+  MarketSymbolItem,
+  MarketType,
+  SignalMarker,
+  TickerData,
+  WatchlistItem,
+  WatchlistTag,
+} from "@/types/market";
 import type {
   ClosedPnlRecord,
   FillRecord,
@@ -25,7 +34,114 @@ const BASE_PRICES: Record<string, number> = {
   ANTUSDT: 68.5,
   DOGEUSDT: 0.365,
   SUIUSDT: 4.12,
+  BNBUSDT: 692,
 };
+
+export const MOCK_WATCHLIST_TAGS: WatchlistTag[] = [
+  { id: "tag_core", name: "主流核心", color: "blue", order: 0 },
+  { id: "tag_trend", name: "趋势突破", color: "green", order: 1 },
+  { id: "tag_alert", name: "异动观察", color: "yellow", order: 2 },
+];
+
+export const MOCK_WATCHLIST_ITEMS: WatchlistItem[] = [
+  { symbol: "ETHUSDT", market: "futures", label: "ETH 永续", tagIds: ["tag_core", "tag_trend"], addedAtTs: 1735000100000 },
+  { symbol: "SOLUSDT", market: "futures", label: "SOL 永续", tagIds: ["tag_trend"], addedAtTs: 1735000200000 },
+  { symbol: "BTCUSDT", market: "futures", label: "BTC 永续", tagIds: ["tag_core"], addedAtTs: 1735000300000 },
+  { symbol: "BTCUSDT", market: "spot", label: "BTC 现货", tagIds: [], addedAtTs: 1735000400000 },
+  { symbol: "ANTUSDT", market: "futures", label: "Anthropic", tagIds: ["tag_alert"], addedAtTs: 1735000500000 },
+  { symbol: "BNBUSDT", market: "futures", label: "BNB 永续", tagIds: ["tag_core"], addedAtTs: 1735000600000 },
+  { symbol: "SUIUSDT", market: "futures", label: "SUI 永续", tagIds: ["tag_trend", "tag_alert"], addedAtTs: 1735000700000 },
+  { symbol: "DOGEUSDT", market: "futures", label: "DOGE 永续", tagIds: ["tag_trend"], addedAtTs: 1735000800000 },
+];
+
+const RAW_MARKET_SEEDS: Array<[string, number, number, number, boolean]> = [
+  // [base, price, changePct, futuresVolM, hasSpot]
+  ["BTC", 94200, 1.38, 14820, true],
+  ["ETH", 3320, 2.46, 9640, true],
+  ["SOL", 215, -1.14, 4820, true],
+  ["DOGE", 0.365, 5.21, 3150, true],
+  ["XRP", 2.28, -0.86, 2940, true],
+  ["BNB", 692, 0.92, 1880, true],
+  ["SUI", 4.12, 6.45, 1620, true],
+  ["1000PEPE", 0.0198, 8.74, 1540, false],
+  ["PEPE", 0.0000198, 8.42, 0, true],
+  ["ANT", 68.5, 4.82, 1280, false],
+  ["WIF", 2.34, -3.28, 1140, true],
+  ["AVAX", 41.2, 1.85, 980, true],
+  ["LINK", 24.6, 3.12, 920, true],
+  ["ADA", 0.942, -1.72, 860, true],
+  ["ENA", 1.08, 9.15, 810, true],
+  ["AAVE", 328.4, 2.94, 760, true],
+  ["UNI", 14.3, 0.56, 710, true],
+  ["APT", 10.65, -2.14, 680, true],
+  ["NEAR", 5.84, 1.44, 640, true],
+  ["ARB", 0.892, -0.95, 610, true],
+  ["OP", 2.18, 1.26, 580, true],
+  ["LTC", 108.5, 0.72, 540, true],
+  ["BCH", 482.0, -0.42, 510, true],
+  ["DOT", 7.64, -1.58, 490, true],
+  ["SHIB", 0.0000248, 3.41, 0, true],
+  ["1000SHIB", 0.0248, 3.55, 470, false],
+  ["TRX", 0.258, 0.45, 460, true],
+  ["TON", 5.92, -1.12, 440, true],
+  ["FIL", 5.68, 2.18, 420, true],
+  ["RENDER", 7.95, 4.32, 390, true],
+  ["TAO", 512.0, 3.85, 380, true],
+  ["FET", 1.62, 5.14, 360, true],
+  ["INJ", 26.4, -2.35, 350, true],
+  ["SEI", 0.512, 1.92, 340, true],
+  ["BONK", 0.0000342, 7.12, 0, true],
+  ["1000BONK", 0.0342, 7.25, 330, false],
+  ["FLOKI", 0.000212, 4.65, 0, true],
+  ["1000FLOKI", 0.212, 4.8, 310, false],
+  ["WLD", 2.68, -1.84, 300, true],
+  ["PENGU", 0.0345, 11.4, 290, true],
+  ["JUP", 0.96, 2.48, 275, true],
+  ["TIA", 5.42, -3.1, 260, true],
+  ["ONDO", 1.48, 3.68, 250, true],
+  ["PENDLE", 5.18, 1.72, 240, true],
+  ["RUNE", 5.34, -0.88, 225, true],
+  ["ATOM", 7.12, -1.24, 215, true],
+  ["GALA", 0.0398, 2.86, 205, true],
+  ["CRV", 0.915, 6.22, 195, true],
+  ["LDO", 1.88, -1.65, 185, true],
+  ["STX", 1.94, 0.94, 175, true],
+  ["IMX", 1.68, -2.42, 165, true],
+  ["DYDX", 1.74, 1.58, 155, true],
+  ["ORDI", 31.2, -3.45, 148, true],
+  ["SATS", 0.00000024, 4.12, 0, true],
+  ["1000SATS", 0.00024, 4.25, 142, false],
+];
+
+export const MOCK_MARKET_SYMBOLS: MarketSymbolItem[] = RAW_MARKET_SEEDS.flatMap(
+  ([base, price, changePct, volM, hasSpot]) => {
+    const out: MarketSymbolItem[] = [];
+    const symbol = `${base}USDT`;
+    if (volM > 0) {
+      out.push({
+        symbol,
+        baseAsset: base,
+        quoteAsset: "USDT",
+        market: "futures",
+        lastPrice: price,
+        changePct24h: changePct,
+        quoteVolume24h: volM * 1_000_000,
+      });
+    }
+    if (hasSpot) {
+      out.push({
+        symbol,
+        baseAsset: base,
+        quoteAsset: "USDT",
+        market: "spot",
+        lastPrice: price,
+        changePct24h: Number((changePct * 0.98).toFixed(2)),
+        quoteVolume24h: Math.round((volM > 0 ? volM * 0.36 : 280) * 1_000_000),
+      });
+    }
+    return out;
+  }
+).sort((a, b) => (b.quoteVolume24h ?? 0) - (a.quoteVolume24h ?? 0));
 
 export const INTERVAL_MS_MAP: Record<KLineInterval, number> = {
   "1m": 60_000,
@@ -134,22 +250,34 @@ export function generateMockTerminalMarkers(bars: KLineBar[]): SignalMarker[] {
   return out;
 }
 
-export function createMockTicker(symbol: string, lastPrice?: number): TickerData {
+export function createMockTicker(
+  symbol: string,
+  lastPrice?: number,
+  market: MarketType = "futures"
+): TickerData {
   const sym = symbol.replace("/", "").toUpperCase();
-  const base = lastPrice ?? BASE_PRICES[sym] ?? 100;
+  const seed =
+    MOCK_MARKET_SYMBOLS.find((m) => m.symbol === sym && m.market === market) ??
+    MOCK_MARKET_SYMBOLS.find((m) => m.symbol === sym);
+  const base = lastPrice ?? BASE_PRICES[sym] ?? seed?.lastPrice ?? 100;
+  const changePct =
+    seed?.changePct24h ?? (sym === "ETHUSDT" ? 2.46 : sym === "ANTUSDT" ? 4.82 : -1.14);
+  const volume = seed?.quoteVolume24h ?? (sym === "BTCUSDT" ? 1_820_000_000 : 642_000_000);
+  const digits = base >= 1000 ? 2 : base >= 1 ? 4 : 6;
   return {
     symbol: sym,
-    market: "futures",
+    market,
     last: base,
-    bid: Number(toDec(base).mul("0.9999").toFixed(base >= 1000 ? 2 : 4)),
-    ask: Number(toDec(base).mul("1.0001").toFixed(base >= 1000 ? 2 : 4)),
-    changePct: sym === "ETHUSDT" ? 2.46 : sym === "ANTUSDT" ? 4.82 : -1.14,
-    high: Number(toDec(base).mul("1.032").toFixed(base >= 1000 ? 2 : 4)),
-    low: Number(toDec(base).mul("0.974").toFixed(base >= 1000 ? 2 : 4)),
-    volume: sym === "BTCUSDT" ? 1_820_000_000 : 642_000_000,
-    markPrice: base,
-    fundingRate: sym === "ANTUSDT" ? -0.00018 : 0.00009,
-    nextFundingTs: Math.ceil(Date.now() / (8 * 3600_000)) * 8 * 3600_000,
+    bid: Number(toDec(base).mul("0.9999").toFixed(digits)),
+    ask: Number(toDec(base).mul("1.0001").toFixed(digits)),
+    changePct,
+    high: Number(toDec(base).mul("1.032").toFixed(digits)),
+    low: Number(toDec(base).mul("0.974").toFixed(digits)),
+    volume,
+    markPrice: market === "futures" ? base : null,
+    fundingRate: market === "futures" ? (sym === "ANTUSDT" ? -0.00018 : 0.00009) : null,
+    nextFundingTs:
+      market === "futures" ? Math.ceil(Date.now() / (8 * 3600_000)) * 8 * 3600_000 : null,
     ts: Date.now(),
   };
 }
@@ -254,12 +382,8 @@ export function createMockSnapshot(): TradingSnapshot {
       systemHalted: false,
       haltReason: "",
     },
-    watchlist: [
-      { symbol: "BTCUSDT", market: "futures", label: "BTC 永续" },
-      { symbol: "ETHUSDT", market: "futures", label: "ETH 永续" },
-      { symbol: "SOLUSDT", market: "futures", label: "SOL 永续" },
-      { symbol: "ANTUSDT", market: "futures", label: "Anthropic" },
-    ],
+    watchlist: MOCK_WATCHLIST_ITEMS,
+    watchlistTags: MOCK_WATCHLIST_TAGS,
     activeSymbol: "ETHUSDT",
     activeMarket: "futures",
     serverTs: now,
@@ -625,12 +749,8 @@ export function createMockSettings(): SettingsResponse {
       symbol: "ETHUSDT",
       market: "futures",
       timeframe: "1h",
-      watchlist: [
-        { symbol: "BTCUSDT", market: "futures", label: "BTC 永续" },
-        { symbol: "ETHUSDT", market: "futures", label: "ETH 永续" },
-        { symbol: "SOLUSDT", market: "futures", label: "SOL 永续" },
-        { symbol: "ANTUSDT", market: "futures", label: "Anthropic" },
-      ],
+      watchlist: MOCK_WATCHLIST_ITEMS,
+      watchlist_tags: MOCK_WATCHLIST_TAGS,
       paper_initial_usdt: 500,
       leverage: 3,
       risk_per_trade_pct: 2.0,

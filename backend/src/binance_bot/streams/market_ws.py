@@ -32,7 +32,7 @@ class BinanceMarketWS:
         *,
         proxy: str | None,
         use_testnet: bool,
-        watchlist: list[dict[str, str]],
+        watchlist: list[dict[str, Any]],
         on_trade: TradeCallback,
         on_ticker: TickerCallback,
         on_kline: KlineCallback,
@@ -118,7 +118,7 @@ class BinanceMarketWS:
             await self._session.close()
             self._session = None
 
-    def update_watchlist(self, watchlist: list[dict[str, str]]) -> None:
+    def update_watchlist(self, watchlist: list[dict[str, Any]]) -> None:
         self._watchlist = list(watchlist)
         for ev in self._reload_events.values():
             ev.set()

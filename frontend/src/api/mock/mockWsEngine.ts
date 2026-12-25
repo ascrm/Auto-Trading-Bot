@@ -3,6 +3,7 @@ import { eventBus } from "@/services/eventBus";
 import { tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
+import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { KLineBar, KLineInterval } from "@/types/market";
 import type { StrategyLogLevel } from "@/types/trading";
 import { calcRoePct, calcUnrealizedPnl, sumDecimals, toDec } from "@/utils/math";
@@ -25,14 +26,20 @@ export class MockWsEngine {
     const market = useMarketStore.getState();
     const trading = useTradingStore.getState();
     const snap = createMockSnapshot();
+    const wlStore = useWatchlistStore.getState();
+    wlStore.loadMockCache();
+    const wlItems = useWatchlistStore.getState().items;
     market.clearTickers();
-    market.setWatchlist(snap.watchlist);
-    trading.applySnapshot(snap);
+    trading.applySnapshot({
+      ...snap,
+      watchlist: wlItems,
+      watchlistTags: useWatchlistStore.getState().tags,
+    });
 
     const initialBatch: Record<string, ReturnType<typeof createMockTicker>> = {};
-    for (const item of snap.watchlist) {
+    for (const item of wlItems) {
       const sym = item.symbol.replace("/", "").toUpperCase();
-      initialBatch[tickerKey(item.market, sym)] = { ...createMockTicker(sym), market: item.market };
+      initialBatch[tickerKey(item.market, sym)] = createMockTicker(sym, undefined, item.market);
     }
     market.upsertTickers(initialBatch);
 
@@ -80,17 +87,21 @@ export class MockWsEngine {
 
     const batch: Record<string, ReturnType<typeof createMockTicker>> = {};
     const livePrices: Record<string, number> = {};
+    const wlItems = useWatchlistStore.getState().items;
 
-    for (const item of market.watchlist) {
+    for (const item of wlItems) {
       const sym = item.symbol.replace("/", "").toUpperCase();
       const key = tickerKey(item.market, sym);
-      const prev = market.tickers[key]?.last ?? this.getOrSeedBar(sym, market.interval).close;
+      const prev = market.tickers[key]?.last ?? createMockTicker(sym, undefined, item.market).last;
       const move = (Math.random() - 0.495) * prev * 0.0018;
-      const nextPx = Number(toDec(Math.max(0.01, prev + move)).toFixed(prev >= 1000 ? 2 : 4));
+      const digits = prev >= 1000 ? 2 : prev >= 1 ? 4 : 6;
+      const nextPx = Number(toDec(Math.max(0.000001, prev + move)).toFixed(digits));
       livePrices[sym] = nextPx;
-      batch[key] = { ...createMockTicker(sym, nextPx), market: item.market };
+      batch[key] = createMockTicker(sym, nextPx, item.market);
     }
-    market.upsertTickers(batch);
+    if (Object.keys(batch).length > 0) {
+      market.upsertTickers(batch);
+    }
 
     // 高频 K 线 Tick 经 eventBus 直通图表，不触发 React State 重渲染
     const activeSym = market.activeSymbol;
@@ -145,7 +156,8 @@ export class MockWsEngine {
         openOrders: trading.openOrders,
         strategies: trading.strategies,
         killSwitchState: trading.killSwitchState,
-        watchlist: market.watchlist,
+        watchlist: wlItems,
+        watchlistTags: useWatchlistStore.getState().tags,
         activeSymbol: activeSym,
         activeMarket: market.activeMarket,
         serverTs: now,

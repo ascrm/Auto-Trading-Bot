@@ -17,6 +17,7 @@ from binance_bot.config.schemas import (
     ClosePositionRequest,
     HealthResponse,
     KLineBar,
+    MarketSymbolDTO,
     PlaceOrderRequest,
     RecordsListResponse,
     RecordsSummaryDTO,
@@ -26,6 +27,8 @@ from binance_bot.config.schemas import (
     TestConnectionResponse,
     TradingSnapshotDTO,
     UpdateProtectionRequest,
+    WatchlistStateResponse,
+    WatchlistStateUpdateRequest,
 )
 from binance_bot.config.settings import (
     is_masked_secret,
@@ -36,6 +39,8 @@ from binance_bot.config.settings import (
     to_binance_symbol,
     update_env_file,
     validate_config,
+    validate_watchlist,
+    validate_watchlist_tags,
 )
 from binance_bot.data.market_store import TIMEFRAME_MS
 from binance_bot.engine.notifier import AlertNotifier
@@ -119,6 +124,71 @@ async def get_klines(
         raise ApiError(502, "MARKET_FETCH_FAILED", f"拉取 K 线失败: {exc}") from exc
 
 
+@router.get("/market/symbols", response_model=list[MarketSymbolDTO])
+async def get_market_symbols(
+    request: Request,
+    market: Literal["all", "futures", "spot"] = Query("all"),
+) -> list[dict[str, Any]]:
+    st = _state(request)
+    try:
+        return await st.rest.fetch_market_symbols(market)
+    except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
+        raise ApiError(502, "MARKET_SYMBOLS_FAILED", f"拉取市场交易对失败: {exc}") from exc
+
+
+@router.get("/watchlist", response_model=WatchlistStateResponse)
+async def get_watchlist() -> dict[str, Any]:
+    cfg = await _load_cfg()
+    return {
+        "items": cfg.watchlist,
+        "tags": cfg.watchlist_tags,
+        "engineSynced": True,
+        "syncWarning": "",
+    }
+
+
+@router.put("/watchlist", response_model=WatchlistStateResponse)
+async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) -> dict[str, Any]:
+    try:
+        new_tags = validate_watchlist_tags([t.model_dump() for t in body.tags])
+        valid_tag_ids = {t["id"] for t in new_tags}
+        new_items = validate_watchlist(
+            [item.model_dump() for item in body.items], valid_tag_ids=valid_tag_ids
+        )
+        current_cfg = await _load_cfg()
+        merged = current_cfg.model_dump(mode="json")
+        merged["watchlist_tags"] = new_tags
+        merged["watchlist"] = new_items
+        new_cfg = validate_config(merged)
+    except (ValueError, TypeError) as exc:
+        raise ApiError(400, "INVALID_WATCHLIST", str(exc)) from exc
+
+    await asyncio.to_thread(save_config, new_cfg)
+
+    engine_synced = True
+    sync_warning = ""
+    try:
+        reply = await _state(request).bus.send_command(
+            "UPDATE_WATCHLIST",
+            {"items": new_cfg.watchlist, "tags": new_cfg.watchlist_tags},
+            timeout=6.0,
+        )
+        if not reply.ok:
+            engine_synced = False
+            sync_warning = f"自选已保存，但引擎拒绝热更新：{reply.error_message}"
+    except (TimeoutError, OSError, RuntimeError) as exc:
+        engine_synced = False
+        sync_warning = f"自选已保存，但未实时同步至交易引擎：{exc}"
+        _logger.warning("update_watchlist_sync_failed", error=str(exc))
+
+    return {
+        "items": new_cfg.watchlist,
+        "tags": new_cfg.watchlist_tags,
+        "engineSynced": engine_synced,
+        "syncWarning": sync_warning,
+    }
+
+
 @router.get("/trading/snapshot", response_model=TradingSnapshotDTO)
 async def get_trading_snapshot(request: Request) -> dict[str, Any]:
     st = _state(request)
@@ -150,6 +220,7 @@ async def get_trading_snapshot(request: Request) -> dict[str, Any]:
             "haltReason": "引擎尚未就绪或未连接",
         },
         "watchlist": cfg.watchlist,
+        "watchlistTags": cfg.watchlist_tags,
         "activeSymbol": cfg.symbol,
         "activeMarket": cfg.market,
         "serverTs": int(time.time() * 1000),
@@ -246,6 +317,19 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
 async def run_backtest(body: BacktestRunRequest, request: Request) -> dict[str, Any]:
     st = _state(request)
     cfg = await _load_cfg()
+    effective_market = "futures" if body.strategy == "s2_oi_funding" else body.market
+    norm_sym = to_binance_symbol(body.symbol)
+    allowed_pairs = {
+        (to_binance_symbol(w["symbol"]), str(w.get("market") or "futures").lower())
+        for w in cfg.watchlist
+    }
+    if (norm_sym, effective_market) not in allowed_pairs:
+        mkt_label = "永续" if effective_market == "futures" else "现货"
+        raise ApiError(
+            400,
+            "SYMBOL_NOT_IN_WATCHLIST",
+            f"{norm_sym} ({mkt_label}) 不在自选列表中，请先将其加入自选",
+        )
     try:
         return await st.backtest_manager.run(body.model_dump(), cfg)
     except ValueError as exc:

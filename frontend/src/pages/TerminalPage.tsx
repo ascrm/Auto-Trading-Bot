@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQuery } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
-import { AlertTriangle, Pause, Play, RefreshCw, ShieldAlert, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { AlertTriangle, Pause, Play, RefreshCw, ShieldAlert, SlidersHorizontal, Star, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { z } from "zod";
 import {
@@ -18,6 +19,9 @@ import {
 } from "@/api/endpoints";
 import { generateMockTerminalMarkers } from "@/api/mock/mockData";
 import { KLineChart, type ChartPriceLine, type KLineIndicatorsState } from "@/components/charts/KLineChart";
+import { TagAssignPopover, type TagAssignTarget } from "@/components/market/TagAssignPopover";
+import { TagManagerDialog } from "@/components/market/TagManagerDialog";
+import { TerminalWatchlistSidebar } from "@/components/market/TerminalWatchlistSidebar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,13 +31,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { FormField } from "@/components/ui/form-field";
+import { NumberInput } from "@/components/ui/number-input";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Slider } from "@/components/ui/slider";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { wsClient } from "@/services/wsClient";
 import { isUpstreamDegraded, tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
+import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { KLineBar, KLineInterval, MarketType } from "@/types/market";
 import type { Order, Position, StrategyLogItem, StrategyLogLevel } from "@/types/trading";
 import {
@@ -95,17 +102,60 @@ function TickerHeaderBar({
   fallbackPrice,
   isFetching,
   onRefresh,
+  onOpenWatchlistSearch,
+  onOpenTagAssign,
 }: {
   fallbackPrice: number;
   isFetching: boolean;
   onRefresh: () => void;
+  onOpenWatchlistSearch: () => void;
+  onOpenTagAssign: (target: TagAssignTarget) => void;
 }) {
   const activeSymbol = useMarketStore((s) => s.activeSymbol);
   const activeMarket = useMarketStore((s) => s.activeMarket);
   const ticker = useMarketStore((s) => s.tickers[tickerKey(s.activeMarket, s.activeSymbol)]);
+  const watchlistItems = useWatchlistStore((s) => s.items);
+  const toggleFavorite = useWatchlistStore((s) => s.toggleFavorite);
+  const restoreFavorite = useWatchlistStore((s) => s.restoreFavorite);
   const [countdown, setCountdown] = useState("--");
   const [flashClass, setFlashClass] = useState("");
   const prevPriceRef = useRef<number | null>(null);
+
+  const favItem = useMemo(
+    () => watchlistItems.find((i) => i.symbol === activeSymbol && i.market === activeMarket) ?? null,
+    [watchlistItems, activeSymbol, activeMarket]
+  );
+
+  const handleToggleFav = (anchorEl: HTMLElement | null) => {
+    const res = toggleFavorite({
+      symbol: activeSymbol,
+      market: activeMarket,
+      label: `${activeSymbol.replace(/USDT$/, "")} ${activeMarket === "futures" ? "永续" : "现货"}`,
+    });
+    if (res.added) {
+      toast.success(`已加入自选：${res.item.symbol}`, {
+        action: {
+          label: "打标签",
+          onClick: () =>
+            onOpenTagAssign({
+              symbol: res.item.symbol,
+              market: res.item.market,
+              label: res.item.label,
+              anchorEl,
+            }),
+        },
+      });
+    } else if (res.removedItem) {
+      const removed = res.removedItem;
+      toast(`已移出自选：${removed.symbol}`, {
+        duration: 4000,
+        action: {
+          label: "撤销",
+          onClick: () => restoreFavorite(removed),
+        },
+      });
+    }
+  };
 
   useEffect(() => {
     const chs = [`ticker:${activeMarket}:${activeSymbol}`];
@@ -138,13 +188,32 @@ function TickerHeaderBar({
   const lastPrice = ticker?.last ?? fallbackPrice;
 
   return (
-    <div className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-line bg-panel px-4">
-      <div className="flex items-center gap-4 min-w-0 overflow-x-auto">
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="text-base font-semibold font-mono">{activeSymbol}</span>
-          <Badge variant={activeMarket === "futures" ? "accent" : "muted"}>
-            {activeMarket === "futures" ? "永续" : "现货"}
-          </Badge>
+    <div className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-line bg-panel px-3">
+      <div className="flex items-center gap-3 min-w-0 overflow-x-auto">
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            aria-label={favItem ? "移出自选" : "加入自选"}
+            title={favItem ? "移出自选" : "加入自选"}
+            onClick={(e) => handleToggleFav(e.currentTarget)}
+            className={`flex h-7 w-7 items-center justify-center rounded transition-colors hover:bg-hover ${
+              favItem ? "text-[#F0B90B]" : "text-muted hover:text-[#F0B90B]"
+            }`}
+          >
+            <Star className={`h-4 w-4 ${favItem ? "fill-current" : ""}`} />
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenWatchlistSearch}
+            title="展开左侧自选栏并搜索币种"
+            className="flex items-center gap-2 rounded px-1.5 py-1 transition-colors hover:bg-hover"
+          >
+            <span className="text-base font-semibold font-mono">{activeSymbol}</span>
+            <Badge variant={activeMarket === "futures" ? "accent" : "muted"}>
+              {activeMarket === "futures" ? "永续" : "现货"}
+            </Badge>
+          </button>
         </div>
         <span className={`rounded px-1.5 py-0.5 text-lg font-bold num ${pnlColorClass(ticker?.changePct)} ${flashClass}`}>
           {formatPrice(lastPrice)}
@@ -268,22 +337,14 @@ function TerminalChartSection({
   return (
     <div className="flex h-full flex-col min-h-0 bg-canvas">
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line bg-panel/60 px-3 overflow-x-auto">
-        <div className="flex items-center gap-1 shrink-0">
-          {INTERVALS.map((iv) => (
-            <button
-              key={iv}
-              type="button"
-              onClick={() => setIntervalTf(iv)}
-              className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
-                interval === iv
-                  ? "bg-accent/20 text-[#6694ff] font-semibold"
-                  : "text-muted hover:bg-hover hover:text-ink"
-              }`}
-            >
-              {iv}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl<KLineInterval>
+          size="xs"
+          aria-label="K线周期"
+          value={interval}
+          onValueChange={setIntervalTf}
+          className="shrink-0"
+          options={INTERVALS.map((iv) => ({ value: iv, label: <span className="font-mono">{iv}</span> }))}
+        />
         <div className="flex items-center gap-1 shrink-0">
           {([
             ["ma", "MA"],
@@ -877,8 +938,6 @@ function OrderEntryCard({
     await executeOrder(values);
   });
 
-  const submitDisabled = isSpot || isLocked || submitting;
-
   return (
     <>
       <form onSubmit={onSubmitOrder} noValidate className="rounded border border-line bg-canvas p-2.5 space-y-2">
@@ -893,48 +952,33 @@ function OrderEntryCard({
           </div>
         ) : null}
 
-        <div className="grid grid-cols-2 gap-1 rounded bg-panel p-0.5">
-          <button
-            type="button"
-            onClick={() => form.setValue("side", "LONG")}
-            className={`rounded py-1.5 text-sm font-semibold transition-colors ${
-              watchSide === "LONG" ? "bg-up text-[#061812]" : "text-muted hover:text-ink"
-            }`}
-          >
-            做多 / 买入
-          </button>
-          <button
-            type="button"
-            onClick={() => form.setValue("side", "SHORT")}
-            className={`rounded py-1.5 text-sm font-semibold transition-colors ${
-              watchSide === "SHORT" ? "bg-down text-white" : "text-muted hover:text-ink"
-            }`}
-          >
-            做空 / 卖出
-          </button>
-        </div>
+        <SegmentedControl<"LONG" | "SHORT">
+          fullWidth
+          size="md"
+          aria-label="交易方向"
+          value={watchSide}
+          onValueChange={(v) => form.setValue("side", v)}
+          options={[
+            { value: "LONG", label: "做多 / 买入", tone: "buy" },
+            { value: "SHORT", label: "做空 / 卖出", tone: "sell" },
+          ]}
+        />
 
-        <div className="flex gap-1.5 text-xs">
-          {(["MARKET", "LIMIT"] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => form.setValue("type", t)}
-              className={`h-7 rounded border px-2.5 font-medium transition-colors ${
-                watchType === t
-                  ? "border-accent bg-accent/15 text-ink"
-                  : "border-line bg-panel text-muted hover:text-ink"
-              }`}
-            >
-              {t === "MARKET" ? "市价单" : "限价单"}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl<"MARKET" | "LIMIT">
+          size="sm"
+          aria-label="委托类型"
+          value={watchType}
+          onValueChange={(v) => form.setValue("type", v)}
+          options={[
+            { value: "MARKET", label: "市价单" },
+            { value: "LIMIT", label: "限价单" },
+          ]}
+        />
 
         {watchType === "LIMIT" ? (
-          <div className="space-y-0.5">
-            <div className="flex justify-between text-xs text-muted">
-              <span>委托价格</span>
+          <FormField
+            label="委托价格"
+            extra={
               <button
                 type="button"
                 className="text-[#6694ff] hover:underline"
@@ -942,40 +986,40 @@ function OrderEntryCard({
               >
                 填入最新价
               </button>
-            </div>
-            <Input
-              {...form.register("price")}
-              placeholder="USDT"
-              aria-invalid={Boolean(form.formState.errors.price)}
-              className={`num h-8 ${form.formState.errors.price ? "border-down" : ""}`}
+            }
+            error={form.formState.errors.price?.message}
+          >
+            <NumberInput
+              size="sm"
+              unit="USDT"
+              placeholder="0.00"
+              value={watchPrice ?? ""}
+              onValueChange={(v) => form.setValue("price", v, { shouldValidate: true })}
+              invalid={Boolean(form.formState.errors.price)}
             />
-            <p className="min-h-[16px] text-xs text-down">
-              {form.formState.errors.price?.message ?? ""}
-            </p>
-          </div>
+          </FormField>
         ) : null}
 
-        <div className="space-y-0.5">
-          <div className="flex justify-between text-xs text-muted">
-            <span>下单数量</span>
-            <span className="num">比例 {sizePct}%</span>
-          </div>
-          <Input
-            {...form.register("quantity")}
-            placeholder="0.00"
-            aria-invalid={Boolean(form.formState.errors.quantity)}
-            className={`num h-8 ${form.formState.errors.quantity ? "border-down" : ""}`}
-          />
-          <p className="min-h-[16px] text-xs text-down">
-            {form.formState.errors.quantity?.message ?? ""}
-          </p>
+        <div className="space-y-1">
+          <FormField
+            label="下单数量"
+            extra={<span className="num">比例 {sizePct}%</span>}
+            error={form.formState.errors.quantity?.message}
+          >
+            <NumberInput
+              size="sm"
+              placeholder="0.00"
+              value={watchQty}
+              onValueChange={(v) => form.setValue("quantity", v, { shouldValidate: true })}
+              invalid={Boolean(form.formState.errors.quantity)}
+            />
+          </FormField>
           <Slider
             value={[sizePct]}
             min={0}
             max={100}
             step={5}
             onValueChange={([v]) => applyPctSize(v)}
-            className="py-1"
           />
           <div className="grid grid-cols-5 gap-1">
             {[10, 25, 50, 75, 100].map((p) => (
@@ -983,7 +1027,11 @@ function OrderEntryCard({
                 key={p}
                 type="button"
                 onClick={() => applyPctSize(p)}
-                className="rounded border border-line bg-panel py-1 text-xs font-mono text-muted hover:border-accent hover:text-ink"
+                className={`num rounded-md border py-1 text-xs transition-colors ${
+                  sizePct === p
+                    ? "border-accent/60 bg-accent/15 text-ink"
+                    : "border-line bg-control text-muted hover:border-line-strong hover:text-ink"
+                }`}
               >
                 {p}%
               </button>
@@ -992,14 +1040,24 @@ function OrderEntryCard({
         </div>
 
         <div className="grid grid-cols-2 gap-2">
-          <div className="space-y-0.5">
-            <span className="text-xs text-muted">止盈 TP（可选）</span>
-            <Input {...form.register("tpPrice")} placeholder="USDT" className="num h-8" />
-          </div>
-          <div className="space-y-0.5">
-            <span className="text-xs text-muted">止损 SL（可选）</span>
-            <Input {...form.register("slPrice")} placeholder="USDT" className="num h-8" />
-          </div>
+          <FormField label="止盈 TP（可选）">
+            <NumberInput
+              size="sm"
+              unit="USDT"
+              placeholder="可选"
+              value={watchTp ?? ""}
+              onValueChange={(v) => form.setValue("tpPrice", v)}
+            />
+          </FormField>
+          <FormField label="止损 SL（可选）">
+            <NumberInput
+              size="sm"
+              unit="USDT"
+              placeholder="可选"
+              value={watchSl ?? ""}
+              onValueChange={(v) => form.setValue("slPrice", v)}
+            />
+          </FormField>
         </div>
 
         <div className="space-y-1 border-t border-line pt-1.5 text-xs">
@@ -1021,7 +1079,8 @@ function OrderEntryCard({
           type="submit"
           variant={isSpot || isLocked ? "secondary" : watchSide === "LONG" ? "buy" : "sell"}
           className={`w-full ${isSpot || isLocked ? "border-warn/40 bg-warn/10 text-warn opacity-100" : ""}`}
-          disabled={submitDisabled}
+          disabled={isSpot || isLocked}
+          loading={submitting}
         >
           {isSpot
             ? "现货暂不支持下单"
@@ -1082,6 +1141,7 @@ function OrderEntryCard({
 }
 
 export function TerminalPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const activeSymbol = useMarketStore((s) => s.activeSymbol);
   const activeMarket = useMarketStore((s) => s.activeMarket);
   const interval = useMarketStore((s) => s.interval);
@@ -1089,7 +1149,13 @@ export function TerminalPage() {
   const health = useMarketStore((s) => s.health);
   const mockMode = useSystemStore((s) => s.mockMode);
   const localFatFinger = useSystemStore((s) => s.fatFingerUsd);
+  const sidebarCollapsed = useSystemStore((s) => s.watchlistSidebarCollapsed);
+  const setSidebarCollapsed = useSystemStore((s) => s.setWatchlistSidebarCollapsed);
   const openOrdersCount = useTradingStore((s) => s.openOrders.length);
+
+  const [focusSearchToken, setFocusSearchToken] = useState(0);
+  const [tagManagerOpen, setTagManagerOpen] = useState(false);
+  const [tagAssignTarget, setTagAssignTarget] = useState<TagAssignTarget | null>(null);
 
   const [confirmAction, setConfirmAction] = useState<PendingConfirm | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -1098,6 +1164,30 @@ export function TerminalPage() {
   const [editSl, setEditSl] = useState("");
   const [editTp, setEditTp] = useState("");
   const [editBusy, setEditBusy] = useState(false);
+
+  // 响应从回测页空态跳转过来的 ?watchlist=open&focus=search
+  useEffect(() => {
+    const wlParam = searchParams.get("watchlist");
+    const focusParam = searchParams.get("focus");
+    if (wlParam !== "open" && focusParam !== "search") return;
+    setSidebarCollapsed(false);
+    if (focusParam === "search") {
+      setFocusSearchToken((t) => t + 1);
+    }
+    const next = new URLSearchParams(searchParams);
+    next.delete("watchlist");
+    next.delete("focus");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams, setSidebarCollapsed]);
+
+  const handleOpenWatchlistSearch = useCallback(() => {
+    setSidebarCollapsed(false);
+    setFocusSearchToken((t) => t + 1);
+  }, [setSidebarCollapsed]);
+
+  const handleOpenTagAssign = useCallback((target: TagAssignTarget) => {
+    setTagAssignTarget(target);
+  }, []);
 
   const isLocked = isUpstreamDegraded(wsStatus, health, mockMode);
 
@@ -1202,47 +1292,106 @@ export function TerminalPage() {
         fallbackPrice={fallbackPrice}
         isFetching={isFetching}
         onRefresh={() => void refetch()}
+        onOpenWatchlistSearch={handleOpenWatchlistSearch}
+        onOpenTagAssign={handleOpenTagAssign}
       />
 
-      <PanelGroup direction="horizontal" autoSaveId="quant-terminal-h" className="flex-1 min-h-0">
-        <Panel defaultSize={72} minSize={48} className="min-w-0">
-          <PanelGroup direction="vertical" autoSaveId="quant-terminal-v" className="h-full">
-            <Panel defaultSize={68} minSize={40} className="min-h-0">
-              <TerminalChartSection
-                activeSymbol={activeSymbol}
-                activeMarket={activeMarket}
-                bars={bars}
-              />
-            </Panel>
-
-            <PanelResizeHandle className="h-1 bg-line hover:bg-accent transition-colors cursor-row-resize" />
-
-            <Panel defaultSize={32} minSize={18} className="min-h-0">
-              <AccountLedgerPanel
-                isLocked={isLocked}
-                onConfirmAction={setConfirmAction}
-                onEditProtection={handleOpenEditProtection}
-              />
-            </Panel>
-          </PanelGroup>
-        </Panel>
-
-        <PanelResizeHandle className="w-1 bg-line hover:bg-accent transition-colors cursor-col-resize" />
-
-        <Panel defaultSize={28} minSize={22} maxSize={40} className="flex flex-col gap-2 overflow-y-auto bg-panel p-2.5">
-          <AccountSummaryCard maxDrawdownPct={maxDrawdownPct} />
-          <StrategyControlCard isLocked={isLocked} />
-          <OrderEntryCard
-            activeSymbol={activeSymbol}
-            activeMarket={activeMarket}
-            fallbackPrice={fallbackPrice}
-            leverage={leverage}
-            feeRate={feeRate}
-            fatFingerUsd={fatFingerUsd}
-            isLocked={isLocked}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {sidebarCollapsed ? (
+          <TerminalWatchlistSidebar
+            collapsed={true}
+            onCollapsedChange={setSidebarCollapsed}
+            focusSearchToken={focusSearchToken}
+            onOpenTagManager={() => setTagManagerOpen(true)}
+            onOpenTagAssign={handleOpenTagAssign}
           />
-        </Panel>
-      </PanelGroup>
+        ) : null}
+
+        <PanelGroup direction="horizontal" autoSaveId="quant-terminal-h-v2" className="flex-1 min-w-0 min-h-0">
+          {!sidebarCollapsed ? (
+            <>
+              <Panel
+                id="watchlist"
+                order={1}
+                defaultSize={18}
+                minSize={14}
+                maxSize={34}
+                className="min-w-0"
+              >
+                <TerminalWatchlistSidebar
+                  collapsed={false}
+                  onCollapsedChange={setSidebarCollapsed}
+                  focusSearchToken={focusSearchToken}
+                  onOpenTagManager={() => setTagManagerOpen(true)}
+                  onOpenTagAssign={handleOpenTagAssign}
+                />
+              </Panel>
+              <PanelResizeHandle className="w-1 bg-line hover:bg-accent transition-colors cursor-col-resize" />
+            </>
+          ) : null}
+
+          <Panel
+            id="center"
+            order={2}
+            defaultSize={sidebarCollapsed ? 72 : 56}
+            minSize={38}
+            className="min-w-0"
+          >
+            <PanelGroup direction="vertical" autoSaveId="quant-terminal-v" className="h-full">
+              <Panel defaultSize={68} minSize={40} className="min-h-0">
+                <TerminalChartSection
+                  activeSymbol={activeSymbol}
+                  activeMarket={activeMarket}
+                  bars={bars}
+                />
+              </Panel>
+
+              <PanelResizeHandle className="h-1 bg-line hover:bg-accent transition-colors cursor-row-resize" />
+
+              <Panel defaultSize={32} minSize={18} className="min-h-0">
+                <AccountLedgerPanel
+                  isLocked={isLocked}
+                  onConfirmAction={setConfirmAction}
+                  onEditProtection={handleOpenEditProtection}
+                />
+              </Panel>
+            </PanelGroup>
+          </Panel>
+
+          <PanelResizeHandle className="w-1 bg-line hover:bg-accent transition-colors cursor-col-resize" />
+
+          <Panel
+            id="right"
+            order={3}
+            defaultSize={sidebarCollapsed ? 28 : 26}
+            minSize={20}
+            maxSize={40}
+            className="flex flex-col gap-2 overflow-y-auto bg-panel p-2.5"
+          >
+            <AccountSummaryCard maxDrawdownPct={maxDrawdownPct} />
+            <StrategyControlCard isLocked={isLocked} />
+            <OrderEntryCard
+              activeSymbol={activeSymbol}
+              activeMarket={activeMarket}
+              fallbackPrice={fallbackPrice}
+              leverage={leverage}
+              feeRate={feeRate}
+              fatFingerUsd={fatFingerUsd}
+              isLocked={isLocked}
+            />
+          </Panel>
+        </PanelGroup>
+      </div>
+
+      <TagAssignPopover
+        target={tagAssignTarget}
+        onClose={() => setTagAssignTarget(null)}
+      />
+
+      <TagManagerDialog
+        open={tagManagerOpen}
+        onOpenChange={setTagManagerOpen}
+      />
 
       {/* 修改持仓止盈止损弹窗 */}
       <Dialog open={editingPos !== null} onOpenChange={(o) => !o && setEditingPos(null)}>
@@ -1262,32 +1411,26 @@ export function TerminalPage() {
                 <strong className="text-ink">{formatPrice(editingPos.markPrice)}</strong>
               </div>
             ) : null}
-            <div className="space-y-1">
-              <label className="text-xs text-muted">止损价 SL (USDT)</label>
-              <Input
-                type="number"
-                step="any"
+            <FormField label="止损价 SL">
+              <NumberInput
+                unit="USDT"
                 value={editSl}
-                onChange={(e) => setEditSl(e.target.value)}
+                onValueChange={setEditSl}
                 placeholder="留空或填 0 清除"
-                className="num"
               />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs text-muted">止盈价 TP (USDT)</label>
-              <Input
-                type="number"
-                step="any"
+            </FormField>
+            <FormField label="止盈价 TP">
+              <NumberInput
+                unit="USDT"
                 value={editTp}
-                onChange={(e) => setEditTp(e.target.value)}
+                onValueChange={setEditTp}
                 placeholder="留空或填 0 清除"
-                className="num"
               />
-            </div>
+            </FormField>
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setEditingPos(null)}>取消</Button>
-            <Button disabled={editBusy} onClick={() => void handleSaveProtection()}>
+            <Button loading={editBusy} onClick={() => void handleSaveProtection()}>
               {editBusy ? "保存中…" : "保存保护价"}
             </Button>
           </div>
@@ -1326,7 +1469,7 @@ export function TerminalPage() {
             <Button variant="outline" onClick={() => setConfirmAction(null)}>取消</Button>
             <Button
               variant={confirmAction?.kind === "CANCEL" || confirmAction?.kind === "CANCEL_ALL" ? "warn" : "sell"}
-              disabled={confirmBusy}
+              loading={confirmBusy}
               onClick={handleConfirmAction}
             >
               {confirmBusy ? "执行中…" : "确认执行"}

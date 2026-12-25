@@ -7,10 +7,12 @@ import {
   generateMockKLines,
   getMockRecordsList,
   getMockRecordsSummary,
+  MOCK_MARKET_SYMBOLS,
   MOCK_STRATEGIES,
 } from "./mock/mockData";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
+import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type {
   BacktestConfig,
   BacktestHistoryItem,
@@ -25,7 +27,16 @@ import type {
   SettingsUpdateRequest,
   TestConnectionResponse,
 } from "@/types/ledger";
-import type { HealthResponse, KLineBar, KLineInterval, MarketType } from "@/types/market";
+import type {
+  HealthResponse,
+  KLineBar,
+  KLineInterval,
+  MarketSymbolItem,
+  MarketType,
+  WatchlistItem,
+  WatchlistStateResponse,
+  WatchlistTag,
+} from "@/types/market";
 import type {
   ClosePositionRequest,
   OrderRequest,
@@ -72,6 +83,39 @@ export async function fetchKlines(
     market,
   });
   return apiFetch<KLineBar[]>(`/api/v1/market/klines?${qs.toString()}`);
+}
+
+export async function fetchMarketSymbols(
+  market: "all" | MarketType = "all"
+): Promise<MarketSymbolItem[]> {
+  if (isMock()) {
+    return market === "all"
+      ? MOCK_MARKET_SYMBOLS
+      : MOCK_MARKET_SYMBOLS.filter((item) => item.market === market);
+  }
+  const qs = new URLSearchParams({ market });
+  return apiFetch<MarketSymbolItem[]>(`/api/v1/market/symbols?${qs.toString()}`);
+}
+
+export async function fetchWatchlist(): Promise<WatchlistStateResponse> {
+  if (isMock()) {
+    const wl = useWatchlistStore.getState();
+    return { items: wl.items, tags: wl.tags, engineSynced: true, syncWarning: "" };
+  }
+  return apiFetch<WatchlistStateResponse>("/api/v1/watchlist");
+}
+
+export async function saveWatchlist(
+  items: WatchlistItem[],
+  tags: WatchlistTag[]
+): Promise<WatchlistStateResponse> {
+  if (isMock()) {
+    return { items, tags, engineSynced: true, syncWarning: "" };
+  }
+  return apiFetch<WatchlistStateResponse>("/api/v1/watchlist", {
+    method: "PUT",
+    body: JSON.stringify({ items, tags }),
+  });
 }
 
 export async function fetchTradingSnapshot(): Promise<TradingSnapshot> {
@@ -238,6 +282,19 @@ export async function fetchBacktestStrategies(): Promise<BacktestStrategyMeta[]>
 
 export async function runBacktest(req: Partial<BacktestConfig>): Promise<BacktestResult> {
   if (isMock()) {
+    const effectiveMarket: MarketType =
+      req.strategy === "s2_oi_funding" ? "futures" : (req.market ?? "futures");
+    const normSym = String(req.symbol ?? "").replace("/", "").toUpperCase();
+    const wlItems = useWatchlistStore.getState().items;
+    const allowed = wlItems.some(
+      (item) =>
+        item.symbol.replace("/", "").toUpperCase() === normSym &&
+        item.market === effectiveMarket
+    );
+    if (!allowed) {
+      const mktLabel = effectiveMarket === "futures" ? "永续" : "现货";
+      throw new Error(`${normSym} (${mktLabel}) 不在自选列表中，请先将其加入自选`);
+    }
     await new Promise((r) => window.setTimeout(r, 350));
     return generateMockBacktestResult(req);
   }

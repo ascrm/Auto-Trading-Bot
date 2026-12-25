@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Controller, useForm, type FieldErrors } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -34,9 +35,11 @@ import {
   SyncedEquityChart,
   type SyncedEquityChartHandle,
 } from "@/components/charts/SyncedEquityChart";
+import { WatchlistSymbolSelect } from "@/components/market/WatchlistSymbolSelect";
 import { VirtualDataTable } from "@/components/tables/VirtualDataTable";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { DateRangePicker } from "@/components/ui/date-picker";
 import {
   Dialog,
   DialogContent,
@@ -44,7 +47,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { FormField } from "@/components/ui/form-field";
+import { NumberInput } from "@/components/ui/number-input";
 import {
   Select,
   SelectContent,
@@ -55,7 +59,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { eventBus } from "@/services/eventBus";
 import { useBacktestStore } from "@/stores/useBacktestStore";
-import { useMarketStore } from "@/stores/useMarketStore";
+import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type {
   BacktestProgress,
   BacktestTradeRecord,
@@ -75,38 +79,60 @@ import {
 } from "@/utils/format";
 import { cn } from "@/utils/cn";
 
-const backtestFormSchema = z.object({
-  strategy: z.enum(["s1_donchian", "s2_oi_funding"]),
-  symbol: z.string().trim().min(3, "请输入有效交易对（如 ETHUSDT）"),
-  market: z.enum(["futures", "spot"]),
-  timeframe: z.enum(["15m", "1h", "4h", "1d"]),
-  limit: z.coerce
-    .number({ invalid_type_error: "请输入有效数字" })
-    .int("K 线根数须为整数")
-    .min(220, "K 线根数须在 220–5000 之间")
-    .max(5000, "K 线根数须在 220–5000 之间"),
-  days: z.coerce
-    .number({ invalid_type_error: "请输入有效数字" })
-    .int("回测天数须为整数")
-    .min(2, "回测天数须在 2–28 之间")
-    .max(28, "回测天数须在 2–28 之间"),
-  initialUsdt: z.coerce
-    .number({ invalid_type_error: "请输入有效金额" })
-    .min(10, "初始资金至少 10 USDT"),
-  feeRate: z.coerce
-    .number({ invalid_type_error: "请输入有效数字" })
-    .min(0, "手续费率须在 0–0.02 之间")
-    .max(0.02, "手续费率须在 0–0.02 之间"),
-  slippageRate: z.coerce
-    .number({ invalid_type_error: "请输入有效数字" })
-    .min(0, "滑点率须在 0–0.02 之间")
-    .max(0.02, "滑点率须在 0–0.02 之间"),
-  enableShort: z.boolean(),
-  enable2a: z.boolean(),
-  enable2b: z.boolean(),
-  startDate: z.string().optional(),
-  endDate: z.string().optional(),
-});
+const backtestFormSchema = z
+  .object({
+    strategy: z.enum(["s1_donchian", "s2_oi_funding"]),
+    symbol: z.string().trim().min(3, "请从自选池中选择有效交易对"),
+    market: z.enum(["futures", "spot"]),
+    timeframe: z.enum(["15m", "1h", "4h", "1d"]),
+    limit: z.coerce
+      .number({ invalid_type_error: "请输入有效数字" })
+      .int("K 线根数须为整数")
+      .min(220, "K 线根数须在 220–5000 之间")
+      .max(5000, "K 线根数须在 220–5000 之间"),
+    days: z.coerce
+      .number({ invalid_type_error: "请输入有效数字" })
+      .int("回测天数须为整数")
+      .min(2, "回测天数须在 2–28 之间")
+      .max(28, "回测天数须在 2–28 之间"),
+    initialUsdt: z.coerce
+      .number({ invalid_type_error: "请输入有效金额" })
+      .min(10, "初始资金至少 10 USDT"),
+    feeRate: z.coerce
+      .number({ invalid_type_error: "请输入有效数字" })
+      .min(0, "手续费率须在 0–0.02 之间")
+      .max(0.02, "手续费率须在 0–0.02 之间"),
+    slippageRate: z.coerce
+      .number({ invalid_type_error: "请输入有效数字" })
+      .min(0, "滑点率须在 0–0.02 之间")
+      .max(0.02, "滑点率须在 0–0.02 之间"),
+    enableShort: z.boolean(),
+    enable2a: z.boolean(),
+    enable2b: z.boolean(),
+    startDate: z.string().optional(),
+    endDate: z.string().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const wlItems = useWatchlistStore.getState().items;
+    const normSym = normalizeBinanceSymbol(data.symbol);
+    const effectiveMarket: MarketType =
+      data.strategy === "s2_oi_funding" ? "futures" : data.market;
+    const hit = wlItems.some(
+      (item) =>
+        normalizeBinanceSymbol(item.symbol) === normSym &&
+        item.market === effectiveMarket
+    );
+    if (!hit) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["symbol"],
+        message:
+          data.strategy === "s2_oi_funding"
+            ? "仅限选择自选池中的永续合约币种"
+            : "仅限选择自选池中的币种，请先前往盘面添加自选",
+      });
+    }
+  });
 
 type BacktestFormValues = z.infer<typeof backtestFormSchema>;
 
@@ -188,8 +214,9 @@ function KpiCell({
 }
 
 export function BacktestPage() {
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const watchlist = useMarketStore((s) => s.watchlist);
+  const watchlist = useWatchlistStore((s) => s.items);
 
   const result = useBacktestStore((s) => s.result);
   const selectedTradeKey = useBacktestStore((s) => s.selectedTradeKey);
@@ -263,6 +290,8 @@ export function BacktestPage() {
   });
 
   const watchStrategy = form.watch("strategy");
+  const watchSymbol = form.watch("symbol");
+  const watchMarket = form.watch("market");
   const isS2 = watchStrategy === "s2_oi_funding";
   const activeStrategyMeta = strategiesQuery.data?.find((s) => s.id === watchStrategy);
 
@@ -278,22 +307,39 @@ export function BacktestPage() {
     return parsed.length > 0 ? parsed : ["15m", "1h", "4h"];
   }, [strategiesQuery.data]);
 
-  const dedupedWatchlist = useMemo(() => {
-    const seen = new Set<string>();
-    const out: Array<{ sym: string }> = [];
-    for (const item of watchlist) {
-      const sym = normalizeBinanceSymbol(item.symbol);
-      if (seen.has(sym)) continue;
-      seen.add(sym);
-      out.push({ sym });
-    }
-    return out;
-  }, [watchlist]);
+  const eligibleWatchlist = useMemo(
+    () => (isS2 ? watchlist.filter((i) => i.market === "futures") : watchlist),
+    [watchlist, isS2]
+  );
+  const hasEligibleSymbol = eligibleWatchlist.length > 0;
 
-  // 切换到策略二时自动锁定合约市场与 15m 周期；切回策略一时确保周期在支持列表内
+  // 自选删减或切换策略二时自动同步至合法自选币种
+  useEffect(() => {
+    const normSym = normalizeBinanceSymbol(watchSymbol);
+    const currentValid = eligibleWatchlist.some(
+      (i) => normalizeBinanceSymbol(i.symbol) === normSym && i.market === watchMarket
+    );
+    if (currentValid) return;
+
+    const fallback = eligibleWatchlist[0];
+    if (fallback) {
+      form.setValue("symbol", normalizeBinanceSymbol(fallback.symbol), { shouldValidate: true });
+      form.setValue("market", fallback.market, { shouldValidate: true });
+      if (normSym) {
+        toast.info(
+          isS2
+            ? `策略二仅支持永续合约，已切换至 ${fallback.symbol}`
+            : `原选币种已不在自选池中，已切换至 ${fallback.symbol}`
+        );
+      }
+    } else if (normSym) {
+      form.setValue("symbol", "", { shouldValidate: false });
+    }
+  }, [eligibleWatchlist, isS2, watchSymbol, watchMarket, form]);
+
+  // 切换到策略二时自动锁定 15m 周期；切回策略一时确保周期在支持列表内
   useEffect(() => {
     if (isS2) {
-      form.setValue("market", "futures");
       form.setValue("timeframe", "15m");
     } else {
       const currentTf = form.getValues("timeframe");
@@ -415,6 +461,21 @@ export function BacktestPage() {
   };
 
   const handleSubmit = form.handleSubmit(async (values) => {
+    const effectiveMarket: MarketType =
+      values.strategy === "s2_oi_funding" ? "futures" : values.market;
+    const normSym = normalizeBinanceSymbol(values.symbol);
+    const inWatchlist = useWatchlistStore
+      .getState()
+      .items.some(
+        (item) =>
+          normalizeBinanceSymbol(item.symbol) === normSym &&
+          item.market === effectiveMarket
+      );
+    if (!inWatchlist) {
+      toast.error("所选币种不在自选列表中，请先前往盘面添加自选");
+      return;
+    }
+
     const startTs = values.startDate ? new Date(`${values.startDate}T00:00:00Z`).getTime() : undefined;
     const endTs = values.endDate ? new Date(`${values.endDate}T23:59:59.999Z`).getTime() : undefined;
     if (startTs !== undefined && endTs !== undefined && startTs >= endTs) {
@@ -427,8 +488,8 @@ export function BacktestPage() {
     setProgress({ jobId: "pending", progress: 5, stage: "正在提交回测任务", status: "RUNNING" });
     const payload = {
       strategy: values.strategy,
-      symbol: normalizeBinanceSymbol(values.symbol),
-      market: values.strategy === "s2_oi_funding" ? ("futures" as MarketType) : values.market,
+      symbol: normSym,
+      market: effectiveMarket,
       timeframe:
         values.strategy === "s2_oi_funding" ? ("15m" as KLineInterval) : values.timeframe,
       limit: values.limit,
@@ -638,61 +699,38 @@ export function BacktestPage() {
                 )}
               </div>
 
-              {/* 交易对（自选快速切换 + 自定义输入） */}
+              {/* 交易对（严格仅限自选池选择，复用多对多标签筛选） */}
               <div className="space-y-1">
-                <label className="text-xs font-medium text-muted">交易对</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {dedupedWatchlist.map(({ sym }) => {
-                    const active = normalizeBinanceSymbol(form.watch("symbol")) === sym;
-                    return (
-                      <button
-                        key={sym}
-                        type="button"
-                        onClick={() => form.setValue("symbol", sym, { shouldValidate: true })}
-                        className={cn(
-                          "rounded border px-2 py-0.5 text-xs transition-colors",
-                          active
-                            ? "border-accent bg-accent/20 text-ink"
-                            : "border-line bg-canvas text-muted hover:text-ink"
-                        )}
-                      >
-                        {sym.replace("USDT", "")}
-                      </button>
-                    );
-                  })}
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-muted">交易对（仅限自选）</label>
+                  <span className="num text-[11px] text-muted">自选池 {watchlist.length} 个</span>
                 </div>
-                <Input
-                  placeholder="例如 ETHUSDT"
-                  aria-invalid={Boolean(errors.symbol)}
-                  className={cn("num uppercase", errors.symbol && "border-down")}
-                  {...form.register("symbol")}
+                <WatchlistSymbolSelect
+                  value={watchSymbol}
+                  market={watchMarket}
+                  futuresOnly={isS2}
+                  error={errors.symbol?.message}
+                  onChange={(sym, mkt) => {
+                    form.setValue("symbol", sym, { shouldValidate: true });
+                    form.setValue("market", mkt, { shouldValidate: true });
+                  }}
+                  onGoAddWatchlist={() => navigate("/terminal?watchlist=open&focus=search")}
                 />
                 <p className="min-h-[16px] text-xs text-down">{errors.symbol?.message ?? ""}</p>
               </div>
 
-              {/* 市场与周期 */}
+              {/* 市场（随所选自选币自动绑定只读）与周期 */}
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
-                  <label className="text-xs font-medium text-muted">市场</label>
-                  <Controller
-                    control={form.control}
-                    name="market"
-                    render={({ field }) => (
-                      <Select
-                        value={field.value}
-                        onValueChange={field.onChange}
-                        disabled={isS2}
-                      >
-                        <SelectTrigger>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="futures">永续合约</SelectItem>
-                          <SelectItem value="spot">现货市场</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    )}
-                  />
+                  <label className="text-xs font-medium text-muted">市场（自动绑定）</label>
+                  <div className="flex h-9 items-center justify-between rounded border border-line bg-elevated px-3 text-xs">
+                    <span className="text-ink font-medium">
+                      {watchMarket === "futures" ? "永续合约" : "现货市场"}
+                    </span>
+                    <Badge variant={watchMarket === "futures" ? "accent" : "muted"}>
+                      {watchMarket === "futures" ? "FUT" : "SPOT"}
+                    </Badge>
+                  </div>
                 </div>
                 <div className="space-y-1">
                   <label className="text-xs font-medium text-muted">周期</label>
@@ -778,19 +816,32 @@ export function BacktestPage() {
                   </div>
                 </div>
               ) : (
-                <div className="space-y-2 rounded border border-line bg-canvas p-2.5">
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-muted">
-                      K 线根数（220–5000，前 200 根预热）
-                    </label>
-                    <Input
-                      type="number"
-                      aria-invalid={Boolean(errors.limit)}
-                      className={cn("num", errors.limit && "border-down")}
-                      {...form.register("limit")}
+                <div className="space-y-2 rounded-md border border-line bg-canvas p-2.5">
+                  <FormField
+                    label="K 线根数"
+                    hint="220–5000，前 200 根预热"
+                    error={errors.limit?.message}
+                  >
+                    <Controller
+                      control={form.control}
+                      name="limit"
+                      render={({ field }) => (
+                        <NumberInput
+                          size="sm"
+                          integer
+                          stepper
+                          min={220}
+                          max={5000}
+                          step={10}
+                          value={field.value}
+                          onValueChange={field.onChange}
+                          onBlur={field.onBlur}
+                          name={field.name}
+                          invalid={Boolean(errors.limit)}
+                        />
+                      )}
                     />
-                    <p className="min-h-[16px] text-xs text-down">{errors.limit?.message ?? ""}</p>
-                  </div>
+                  </FormField>
                   <div className="flex items-center justify-between">
                     <span className="text-xs text-ink">允许顺势做空</span>
                     <Controller
@@ -807,66 +858,91 @@ export function BacktestPage() {
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-muted">开始日期（可选 UTC）</label>
-                  <Input type="date" className="num h-8" {...form.register("startDate")} />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-muted">结束日期（可选 UTC）</label>
-                  <Input type="date" className="num h-8" {...form.register("endDate")} />
-                </div>
-              </div>
+              <FormField label="回测日期区间（可选 UTC）">
+                <DateRangePicker
+                  size="sm"
+                  placeholder="不限（使用最新 K 线）"
+                  value={{
+                    start: form.watch("startDate") ?? "",
+                    end: form.watch("endDate") ?? "",
+                  }}
+                  onChange={(next) => {
+                    form.setValue("startDate", next.start);
+                    form.setValue("endDate", next.end);
+                  }}
+                />
+              </FormField>
 
               {/* 资金与成本 */}
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-muted">
-                  初始资金（USDT，≥10）
-                </label>
-                <div className="relative">
-                  <Input
-                    type="number"
-                    step="10"
-                    aria-invalid={Boolean(errors.initialUsdt)}
-                    className={cn("num pr-14", errors.initialUsdt && "border-down")}
-                    {...form.register("initialUsdt")}
-                  />
-                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted">
-                    USDT
-                  </span>
-                </div>
-                <p className="min-h-[16px] text-xs text-down">{errors.initialUsdt?.message ?? ""}</p>
-              </div>
+              <FormField
+                label="初始资金"
+                hint="≥ 10 USDT"
+                error={errors.initialUsdt?.message}
+              >
+                <Controller
+                  control={form.control}
+                  name="initialUsdt"
+                  render={({ field }) => (
+                    <NumberInput
+                      size="sm"
+                      unit="USDT"
+                      min={10}
+                      step={50}
+                      value={field.value}
+                      onValueChange={field.onChange}
+                      onBlur={field.onBlur}
+                      name={field.name}
+                      invalid={Boolean(errors.initialUsdt)}
+                    />
+                  )}
+                />
+              </FormField>
 
               <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-muted">手续费率 (0–0.02)</label>
-                  <Input
-                    type="number"
-                    step="0.0001"
-                    aria-invalid={Boolean(errors.feeRate)}
-                    className={cn("num", errors.feeRate && "border-down")}
-                    {...form.register("feeRate")}
+                <FormField label="手续费率" hint="0–0.02" error={errors.feeRate?.message}>
+                  <Controller
+                    control={form.control}
+                    name="feeRate"
+                    render={({ field }) => (
+                      <NumberInput
+                        size="sm"
+                        min={0}
+                        max={0.02}
+                        step={0.0001}
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        onBlur={field.onBlur}
+                        name={field.name}
+                        invalid={Boolean(errors.feeRate)}
+                      />
+                    )}
                   />
-                  <p className="min-h-[16px] text-xs text-down">{errors.feeRate?.message ?? ""}</p>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-muted">滑点率 (0–0.02)</label>
-                  <Input
-                    type="number"
-                    step="0.0001"
-                    aria-invalid={Boolean(errors.slippageRate)}
-                    className={cn("num", errors.slippageRate && "border-down")}
-                    {...form.register("slippageRate")}
+                </FormField>
+                <FormField label="滑点率" hint="0–0.02" error={errors.slippageRate?.message}>
+                  <Controller
+                    control={form.control}
+                    name="slippageRate"
+                    render={({ field }) => (
+                      <NumberInput
+                        size="sm"
+                        min={0}
+                        max={0.02}
+                        step={0.0001}
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        onBlur={field.onBlur}
+                        name={field.name}
+                        invalid={Boolean(errors.slippageRate)}
+                      />
+                    )}
                   />
-                  <p className="min-h-[16px] text-xs text-down">{errors.slippageRate?.message ?? ""}</p>
-                </div>
+                </FormField>
               </div>
 
               {/* 运行 / 取消 + 进度条 */}
               <div className="flex gap-2 pt-1">
-                <Button type="submit" className="flex-1" disabled={isRunning}>
-                  <Play className="h-3.5 w-3.5" />
+                <Button type="submit" className="flex-1" disabled={!hasEligibleSymbol} loading={isRunning}>
+                  {!isRunning ? <Play className="h-3.5 w-3.5" /> : null}
                   {isRunning ? "回测计算中…" : "开始回测"}
                 </Button>
                 {isRunning && activeJobId && activeJobId !== "pending" && (

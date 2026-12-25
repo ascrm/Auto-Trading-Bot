@@ -90,7 +90,7 @@ export function KillSwitchModal() {
 
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={() => setOpen(false)}>取消</Button>
-          <Button variant="sell" disabled={!canConfirm || submitting} onClick={handleKillAll}>
+          <Button variant="sell" disabled={!canConfirm} loading={submitting} onClick={handleKillAll}>
             {submitting ? "执行中…" : "立即全平并停机"}
           </Button>
         </div>

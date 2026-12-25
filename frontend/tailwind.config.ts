@@ -6,11 +6,14 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        canvas: "var(--bg-primary)",
+        canvas: "var(--bg-canvas)",
         panel: "var(--bg-panel)",
+        control: "var(--bg-control)",
         elevated: "var(--bg-elevated)",
         hover: "var(--bg-hover)",
         line: "var(--border-base)",
+        "line-subtle": "var(--border-subtle)",
+        "line-strong": "var(--border-strong)",
         ink: "var(--text-primary)",
         muted: "var(--text-secondary)",
         up: "var(--color-up)",
@@ -19,8 +22,22 @@ const config: Config = {
         accent: "var(--color-accent)",
       },
       fontFamily: {
-        sans: ['"Segoe UI"', '"PingFang SC"', '"Microsoft YaHei UI"', "system-ui", "sans-serif"],
-        mono: ['"JetBrains Mono"', '"SFMono-Regular"', '"Consolas"', "monospace"],
+        sans: [
+          '"Inter Variable"',
+          '"Inter"',
+          '"PingFang SC"',
+          '"HarmonyOS Sans SC"',
+          '"Microsoft YaHei UI"',
+          "system-ui",
+          "sans-serif",
+        ],
+        mono: [
+          '"JetBrains Mono Variable"',
+          '"JetBrains Mono"',
+          '"SFMono-Regular"',
+          '"Consolas"',
+          "monospace",
+        ],
       },
     },
   },

@@ -45,7 +45,7 @@ export function BacktestCharts({
 
     const baseText = {
       color: "#848E9C",
-      fontFamily: '"JetBrains Mono", "Consolas", monospace',
+      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Consolas", monospace',
       fontSize: 12,
     };
 

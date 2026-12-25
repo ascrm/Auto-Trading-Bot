@@ -5,8 +5,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   Bell,
-  Eye,
-  EyeOff,
   KeyRound,
   RefreshCw,
   Save,
@@ -23,7 +21,9 @@ import {
 } from "@/api/endpoints";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { FormField } from "@/components/ui/form-field";
 import { Input } from "@/components/ui/input";
+import { NumberInput } from "@/components/ui/number-input";
 import {
   Select,
   SelectContent,
@@ -210,7 +210,6 @@ export function SettingsPage() {
   const [section, setSection] = useState<SectionId>("account");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [showWebhook, setShowWebhook] = useState(false);
   const [testResult, setTestResult] = useState<TestConnectionResponse | null>(null);
   const [endpointErrors, setEndpointErrors] = useState<{
     rest?: string;
@@ -515,24 +514,35 @@ export function SettingsPage() {
       | "s2_min_quote_volume"
       | "poll_interval_sec",
     label: string,
-    opts?: { step?: string; hint?: string }
+    opts?: { step?: number; min?: number; max?: number; unit?: string; integer?: boolean; stepper?: boolean; hint?: string }
   ) => {
     const errMsg = errors[name]?.message;
     return (
-      <div className="space-y-1">
-        <div className="flex items-center justify-between gap-2">
-          <label className="text-xs text-muted">{label}</label>
-          {opts?.hint ? <span className="num text-xs text-muted/80">{opts.hint}</span> : null}
-        </div>
-        <Input
-          type="number"
-          step={opts?.step}
-          aria-invalid={Boolean(errMsg)}
-          className={cn("num", errMsg && "border-down")}
-          {...form.register(name)}
+      <FormField
+        label={label}
+        extra={opts?.hint ? <span className="num">{opts.hint}</span> : undefined}
+        error={errMsg}
+      >
+        <Controller
+          control={form.control}
+          name={name}
+          render={({ field }) => (
+            <NumberInput
+              value={field.value}
+              onValueChange={(val) => field.onChange(val)}
+              onBlur={field.onBlur}
+              name={field.name}
+              step={opts?.step}
+              min={opts?.min}
+              max={opts?.max}
+              unit={opts?.unit}
+              integer={opts?.integer}
+              stepper={opts?.stepper}
+              invalid={Boolean(errMsg)}
+            />
+          )}
         />
-        <p className="min-h-[16px] text-xs text-down">{errMsg ?? ""}</p>
-      </div>
+      </FormField>
     );
   };
 
@@ -573,8 +583,8 @@ export function SettingsPage() {
               <p className="text-xs text-muted">{activeNav?.subtitle}</p>
             </div>
             {section !== "system" && (
-              <Button type="submit" disabled={saving || settingsQuery.isLoading}>
-                <Save className="h-3.5 w-3.5" />
+              <Button type="submit" disabled={settingsQuery.isLoading} loading={saving}>
+                {!saving ? <Save className="h-3.5 w-3.5" /> : null}
                 {saving ? "保存中…" : "保存设置"}
               </Button>
             )}
@@ -639,7 +649,7 @@ export function SettingsPage() {
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-muted">测试网 API Secret</label>
                   <Input
-                    type="password"
+                    passwordToggle
                     placeholder="未配置（留空保持原值）"
                     className="num"
                     {...form.register("testnetApiSecret")}
@@ -657,7 +667,7 @@ export function SettingsPage() {
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-muted">实盘 API Secret</label>
                   <Input
-                    type="password"
+                    passwordToggle
                     placeholder="未配置（留空保持原值）"
                     className="num"
                     {...form.register("apiSecret")}
@@ -677,9 +687,9 @@ export function SettingsPage() {
                     type="button"
                     variant="secondary"
                     onClick={handleTestConnection}
-                    disabled={testing}
+                    loading={testing}
                   >
-                    <Wifi className="h-3.5 w-3.5" />
+                    {!testing ? <Wifi className="h-3.5 w-3.5" /> : null}
                     {testing ? "检测中…" : "测试连接"}
                   </Button>
                 </div>
@@ -740,13 +750,27 @@ export function SettingsPage() {
                   </div>
                 </div>
                 <div className="grid gap-3 pt-1 md:grid-cols-3">
-                  {numField("s1_min_quote_volume", "策略一最小成交额 (USDT)", {
+                  {numField("s1_min_quote_volume", "策略一最小成交额", {
+                    unit: "USDT",
+                    min: 0,
+                    step: 10_000_000,
                     hint: `≈ ${formatVolume(watchS1Vol)} USDT`,
                   })}
-                  {numField("s2_min_quote_volume", "策略二最小成交额 (USDT)", {
+                  {numField("s2_min_quote_volume", "策略二最小成交额", {
+                    unit: "USDT",
+                    min: 0,
+                    step: 5_000_000,
                     hint: `≈ ${formatVolume(watchS2Vol)} USDT`,
                   })}
-                  {numField("poll_interval_sec", "扫描轮询间隔 (10–300 秒)")}
+                  {numField("poll_interval_sec", "扫描轮询间隔", {
+                    unit: "秒",
+                    min: 10,
+                    max: 300,
+                    step: 5,
+                    integer: true,
+                    stepper: true,
+                    hint: "10–300 秒",
+                  })}
                 </div>
                 <div className="space-y-1">
                   <label className="text-xs text-muted">
@@ -759,17 +783,17 @@ export function SettingsPage() {
               <div className="space-y-3 rounded border border-line bg-panel p-4">
                 <h3 className="text-sm font-semibold text-ink">资金与风控护栏（硬限制）</h3>
                 <div className="grid gap-x-4 gap-y-2 md:grid-cols-3 xl:grid-cols-4">
-                  {numField("paper_initial_usdt", "模拟盘初始本金 (USDT, ≥10)")}
-                  {numField("leverage", "默认逐仓杠杆 (1–10x)")}
-                  {numField("risk_per_trade_pct", "单笔风险比例 (0.2–10%)", { step: "0.1" })}
-                  {numField("max_notional_equity_ratio", "最大仓位/净值比 (0.1–3)", { step: "0.1" })}
-                  {numField("max_concurrent_positions", "最大同时持仓数 (1–10)")}
-                  {numField("daily_max_loss_pct", "单日最大亏损熔断 (1–30%)", { step: "0.5" })}
-                  {numField("max_drawdown_pct", "总最大回撤急停 (5–60%)", { step: "0.5" })}
-                  {numField("max_single_order_usdt", "单笔名义上限 (USDT, ≥10)")}
-                  {numField("fat_finger_confirm_usdt", "胖手指确认阈值 (USDT, ≥0)")}
-                  {numField("fee_rate", "模拟手续费率 (0–0.02)", { step: "0.0001" })}
-                  {numField("slippage_rate", "模拟滑点率 (0–0.02)", { step: "0.0001" })}
+                  {numField("paper_initial_usdt", "模拟盘初始本金", { unit: "USDT", min: 10, step: 50, hint: "≥ 10" })}
+                  {numField("leverage", "默认逐仓杠杆", { unit: "x", min: 1, max: 10, step: 1, integer: true, stepper: true, hint: "1–10x" })}
+                  {numField("risk_per_trade_pct", "单笔风险比例", { unit: "%", min: 0.2, max: 10, step: 0.1, hint: "0.2–10%" })}
+                  {numField("max_notional_equity_ratio", "最大仓位/净值比", { min: 0.1, max: 3, step: 0.1, hint: "0.1–3" })}
+                  {numField("max_concurrent_positions", "最大同时持仓数", { min: 1, max: 10, step: 1, integer: true, stepper: true, hint: "1–10" })}
+                  {numField("daily_max_loss_pct", "单日最大亏损熔断", { unit: "%", min: 1, max: 30, step: 0.5, hint: "1–30%" })}
+                  {numField("max_drawdown_pct", "总最大回撤急停", { unit: "%", min: 5, max: 60, step: 0.5, hint: "5–60%" })}
+                  {numField("max_single_order_usdt", "单笔名义上限", { unit: "USDT", min: 10, step: 50, hint: "≥ 10" })}
+                  {numField("fat_finger_confirm_usdt", "胖手指确认阈值", { unit: "USDT", min: 0, step: 50, hint: "≥ 0" })}
+                  {numField("fee_rate", "模拟手续费率", { min: 0, max: 0.02, step: 0.0001, hint: "0–0.02" })}
+                  {numField("slippage_rate", "模拟滑点率", { min: 0, max: 0.02, step: 0.0001, hint: "0–0.02" })}
                 </div>
               </div>
             </div>
@@ -781,22 +805,12 @@ export function SettingsPage() {
                 <label className="text-xs font-medium text-muted">
                   告警 Webhook 地址（钉钉 / 飞书 / Telegram / 企业微信）
                 </label>
-                <div className="relative">
-                  <Input
-                    type={showWebhook ? "text" : "password"}
-                    className="num pr-10"
-                    placeholder="https://…（留空保持原值）"
-                    {...form.register("notifyWebhookUrl")}
-                  />
-                  <button
-                    type="button"
-                    aria-label={showWebhook ? "隐藏 Webhook 地址" : "显示 Webhook 地址"}
-                    onClick={() => setShowWebhook((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink"
-                  >
-                    {showWebhook ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
+                <Input
+                  passwordToggle
+                  className="num"
+                  placeholder="https://…（留空保持原值）"
+                  {...form.register("notifyWebhookUrl")}
+                />
               </div>
               <div className="grid gap-2 md:grid-cols-2">
                 {switchField("notify_on_fill", "成交通知", "策略或手动成交时发送提醒")}
@@ -860,10 +874,11 @@ export function SettingsPage() {
                 ) : null}
 
                 <div className="grid gap-3 pt-1 md:grid-cols-3">
-                  <div className="space-y-1">
-                    <label className="text-xs text-muted">
-                      REST Base URL（留空走 Vite 代理）
-                    </label>
+                  <FormField
+                    label="REST Base URL"
+                    hint="留空走 Vite 代理"
+                    error={endpointErrors.rest}
+                  >
                     <Input
                       value={localRest}
                       onChange={(e) => {
@@ -871,13 +886,14 @@ export function SettingsPage() {
                         if (endpointErrors.rest) setEndpointErrors((p) => ({ ...p, rest: undefined }));
                       }}
                       placeholder="留空或如 http://127.0.0.1:8000"
-                      aria-invalid={Boolean(endpointErrors.rest)}
-                      className={cn("num", endpointErrors.rest && "border-down")}
+                      invalid={Boolean(endpointErrors.rest)}
+                      className="num"
                     />
-                    <p className="min-h-[16px] text-xs text-down">{endpointErrors.rest ?? ""}</p>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs text-muted">WebSocket URL</label>
+                  </FormField>
+                  <FormField
+                    label="WebSocket URL"
+                    error={endpointErrors.ws}
+                  >
                     <Input
                       value={localWs}
                       onChange={(e) => {
@@ -885,29 +901,29 @@ export function SettingsPage() {
                         if (endpointErrors.ws) setEndpointErrors((p) => ({ ...p, ws: undefined }));
                       }}
                       placeholder="ws://127.0.0.1:8000/ws"
-                      aria-invalid={Boolean(endpointErrors.ws)}
-                      className={cn("num", endpointErrors.ws && "border-down")}
+                      invalid={Boolean(endpointErrors.ws)}
+                      className="num"
                     />
-                    <p className="min-h-[16px] text-xs text-down">{endpointErrors.ws ?? ""}</p>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs text-muted">
-                      本地胖手指确认阈值 (USDT, &gt;0)
-                    </label>
-                    <Input
-                      type="number"
+                  </FormField>
+                  <FormField
+                    label="本地胖手指确认阈值"
+                    hint="须 > 0"
+                    error={endpointErrors.fatFinger}
+                  >
+                    <NumberInput
+                      unit="USDT"
+                      min={1}
+                      step={50}
                       value={localFatFinger}
-                      onChange={(e) => {
-                        setLocalFatFinger(e.target.value);
+                      onValueChange={(v) => {
+                        setLocalFatFinger(v);
                         if (endpointErrors.fatFinger) {
                           setEndpointErrors((p) => ({ ...p, fatFinger: undefined }));
                         }
                       }}
-                      aria-invalid={Boolean(endpointErrors.fatFinger)}
-                      className={cn("num", endpointErrors.fatFinger && "border-down")}
+                      invalid={Boolean(endpointErrors.fatFinger)}
                     />
-                    <p className="min-h-[16px] text-xs text-down">{endpointErrors.fatFinger ?? ""}</p>
-                  </div>
+                  </FormField>
                 </div>
                 <div>
                   <Button

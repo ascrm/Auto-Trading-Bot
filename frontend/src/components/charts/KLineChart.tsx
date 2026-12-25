@@ -117,7 +117,7 @@ export function KLineChart({
         background: { type: ColorType.Solid, color: "#0B0E11" },
         textColor: "#848E9C",
         fontSize: 12,
-        fontFamily: '"JetBrains Mono", "Consolas", monospace',
+        fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Consolas", monospace',
         panes: {
           enableResize: true,
           separatorColor: "#242B35",

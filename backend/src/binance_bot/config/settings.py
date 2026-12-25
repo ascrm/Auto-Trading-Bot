@@ -29,8 +29,10 @@ ALLOWED_STRATEGIES = (
     "s2_both",
     "s2_oi_funding",
 )
-MAX_WATCHLIST_SIZE = 20
+MAX_WATCHLIST_SIZE = 100
+MAX_WATCHLIST_TAGS = 30
 MAX_S1_POOL_SIZE = 40
+ALLOWED_TAG_COLORS = ("blue", "green", "yellow", "red", "purple", "cyan", "slate")
 
 DEFAULT_S1_POOL = (
     "ETHUSDT",
@@ -51,12 +53,68 @@ DEFAULT_S1_POOL = (
 )
 
 
-def default_watchlist() -> list[dict[str, str]]:
+def default_watchlist() -> list[dict[str, Any]]:
     """返回默认关注的币种列表副本。"""
     return [
-        {"symbol": "BTC/USDT", "market": "spot", "label": "BTC"},
-        {"symbol": "ANT/USDT", "market": "futures", "label": "Anthropic"},
+        {"symbol": "BTCUSDT", "market": "spot", "label": "BTC 现货", "tagIds": [], "addedAtTs": 0},
+        {"symbol": "ETHUSDT", "market": "futures", "label": "ETH 永续", "tagIds": [], "addedAtTs": 0},
+        {"symbol": "SOLUSDT", "market": "futures", "label": "SOL 永续", "tagIds": [], "addedAtTs": 0},
+        {"symbol": "ANTUSDT", "market": "futures", "label": "Anthropic", "tagIds": [], "addedAtTs": 0},
     ]
+
+
+def validate_watchlist_tags(raw_tags: Any) -> list[dict[str, Any]]:
+    """校验、去重并重排多对多自选分类标签。"""
+    if raw_tags is None:
+        return []
+    if not isinstance(raw_tags, list):
+        raise TypeError("自选标签列表格式必须为数组")
+    if len(raw_tags) > MAX_WATCHLIST_TAGS:
+        raise ValueError(f"最多支持创建 {MAX_WATCHLIST_TAGS} 个标签")
+
+    normalized: list[tuple[int, int, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    seen_names: set[str] = set()
+
+    for idx, item in enumerate(raw_tags):
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        if not isinstance(item, dict):
+            raise ValueError("标签项格式必须为对象")
+
+        name = str(item.get("name") or "").strip()
+        if not name or len(name) > 12:
+            raise ValueError("标签名称长度须为 1–12 个字符")
+        name_key = name.casefold()
+        if name_key in seen_names:
+            raise ValueError(f"标签名称重复：{name}")
+        seen_names.add(name_key)
+
+        color = str(item.get("color") or "blue").strip().lower()
+        if color not in ALLOWED_TAG_COLORS:
+            raise ValueError(f"不支持的标签配色：{color}")
+
+        raw_id = str(item.get("id") or "").strip()[:48]
+        tag_id = raw_id if raw_id else f"tag_{uuid.uuid4().hex[:8]}"
+        while tag_id in seen_ids:
+            tag_id = f"tag_{uuid.uuid4().hex[:8]}"
+        seen_ids.add(tag_id)
+
+        try:
+            order_val = int(item.get("order") if item.get("order") is not None else idx)
+        except (TypeError, ValueError):
+            order_val = idx
+
+        normalized.append(
+            (order_val, idx, {"id": tag_id, "name": name, "color": color, "order": order_val})
+        )
+
+    normalized.sort(key=lambda tup: (tup[0], tup[1]))
+    result: list[dict[str, Any]] = []
+    for new_order, (_, _, tag) in enumerate(normalized):
+        tag["order"] = new_order
+        result.append(tag)
+    return result
 
 
 def normalize_symbol(raw: str) -> str:
@@ -101,9 +159,14 @@ def is_masked_secret(value: str | None) -> bool:
 
 
 def validate_watchlist(
-    raw_list: Any, fallback_symbol: str, fallback_market: str
-) -> list[dict[str, str]]:
-    """校验并去重币种列表，确保当前活跃标的包含在内。"""
+    raw_list: Any,
+    fallback_symbol: str | None = None,
+    fallback_market: str | None = None,
+    *,
+    valid_tag_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """校验并去重币种列表；显式传入列表（含空数组）时不再回填默认币种。"""
+    _ = (fallback_symbol, fallback_market)
     if raw_list is None:
         source = default_watchlist()
     elif not isinstance(raw_list, list):
@@ -111,30 +174,50 @@ def validate_watchlist(
     else:
         source = raw_list
 
-    result: list[dict[str, str]] = []
+    result: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for item in source:
         if isinstance(item, BaseModel):
             item = item.model_dump()
         if not isinstance(item, dict):
             raise ValueError("币种列表项格式必须为对象")
-        sym = normalize_symbol(item.get("symbol", ""))
-        mkt = normalize_market(item.get("market", "spot"))
+        sym = to_binance_symbol(item.get("symbol", ""))
+        mkt = normalize_market(item.get("market", "futures"))
         label = str(item.get("label") or "").strip()[:24]
+        try:
+            added_at = int(item.get("addedAtTs") or 0)
+        except (TypeError, ValueError):
+            added_at = 0
+
+        raw_tag_ids = item.get("tagIds") or []
+        if not isinstance(raw_tag_ids, list):
+            raise ValueError("tagIds 格式必须为数组")
+        tag_ids: list[str] = []
+        seen_tags: set[str] = set()
+        for tid in raw_tag_ids:
+            t_str = str(tid or "").strip()
+            if not t_str or t_str in seen_tags:
+                continue
+            if valid_tag_ids is not None and t_str not in valid_tag_ids:
+                continue
+            seen_tags.add(t_str)
+            tag_ids.append(t_str)
+
         pair = (sym, mkt)
         if pair in seen:
             continue
         if len(result) >= MAX_WATCHLIST_SIZE:
             raise ValueError(f"币种列表最多支持 {MAX_WATCHLIST_SIZE} 个标的")
         seen.add(pair)
-        result.append({"symbol": sym, "market": mkt, "label": label})
-
-    fb_sym = normalize_symbol(fallback_symbol)
-    fb_mkt = normalize_market(fallback_market)
-    if (fb_sym, fb_mkt) not in seen:
-        if len(result) >= MAX_WATCHLIST_SIZE:
-            raise ValueError(f"币种列表最多支持 {MAX_WATCHLIST_SIZE} 个标的")
-        result.append({"symbol": fb_sym, "market": fb_mkt, "label": ""})
+        result.append(
+            {
+                "symbol": sym,
+                "market": mkt,
+                "label": label,
+                "tagIds": tag_ids,
+                "addedAtTs": added_at,
+            }
+        )
     return result
 
 
@@ -213,14 +296,27 @@ class EnvSettings(BaseSettings):
         return "", ""
 
 
+class WatchlistTag(BaseModel):
+    """自选多对多分类标签。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = ""
+    name: str
+    color: Literal["blue", "green", "yellow", "red", "purple", "cyan", "slate"] = "blue"
+    order: int = 0
+
+
 class WatchlistItem(BaseModel):
     """自选关注标的条目。"""
 
     model_config = ConfigDict(extra="ignore")
 
     symbol: str
-    market: Literal["spot", "futures"] = "spot"
+    market: Literal["spot", "futures"] = "futures"
     label: str = ""
+    tagIds: list[str] = Field(default_factory=list)
+    addedAtTs: int = 0
 
 
 class BotConfig(BaseModel):
@@ -232,7 +328,8 @@ class BotConfig(BaseModel):
     symbol: str = "BTC/USDT"
     market: Literal["spot", "futures"] = "spot"
     timeframe: Literal["1m", "5m", "15m", "1h", "4h", "1d"] = "1h"
-    watchlist: list[dict[str, str]] = Field(default_factory=default_watchlist)
+    watchlist: list[dict[str, Any]] = Field(default_factory=default_watchlist)
+    watchlist_tags: list[dict[str, Any]] = Field(default_factory=list)
 
     # 账户与风控参数
     paper_initial_usdt: float = Field(default=500.0, ge=10.0)
@@ -298,7 +395,9 @@ class BotConfig(BaseModel):
 
     def model_post_init(self, context: Any, /) -> None:
         _ = context
-        self.watchlist = validate_watchlist(self.watchlist, self.symbol, self.market)
+        self.watchlist_tags = validate_watchlist_tags(self.watchlist_tags)
+        valid_ids = {t["id"] for t in self.watchlist_tags}
+        self.watchlist = validate_watchlist(self.watchlist, valid_tag_ids=valid_ids)
 
 
 def load_env_settings() -> EnvSettings:
