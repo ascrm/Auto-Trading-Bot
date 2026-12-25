@@ -1,11 +1,17 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { MOCK_WATCHLIST_ITEMS, MOCK_WATCHLIST_TAGS } from "@/api/mock/mockData";
+import { DEFAULT_WATCHLIST_GROUP_ID, MOCK_WATCHLIST_GROUPS } from "@/api/mock/mockData";
 import { useSystemStore } from "@/stores/useSystemStore";
-import type { MarketType, TagColorKey, WatchlistItem, WatchlistTag } from "@/types/market";
+import type { MarketType, WatchlistGroup, WatchlistItem, WatchlistSymbolRef } from "@/types/market";
 import { normalizeBinanceSymbol } from "@/utils/format";
 
-export type WatchlistSyncHandler = (items: WatchlistItem[], tags: WatchlistTag[]) => Promise<void>;
+export { DEFAULT_WATCHLIST_GROUP_ID };
+
+const DEFAULT_GROUP_NAME = "合约";
+const MAX_GROUPS = 20;
+const MAX_GROUP_ITEMS = 100;
+
+export type WatchlistSyncHandler = (groups: WatchlistGroup[]) => Promise<void>;
 
 let syncHandler: WatchlistSyncHandler | null = null;
 let syncQueue: Promise<void> = Promise.resolve();
@@ -14,274 +20,417 @@ export function setWatchlistSyncHandler(handler: WatchlistSyncHandler | null): v
   syncHandler = handler;
 }
 
-function enqueueSync(items: WatchlistItem[], tags: WatchlistTag[]): void {
+function cloneGroups(groups: WatchlistGroup[]): WatchlistGroup[] {
+  return groups.map((g) => ({
+    id: g.id,
+    name: g.name,
+    isDefault: Boolean(g.isDefault),
+    items: g.items.map((ref) => ({ symbol: ref.symbol, market: ref.market })),
+  }));
+}
+
+function enqueueSync(groups: WatchlistGroup[]): void {
   if (useSystemStore.getState().mockMode || !syncHandler) return;
-  const itemsCopy = items.map((item) => ({ ...item, tagIds: [...item.tagIds] }));
-  const tagsCopy = tags.map((tag) => ({ ...tag }));
+  const payload = cloneGroups(groups);
   const handler = syncHandler;
   syncQueue = syncQueue
     .catch(() => undefined)
-    .then(() => handler(itemsCopy, tagsCopy))
+    .then(() => handler(payload))
     .catch(() => undefined);
 }
 
-function normalizeItems(items: WatchlistItem[], tags: WatchlistTag[]): WatchlistItem[] {
-  const validTagIds = new Set(tags.map((t) => t.id));
-  const seen = new Set<string>();
-  const out: WatchlistItem[] = [];
-  for (const raw of items) {
-    const symbol = normalizeBinanceSymbol(raw.symbol);
-    const market: MarketType = raw.market === "spot" ? "spot" : "futures";
-    const key = `${market}:${symbol}`;
-    if (!symbol || seen.has(key)) continue;
-    seen.add(key);
-    const tagIds = Array.from(
-      new Set((raw.tagIds ?? []).filter((id) => validTagIds.has(id)))
-    );
-    out.push({
-      symbol,
-      market,
-      label: raw.label ?? "",
-      tagIds,
-      addedAtTs: Number.isFinite(raw.addedAtTs) ? raw.addedAtTs : 0,
+function normalizeGroups(rawGroups: WatchlistGroup[]): WatchlistGroup[] {
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  let defaultFound = false;
+  const out: WatchlistGroup[] = [];
+
+  for (const raw of rawGroups) {
+    const isDefault =
+      !defaultFound && (raw.id === DEFAULT_WATCHLIST_GROUP_ID || Boolean(raw.isDefault));
+    let id = raw.id.trim();
+    let name = raw.name.trim();
+    if (isDefault) {
+      defaultFound = true;
+      id = DEFAULT_WATCHLIST_GROUP_ID;
+      name = DEFAULT_GROUP_NAME;
+    } else {
+      if (!name || name.length > 12) continue;
+      if (!id || id === DEFAULT_WATCHLIST_GROUP_ID || seenIds.has(id)) {
+        id = makeGroupId();
+      }
+    }
+    const nameKey = name.toLowerCase();
+    if (seenNames.has(nameKey)) continue;
+    seenIds.add(id);
+    seenNames.add(nameKey);
+
+    const seenPairs = new Set<string>();
+    const items: WatchlistSymbolRef[] = [];
+    for (const ref of raw.items ?? []) {
+      const symbol = normalizeBinanceSymbol(ref.symbol);
+      const market: MarketType = ref.market === "spot" ? "spot" : "futures";
+      const key = `${market}:${symbol}`;
+      if (!symbol || seenPairs.has(key)) continue;
+      if (items.length >= MAX_GROUP_ITEMS) break;
+      seenPairs.add(key);
+      items.push({ symbol, market });
+    }
+    out.push({ id, name, isDefault, items });
+  }
+
+  if (!defaultFound) {
+    out.unshift({
+      id: DEFAULT_WATCHLIST_GROUP_ID,
+      name: DEFAULT_GROUP_NAME,
+      isDefault: true,
+      items: [],
     });
   }
   return out;
 }
 
-function normalizeTags(tags: WatchlistTag[]): WatchlistTag[] {
-  return [...tags]
-    .sort((a, b) => a.order - b.order)
-    .map((tag, idx) => ({ ...tag, order: idx }));
+function deriveItems(groups: WatchlistGroup[]): WatchlistItem[] {
+  const seen = new Set<string>();
+  const out: WatchlistItem[] = [];
+  for (const g of groups) {
+    for (const ref of g.items) {
+      const key = `${ref.market}:${ref.symbol}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        symbol: ref.symbol,
+        market: ref.market,
+        label: "",
+        tagIds: [],
+        addedAtTs: 0,
+      });
+    }
+  }
+  return out;
 }
 
-function cloneItems(items: WatchlistItem[]): WatchlistItem[] {
-  return items.map((item) => ({ ...item, tagIds: [...item.tagIds] }));
-}
-
-function cloneTags(tags: WatchlistTag[]): WatchlistTag[] {
-  return tags.map((tag) => ({ ...tag }));
-}
-
-function makeTagId(): string {
+function makeGroupId(): string {
   const rand = Math.random().toString(16).slice(2, 8);
-  return `tag_${Date.now().toString(36)}_${rand}`;
+  return `grp_${Date.now().toString(36)}_${rand}`;
 }
 
-export interface ToggleFavoriteInput {
-  symbol: string;
-  market: MarketType;
-  label?: string;
-}
-
-export interface ToggleFavoriteResult {
-  added: boolean;
-  item: WatchlistItem;
-  removedItem?: WatchlistItem;
-}
-
-export interface TagMutationResult {
+export interface GroupMutationResult {
   ok: boolean;
   error?: string;
-  tag?: WatchlistTag;
+  group?: WatchlistGroup;
+}
+
+export interface SymbolRemovalLocation {
+  groupId: string;
+  index: number;
+}
+
+export interface ToggleDefaultFavoriteResult {
+  added: boolean;
+  removedFrom: SymbolRemovalLocation[];
 }
 
 interface WatchlistState {
+  groups: WatchlistGroup[];
   items: WatchlistItem[];
-  tags: WatchlistTag[];
-  mockItems: WatchlistItem[];
-  mockTags: WatchlistTag[];
+  activeGroupId: string;
+  mockGroups: WatchlistGroup[];
   hydrated: boolean;
-  hydrate: (items: WatchlistItem[], tags: WatchlistTag[]) => void;
+  setActiveGroupId: (id: string) => void;
+  hydrateGroups: (rawGroups: WatchlistGroup[]) => void;
   loadMockCache: () => void;
-  toggleFavorite: (input: ToggleFavoriteInput) => ToggleFavoriteResult;
-  restoreFavorite: (item: WatchlistItem) => void;
-  createTag: (name: string, color: TagColorKey) => TagMutationResult;
-  updateTag: (id: string, patch: { name?: string; color?: TagColorKey }) => TagMutationResult;
-  moveTag: (id: string, direction: "up" | "down") => void;
-  deleteTag: (id: string) => void;
-  toggleItemTag: (symbol: string, market: MarketType, tagId: string) => void;
+  addSymbolToGroup: (groupId: string, symbol: string, market: MarketType) => boolean;
+  removeSymbolFromGroup: (
+    groupId: string,
+    symbol: string,
+    market: MarketType
+  ) => { removed: boolean; index: number };
+  restoreSymbolToGroup: (
+    groupId: string,
+    symbol: string,
+    market: MarketType,
+    index?: number
+  ) => void;
+  toggleDefaultFavorite: (symbol: string, market: MarketType) => ToggleDefaultFavoriteResult;
+  restoreMultiGroupFavorite: (
+    symbol: string,
+    market: MarketType,
+    locations: SymbolRemovalLocation[]
+  ) => void;
+  reorderSymbolInGroup: (groupId: string, fromIndex: number, toIndex: number) => void;
+  createGroup: (rawName: string) => GroupMutationResult;
+  renameGroup: (groupId: string, rawName: string) => GroupMutationResult;
+  moveGroup: (groupId: string, direction: "up" | "down") => void;
+  reorderGroups: (fromIndex: number, toIndex: number) => void;
+  deleteGroup: (groupId: string) => GroupMutationResult;
 }
+
+const initialGroups = normalizeGroups(cloneGroups(MOCK_WATCHLIST_GROUPS));
 
 export const useWatchlistStore = create<WatchlistState>()(
   persist(
     (set, get) => {
-      const commit = (nextItems: WatchlistItem[], nextTags: WatchlistTag[]) => {
-        const cleanTags = normalizeTags(nextTags);
-        const cleanItems = normalizeItems(nextItems, cleanTags);
-        const isMock = useSystemStore.getState().mockMode;
-        if (isMock) {
+      const commit = (nextGroups: WatchlistGroup[], nextActiveGroupId?: string) => {
+        const cleanGroups = normalizeGroups(nextGroups);
+        const cleanItems = deriveItems(cleanGroups);
+        const candidateActive = nextActiveGroupId ?? get().activeGroupId;
+        const resolvedActive = cleanGroups.some((g) => g.id === candidateActive)
+          ? candidateActive
+          : DEFAULT_WATCHLIST_GROUP_ID;
+
+        if (useSystemStore.getState().mockMode) {
           set({
+            groups: cleanGroups,
             items: cleanItems,
-            tags: cleanTags,
-            mockItems: cloneItems(cleanItems),
-            mockTags: cloneTags(cleanTags),
+            activeGroupId: resolvedActive,
+            mockGroups: cloneGroups(cleanGroups),
             hydrated: true,
           });
         } else {
           set({
+            groups: cleanGroups,
             items: cleanItems,
-            tags: cleanTags,
+            activeGroupId: resolvedActive,
             hydrated: true,
           });
-          enqueueSync(cleanItems, cleanTags);
+          enqueueSync(cleanGroups);
         }
       };
 
       return {
-        items: cloneItems(MOCK_WATCHLIST_ITEMS),
-        tags: cloneTags(MOCK_WATCHLIST_TAGS),
-        mockItems: cloneItems(MOCK_WATCHLIST_ITEMS),
-        mockTags: cloneTags(MOCK_WATCHLIST_TAGS),
+        groups: initialGroups,
+        items: deriveItems(initialGroups),
+        activeGroupId: DEFAULT_WATCHLIST_GROUP_ID,
+        mockGroups: cloneGroups(initialGroups),
         hydrated: false,
 
-        hydrate: (rawItems, rawTags) => {
-          const cleanTags = normalizeTags(rawTags);
-          const cleanItems = normalizeItems(rawItems, cleanTags);
-          set({ items: cleanItems, tags: cleanTags, hydrated: true });
+        setActiveGroupId: (id) => {
+          const { groups } = get();
+          if (groups.some((g) => g.id === id)) {
+            set({ activeGroupId: id });
+          }
+        },
+
+        hydrateGroups: (rawGroups) => {
+          const cleanGroups = normalizeGroups(rawGroups);
+          const cleanItems = deriveItems(cleanGroups);
+          const curActive = get().activeGroupId;
+          const resolvedActive = cleanGroups.some((g) => g.id === curActive)
+            ? curActive
+            : DEFAULT_WATCHLIST_GROUP_ID;
+          set({
+            groups: cleanGroups,
+            items: cleanItems,
+            activeGroupId: resolvedActive,
+            hydrated: true,
+          });
         },
 
         loadMockCache: () => {
-          const { mockItems, mockTags } = get();
-          const cleanTags = normalizeTags(mockTags);
-          const cleanItems = normalizeItems(mockItems, cleanTags);
-          set({ items: cleanItems, tags: cleanTags, hydrated: true });
+          const cleanGroups = normalizeGroups(get().mockGroups);
+          const cleanItems = deriveItems(cleanGroups);
+          const curActive = get().activeGroupId;
+          const resolvedActive = cleanGroups.some((g) => g.id === curActive)
+            ? curActive
+            : DEFAULT_WATCHLIST_GROUP_ID;
+          set({
+            groups: cleanGroups,
+            items: cleanItems,
+            activeGroupId: resolvedActive,
+            hydrated: true,
+          });
         },
 
-        toggleFavorite: ({ symbol, market, label }) => {
+        addSymbolToGroup: (groupId, symbol, market) => {
           const normSym = normalizeBinanceSymbol(symbol);
-          const { items, tags } = get();
-          const idx = items.findIndex((i) => i.symbol === normSym && i.market === market);
-          if (idx >= 0) {
-            const removed = { ...items[idx], tagIds: [...items[idx].tagIds] };
-            const nextItems = items.filter((_, i) => i !== idx);
-            commit(nextItems, tags);
-            return { added: false, item: removed, removedItem: removed };
+          const { groups } = get();
+          const target = groups.find((g) => g.id === groupId);
+          if (!target) return false;
+          if (target.items.some((r) => r.symbol === normSym && r.market === market)) {
+            return false;
           }
-          const created: WatchlistItem = {
-            symbol: normSym,
-            market,
-            label: label ?? `${normSym.replace(/USDT$/, "")} ${market === "futures" ? "永续" : "现货"}`,
-            tagIds: [],
-            addedAtTs: Date.now(),
-          };
-          commit([created, ...items], tags);
-          return { added: true, item: created };
-        },
-
-        restoreFavorite: (item) => {
-          const { items, tags } = get();
-          const normSym = normalizeBinanceSymbol(item.symbol);
-          const exists = items.some((i) => i.symbol === normSym && i.market === item.market);
-          if (exists) return;
-          commit([{ ...item, symbol: normSym, tagIds: [...item.tagIds] }, ...items], tags);
-        },
-
-        createTag: (rawName, color) => {
-          const name = rawName.trim();
-          if (!name) return { ok: false, error: "标签名称不能为空" };
-          if (name.length > 12) return { ok: false, error: "标签名称最多 12 个字符" };
-          const { items, tags } = get();
-          if (tags.length >= 30) return { ok: false, error: "最多支持创建 30 个标签" };
-          if (tags.some((t) => t.name.toLowerCase() === name.toLowerCase())) {
-            return { ok: false, error: "标签名称已存在" };
-          }
-          const newTag: WatchlistTag = {
-            id: makeTagId(),
-            name,
-            color,
-            order: tags.length,
-          };
-          commit(items, [...tags, newTag]);
-          return { ok: true, tag: newTag };
-        },
-
-        updateTag: (id, patch) => {
-          const { items, tags } = get();
-          const target = tags.find((t) => t.id === id);
-          if (!target) return { ok: false, error: "未找到该标签" };
-
-          let nextName = target.name;
-          if (patch.name !== undefined) {
-            const trimmed = patch.name.trim();
-            if (!trimmed) return { ok: false, error: "标签名称不能为空" };
-            if (trimmed.length > 12) return { ok: false, error: "标签名称最多 12 个字符" };
-            if (tags.some((t) => t.id !== id && t.name.toLowerCase() === trimmed.toLowerCase())) {
-              return { ok: false, error: "标签名称已存在" };
-            }
-            nextName = trimmed;
-          }
-
-          const updated: WatchlistTag = {
-            ...target,
-            name: nextName,
-            color: patch.color ?? target.color,
-          };
-          commit(
-            items,
-            tags.map((t) => (t.id === id ? updated : t))
+          if (target.items.length >= MAX_GROUP_ITEMS) return false;
+          const next = groups.map((g) =>
+            g.id === groupId
+              ? { ...g, items: [...g.items, { symbol: normSym, market }] }
+              : g
           );
-          return { ok: true, tag: updated };
+          commit(next);
+          return true;
         },
 
-        moveTag: (id, direction) => {
-          const { items, tags } = get();
-          const sorted = normalizeTags(tags);
-          const idx = sorted.findIndex((t) => t.id === id);
-          if (idx < 0) return;
-          const swapIdx = direction === "up" ? idx - 1 : idx + 1;
-          if (swapIdx < 0 || swapIdx >= sorted.length) return;
-          const next = [...sorted];
-          const [moved] = next.splice(idx, 1);
-          next.splice(swapIdx, 0, moved);
-          commit(items, next);
-        },
-
-        deleteTag: (id) => {
-          const { items, tags } = get();
-          const nextTags = tags.filter((t) => t.id !== id);
-          const nextItems = items.map((item) => ({
-            ...item,
-            tagIds: item.tagIds.filter((tid) => tid !== id),
-          }));
-          commit(nextItems, nextTags);
-        },
-
-        toggleItemTag: (symbol, market, tagId) => {
+        removeSymbolFromGroup: (groupId, symbol, market) => {
           const normSym = normalizeBinanceSymbol(symbol);
-          const { items, tags } = get();
-          if (!tags.some((t) => t.id === tagId)) return;
+          const { groups } = get();
+          const target = groups.find((g) => g.id === groupId);
+          if (!target) return { removed: false, index: -1 };
+          const index = target.items.findIndex((r) => r.symbol === normSym && r.market === market);
+          if (index < 0) return { removed: false, index: -1 };
+          const next = groups.map((g) =>
+            g.id === groupId
+              ? { ...g, items: g.items.filter((_, i) => i !== index) }
+              : g
+          );
+          commit(next);
+          return { removed: true, index };
+        },
 
-          const idx = items.findIndex((i) => i.symbol === normSym && i.market === market);
-          if (idx < 0) {
-            const created: WatchlistItem = {
-              symbol: normSym,
-              market,
-              label: `${normSym.replace(/USDT$/, "")} ${market === "futures" ? "永续" : "现货"}`,
-              tagIds: [tagId],
-              addedAtTs: Date.now(),
-            };
-            commit([created, ...items], tags);
+        restoreSymbolToGroup: (groupId, symbol, market, index) => {
+          const normSym = normalizeBinanceSymbol(symbol);
+          const { groups } = get();
+          const target = groups.find((g) => g.id === groupId);
+          if (!target) return;
+          if (target.items.some((r) => r.symbol === normSym && r.market === market)) return;
+          const items = [...target.items];
+          const insertAt =
+            index !== undefined && index >= 0 && index <= items.length ? index : items.length;
+          items.splice(insertAt, 0, { symbol: normSym, market });
+          commit(groups.map((g) => (g.id === groupId ? { ...g, items } : g)));
+        },
+
+        toggleDefaultFavorite: (symbol, market) => {
+          const normSym = normalizeBinanceSymbol(symbol);
+          const { groups } = get();
+          const locations: SymbolRemovalLocation[] = [];
+          for (const g of groups) {
+            const idx = g.items.findIndex((r) => r.symbol === normSym && r.market === market);
+            if (idx >= 0) {
+              locations.push({ groupId: g.id, index: idx });
+            }
+          }
+          if (locations.length > 0) {
+            const next = groups.map((g) => ({
+              ...g,
+              items: g.items.filter((r) => !(r.symbol === normSym && r.market === market)),
+            }));
+            commit(next);
+            return { added: false, removedFrom: locations };
+          }
+          const next = groups.map((g) =>
+            g.id === DEFAULT_WATCHLIST_GROUP_ID
+              ? { ...g, items: [...g.items, { symbol: normSym, market }] }
+              : g
+          );
+          commit(next);
+          return { added: true, removedFrom: [] };
+        },
+
+        restoreMultiGroupFavorite: (symbol, market, locations) => {
+          const normSym = normalizeBinanceSymbol(symbol);
+          const { groups } = get();
+          const locMap = new Map(locations.map((loc) => [loc.groupId, loc.index]));
+          const next = groups.map((g) => {
+            if (!locMap.has(g.id)) return g;
+            if (g.items.some((r) => r.symbol === normSym && r.market === market)) return g;
+            const items = [...g.items];
+            const rawIdx = locMap.get(g.id) ?? items.length;
+            const insertAt = rawIdx >= 0 && rawIdx <= items.length ? rawIdx : items.length;
+            items.splice(insertAt, 0, { symbol: normSym, market });
+            return { ...g, items };
+          });
+          commit(next);
+        },
+
+        reorderSymbolInGroup: (groupId, fromIndex, toIndex) => {
+          if (fromIndex === toIndex) return;
+          const { groups } = get();
+          const target = groups.find((g) => g.id === groupId);
+          if (!target) return;
+          if (
+            fromIndex < 0 ||
+            toIndex < 0 ||
+            fromIndex >= target.items.length ||
+            toIndex >= target.items.length
+          ) {
             return;
           }
+          const items = [...target.items];
+          const [moved] = items.splice(fromIndex, 1);
+          items.splice(toIndex, 0, moved);
+          commit(groups.map((g) => (g.id === groupId ? { ...g, items } : g)));
+        },
 
-          const target = items[idx];
-          const hasTag = target.tagIds.includes(tagId);
-          const nextTagIds = hasTag
-            ? target.tagIds.filter((tid) => tid !== tagId)
-            : [...target.tagIds, tagId];
-          const nextItems = items.map((item, i) =>
-            i === idx ? { ...item, tagIds: nextTagIds } : item
-          );
-          commit(nextItems, tags);
+        createGroup: (rawName) => {
+          const name = rawName.trim();
+          if (!name) return { ok: false, error: "分组名称不能为空" };
+          if (name.length > 12) return { ok: false, error: "分组名称须为 1–12 个字符" };
+          const { groups } = get();
+          if (groups.length >= MAX_GROUPS) return { ok: false, error: `最多支持 ${MAX_GROUPS} 个分组` };
+          if (groups.some((g) => g.name.toLowerCase() === name.toLowerCase())) {
+            return { ok: false, error: "分组名称已存在" };
+          }
+          const newGroup: WatchlistGroup = {
+            id: makeGroupId(),
+            name,
+            isDefault: false,
+            items: [],
+          };
+          commit([...groups, newGroup], newGroup.id);
+          return { ok: true, group: newGroup };
+        },
+
+        renameGroup: (groupId, rawName) => {
+          const name = rawName.trim();
+          if (!name) return { ok: false, error: "分组名称不能为空" };
+          if (name.length > 12) return { ok: false, error: "分组名称须为 1–12 个字符" };
+          const { groups } = get();
+          const target = groups.find((g) => g.id === groupId);
+          if (!target) return { ok: false, error: "未找到该分组" };
+          if (target.isDefault || target.id === DEFAULT_WATCHLIST_GROUP_ID) {
+            return { ok: false, error: "默认「合约」分组不支持重命名" };
+          }
+          if (groups.some((g) => g.id !== groupId && g.name.toLowerCase() === name.toLowerCase())) {
+            return { ok: false, error: "分组名称已存在" };
+          }
+          commit(groups.map((g) => (g.id === groupId ? { ...g, name } : g)));
+          return { ok: true };
+        },
+
+        moveGroup: (groupId, direction) => {
+          const { groups } = get();
+          const idx = groups.findIndex((g) => g.id === groupId);
+          if (idx < 0) return;
+          const swapIdx = direction === "up" ? idx - 1 : idx + 1;
+          if (swapIdx < 0 || swapIdx >= groups.length) return;
+          const next = [...groups];
+          const [moved] = next.splice(idx, 1);
+          next.splice(swapIdx, 0, moved);
+          commit(next);
+        },
+
+        reorderGroups: (fromIndex, toIndex) => {
+          if (fromIndex === toIndex) return;
+          const { groups } = get();
+          if (fromIndex < 0 || toIndex < 0 || fromIndex >= groups.length || toIndex >= groups.length) {
+            return;
+          }
+          const next = [...groups];
+          const [moved] = next.splice(fromIndex, 1);
+          next.splice(toIndex, 0, moved);
+          commit(next);
+        },
+
+        deleteGroup: (groupId) => {
+          const { groups, activeGroupId } = get();
+          const target = groups.find((g) => g.id === groupId);
+          if (!target) return { ok: false, error: "未找到该分组" };
+          if (target.isDefault || target.id === DEFAULT_WATCHLIST_GROUP_ID) {
+            return { ok: false, error: "默认「合约」分组不可删除" };
+          }
+          const next = groups.filter((g) => g.id !== groupId);
+          const nextActive =
+            activeGroupId === groupId ? DEFAULT_WATCHLIST_GROUP_ID : activeGroupId;
+          commit(next, nextActive);
+          return { ok: true };
         },
       };
     },
     {
-      name: "quant-terminal-watchlist",
+      name: "quant-terminal-watchlist-v2",
       partialize: (state) => ({
-        mockItems: state.mockItems,
-        mockTags: state.mockTags,
+        mockGroups: state.mockGroups,
+        activeGroupId: state.activeGroupId,
       }),
     }
   )

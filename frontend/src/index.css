@@ -79,6 +79,17 @@ body {
   }
 }
 
+@keyframes uiDialogIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48.5%) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
 @keyframes uiFadeIn {
   from {
     opacity: 0;
@@ -100,12 +111,18 @@ body {
   animation: uiPopIn 120ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.ui-dialog-in {
+  animation: uiDialogIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
 .ui-fade-in {
   animation: uiFadeIn 120ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ui-pop-in {
+  .ui-pop-in,
+  .ui-dialog-in {
     animation: uiFadeIn 120ms ease-out;
   }
 }

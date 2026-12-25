@@ -1,10 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
-import { AlertTriangle, Pause, Play, RefreshCw, ShieldAlert, SlidersHorizontal, Star, Trash2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  Pause,
+  Play,
+  ShieldAlert,
+  SlidersHorizontal,
+  Star,
+  Trash2,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import { z } from "zod";
 import {
@@ -13,15 +24,18 @@ import {
   closePosition,
   controlStrategy,
   fetchKlines,
+  fetchMarketSymbols,
   fetchSettings,
   placeOrder,
   updatePositionProtection,
 } from "@/api/endpoints";
 import { generateMockTerminalMarkers } from "@/api/mock/mockData";
-import { KLineChart, type ChartPriceLine, type KLineIndicatorsState } from "@/components/charts/KLineChart";
-import { TagAssignPopover, type TagAssignTarget } from "@/components/market/TagAssignPopover";
-import { TagManagerDialog } from "@/components/market/TagManagerDialog";
-import { TerminalWatchlistSidebar } from "@/components/market/TerminalWatchlistSidebar";
+import {
+  KLineChart,
+  type ChartPriceLine,
+  type KLineIndicatorsState,
+} from "@/components/charts/KLineChart";
+import { SymbolPickerModal } from "@/components/market/SymbolPickerModal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -33,8 +47,20 @@ import {
 } from "@/components/ui/dialog";
 import { FormField } from "@/components/ui/form-field";
 import { NumberInput } from "@/components/ui/number-input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { SegmentedControl } from "@/components/ui/segmented-control";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { wsClient } from "@/services/wsClient";
 import { isUpstreamDegraded, tickerKey, useMarketStore } from "@/stores/useMarketStore";
@@ -43,6 +69,7 @@ import { useTradingStore } from "@/stores/useTradingStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { KLineBar, KLineInterval, MarketType } from "@/types/market";
 import type { Order, Position, StrategyLogItem, StrategyLogLevel } from "@/types/trading";
+import { cn } from "@/utils/cn";
 import {
   formatCountdown,
   formatPct,
@@ -51,7 +78,6 @@ import {
   formatSignedUsdt,
   formatTime,
   formatUsdt,
-  formatVolume,
   pnlColorClass,
 } from "@/utils/format";
 import {
@@ -63,7 +89,46 @@ import {
   toDec,
 } from "@/utils/math";
 
-const INTERVALS: KLineInterval[] = ["1m", "5m", "15m", "1h", "4h", "1d"];
+const DEFAULT_INDICATORS: KLineIndicatorsState = {
+  ma: false,
+  ema200: true,
+  boll: false,
+  dc20: true,
+  volume: true,
+  macd: false,
+  showMarkers: false,
+  showPriceLines: true,
+};
+
+const INDICATOR_GROUPS: Array<{
+  title: string;
+  items: Array<{ key: keyof KLineIndicatorsState; label: string }>;
+}> = [
+  {
+    title: "主图叠加",
+    items: [
+      { key: "ema200", label: "EMA200" },
+      { key: "dc20", label: "DC20 (唐奇安通道)" },
+      { key: "ma", label: "MA (7/25/99)" },
+      { key: "boll", label: "BOLL" },
+    ],
+  },
+  {
+    title: "副图指标",
+    items: [
+      { key: "volume", label: "VOL (成交量)" },
+      { key: "macd", label: "MACD" },
+    ],
+  },
+  {
+    title: "交易图层",
+    items: [
+      { key: "showPriceLines", label: "持仓 / 止盈止损线" },
+      { key: "showMarkers", label: "策略买卖点" },
+    ],
+  },
+];
+
 const LOG_LEVELS: Array<"ALL" | StrategyLogLevel> = ["ALL", "INFO", "SIGNAL", "ORDER", "RISK", "ERROR"];
 
 const orderSchema = z
@@ -98,60 +163,62 @@ function makeClientOrderId(): string {
   return `b_ui_ord_${Date.now()}_${rand}`.slice(0, 36);
 }
 
-function TickerHeaderBar({
+function TerminalTopBar({
   fallbackPrice,
-  isFetching,
-  onRefresh,
-  onOpenWatchlistSearch,
-  onOpenTagAssign,
+  indicators,
+  onToggleIndicator,
+  onResetIndicators,
+  onOpenPicker,
 }: {
   fallbackPrice: number;
-  isFetching: boolean;
-  onRefresh: () => void;
-  onOpenWatchlistSearch: () => void;
-  onOpenTagAssign: (target: TagAssignTarget) => void;
+  indicators: KLineIndicatorsState;
+  onToggleIndicator: (key: keyof KLineIndicatorsState) => void;
+  onResetIndicators: () => void;
+  onOpenPicker: (view?: "browse" | "manage") => void;
 }) {
   const activeSymbol = useMarketStore((s) => s.activeSymbol);
   const activeMarket = useMarketStore((s) => s.activeMarket);
+  const interval = useMarketStore((s) => s.interval);
+  const setIntervalTf = useMarketStore((s) => s.setInterval);
   const ticker = useMarketStore((s) => s.tickers[tickerKey(s.activeMarket, s.activeSymbol)]);
+  const groups = useWatchlistStore((s) => s.groups);
   const watchlistItems = useWatchlistStore((s) => s.items);
-  const toggleFavorite = useWatchlistStore((s) => s.toggleFavorite);
-  const restoreFavorite = useWatchlistStore((s) => s.restoreFavorite);
+  const toggleDefaultFavorite = useWatchlistStore((s) => s.toggleDefaultFavorite);
+  const restoreMultiGroupFavorite = useWatchlistStore((s) => s.restoreMultiGroupFavorite);
+
   const [countdown, setCountdown] = useState("--");
   const [flashClass, setFlashClass] = useState("");
   const prevPriceRef = useRef<number | null>(null);
 
-  const favItem = useMemo(
-    () => watchlistItems.find((i) => i.symbol === activeSymbol && i.market === activeMarket) ?? null,
+  const isFavorite = useMemo(
+    () => watchlistItems.some((i) => i.symbol === activeSymbol && i.market === activeMarket),
     [watchlistItems, activeSymbol, activeMarket]
   );
 
-  const handleToggleFav = (anchorEl: HTMLElement | null) => {
-    const res = toggleFavorite({
-      symbol: activeSymbol,
-      market: activeMarket,
-      label: `${activeSymbol.replace(/USDT$/, "")} ${activeMarket === "futures" ? "永续" : "现货"}`,
-    });
+  const enabledIndicatorCount = useMemo(
+    () => Object.values(indicators).filter(Boolean).length,
+    [indicators]
+  );
+
+  const handleToggleFav = () => {
+    const res = toggleDefaultFavorite(activeSymbol, activeMarket);
     if (res.added) {
-      toast.success(`已加入自选：${res.item.symbol}`, {
-        action: {
-          label: "打标签",
-          onClick: () =>
-            onOpenTagAssign({
-              symbol: res.item.symbol,
-              market: res.item.market,
-              label: res.item.label,
-              anchorEl,
-            }),
-        },
-      });
-    } else if (res.removedItem) {
-      const removed = res.removedItem;
-      toast(`已移出自选：${removed.symbol}`, {
+      if (groups.length > 1) {
+        toast.success(`已加入「合约」分组：${activeSymbol}`, {
+          action: {
+            label: "调整分组",
+            onClick: () => onOpenPicker("manage"),
+          },
+        });
+      } else {
+        toast.success(`已加入「合约」分组：${activeSymbol}`);
+      }
+    } else if (res.removedFrom.length > 0) {
+      toast(`已移出自选：${activeSymbol}`, {
         duration: 4000,
         action: {
           label: "撤销",
-          onClick: () => restoreFavorite(removed),
+          onClick: () => restoreMultiGroupFavorite(activeSymbol, activeMarket, res.removedFrom),
         },
       });
     }
@@ -170,7 +237,7 @@ function TickerHeaderBar({
     if (!next) return;
     if (prevPriceRef.current !== null && prevPriceRef.current !== next) {
       setFlashClass(next > prevPriceRef.current ? "flash-up" : "flash-down");
-      const timer = window.setTimeout(() => setFlashClass(""), 260);
+      const timer = window.setTimeout(() => setFlashClass(""), 250);
       prevPriceRef.current = next;
       return () => window.clearTimeout(timer);
     }
@@ -179,84 +246,169 @@ function TickerHeaderBar({
   }, [ticker?.last]);
 
   useEffect(() => {
+    if (activeMarket !== "futures") return undefined;
     const tick = () => setCountdown(formatCountdown(ticker?.nextFundingTs));
     tick();
     const t = window.setInterval(tick, 1000);
     return () => window.clearInterval(t);
-  }, [ticker?.nextFundingTs]);
+  }, [activeMarket, ticker?.nextFundingTs]);
 
   const lastPrice = ticker?.last ?? fallbackPrice;
 
   return (
-    <div className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-line bg-panel px-3">
-      <div className="flex items-center gap-3 min-w-0 overflow-x-auto">
-        <div className="flex items-center gap-1.5 shrink-0">
+    <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line bg-panel px-3">
+      <div className="flex min-w-0 items-center gap-3 overflow-x-auto">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
-            aria-label={favItem ? "移出自选" : "加入自选"}
-            title={favItem ? "移出自选" : "加入自选"}
-            onClick={(e) => handleToggleFav(e.currentTarget)}
-            className={`flex h-7 w-7 items-center justify-center rounded transition-colors hover:bg-hover ${
-              favItem ? "text-[#F0B90B]" : "text-muted hover:text-[#F0B90B]"
-            }`}
+            aria-label={isFavorite ? "移出自选" : "加入自选"}
+            title={isFavorite ? "移出自选" : "加入默认「合约」分组"}
+            onClick={handleToggleFav}
+            className={cn(
+              "flex h-7 w-7 items-center justify-center rounded transition-colors hover:bg-hover",
+              isFavorite ? "text-[#F0B90B]" : "text-muted hover:text-[#F0B90B]"
+            )}
           >
-            <Star className={`h-4 w-4 ${favItem ? "fill-current" : ""}`} />
+            <Star className={cn("h-4 w-4", isFavorite && "fill-current")} />
           </button>
 
           <button
             type="button"
-            onClick={onOpenWatchlistSearch}
-            title="展开左侧自选栏并搜索币种"
-            className="flex items-center gap-2 rounded px-1.5 py-1 transition-colors hover:bg-hover"
+            onClick={() => onOpenPicker("browse")}
+            title="打开选币与分组管理 (Ctrl+K)"
+            className="flex h-8 items-center gap-1.5 rounded-md border border-line bg-control px-2.5 transition-colors hover:border-line-strong hover:bg-hover"
           >
-            <span className="text-base font-semibold font-mono">{activeSymbol}</span>
-            <Badge variant={activeMarket === "futures" ? "accent" : "muted"}>
+            <span className="font-mono text-sm font-semibold text-ink">{activeSymbol}</span>
+            <span
+              className={cn(
+                "rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                activeMarket === "futures"
+                  ? "bg-accent/15 text-[#7fa4ff]"
+                  : "bg-elevated text-muted"
+              )}
+            >
               {activeMarket === "futures" ? "永续" : "现货"}
-            </Badge>
+            </span>
+            <ChevronDown className="h-3.5 w-3.5 text-muted" />
           </button>
         </div>
-        <span className={`rounded px-1.5 py-0.5 text-lg font-bold num ${pnlColorClass(ticker?.changePct)} ${flashClass}`}>
-          {formatPrice(lastPrice)}
-        </span>
-        <div className="flex items-center gap-4 text-xs shrink-0">
-          <div>
-            <span className="text-muted mr-1">24h涨跌</span>
-            <span className={`num font-medium ${pnlColorClass(ticker?.changePct)}`}>{formatPct(ticker?.changePct)}</span>
-          </div>
-          <div>
-            <span className="text-muted mr-1">24h高</span>
-            <span className="num text-ink">{formatPrice(ticker?.high)}</span>
-          </div>
-          <div>
-            <span className="text-muted mr-1">24h低</span>
-            <span className="num text-ink">{formatPrice(ticker?.low)}</span>
-          </div>
-          <div>
-            <span className="text-muted mr-1">24h额</span>
-            <span className="num text-ink">{formatVolume(ticker?.volume)}</span>
-          </div>
-          {activeMarket === "futures" ? (
-            <>
-              <div>
-                <span className="text-muted mr-1">标记价</span>
-                <span className="num text-ink">{formatPrice(ticker?.markPrice ?? lastPrice)}</span>
-              </div>
-              <div>
-                <span className="text-muted mr-1">资金费率</span>
-                <span className={`num ${pnlColorClass(ticker?.fundingRate)}`}>
-                  {ticker?.fundingRate !== undefined && ticker?.fundingRate !== null
-                    ? formatPct(ticker.fundingRate * 100, 4)
-                    : "--"}
-                </span>
-                <span className="num text-muted ml-1">({countdown})</span>
-              </div>
-            </>
-          ) : null}
+
+        <div className="h-5 w-px shrink-0 bg-line" />
+
+        <div className="flex shrink-0 items-baseline gap-2.5">
+          <span
+            className={cn(
+              "num rounded px-1 py-0.5 text-[18px] font-bold leading-none",
+              pnlColorClass(ticker?.changePct),
+              flashClass
+            )}
+          >
+            {formatPrice(lastPrice)}
+          </span>
+          <span className={cn("num text-xs font-medium", pnlColorClass(ticker?.changePct))}>
+            {formatPct(ticker?.changePct)}
+          </span>
         </div>
+
+        {activeMarket === "futures" ? (
+          <>
+            <div className="h-5 w-px shrink-0 bg-line" />
+            <div className="flex shrink-0 items-center gap-2 text-xs">
+              <span className="text-muted">资金费率</span>
+              <span className={cn("num font-medium", pnlColorClass(ticker?.fundingRate))}>
+                {ticker?.fundingRate !== undefined && ticker?.fundingRate !== null
+                  ? formatPct(ticker.fundingRate * 100, 4)
+                  : "--"}
+              </span>
+              <span className="num text-muted">{countdown}</span>
+            </div>
+          </>
+        ) : null}
       </div>
-      <Button variant="ghost" size="xs" onClick={onRefresh} disabled={isFetching}>
-        <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? "animate-spin" : ""}`} /> 刷新
-      </Button>
+
+      <div className="flex shrink-0 items-center gap-2">
+        <Select value={interval} onValueChange={(v) => setIntervalTf(v as KLineInterval)}>
+          <SelectTrigger size="sm" className="w-[82px] font-mono">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent align="end" className="w-[128px]">
+            <SelectGroup>
+              <SelectLabel>短周期</SelectLabel>
+              <SelectItem value="1m" className="font-mono">1m</SelectItem>
+              <SelectItem value="5m" className="font-mono">5m</SelectItem>
+              <SelectItem value="15m" className="font-mono">15m</SelectItem>
+            </SelectGroup>
+            <SelectSeparator />
+            <SelectGroup>
+              <SelectLabel>中周期</SelectLabel>
+              <SelectItem value="1h" className="font-mono">1h</SelectItem>
+              <SelectItem value="4h" className="font-mono">4h</SelectItem>
+            </SelectGroup>
+            <SelectSeparator />
+            <SelectGroup>
+              <SelectLabel>长周期</SelectLabel>
+              <SelectItem value="1d" className="font-mono">1d</SelectItem>
+              <SelectItem value="1w" className="font-mono">1w (1 周)</SelectItem>
+              <SelectItem value="1M" className="font-mono">1M (1 月)</SelectItem>
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+
+        <Popover>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              className="group flex h-8 items-center gap-1.5 rounded-md border border-line bg-control px-2.5 text-xs text-ink transition-colors hover:border-line-strong data-[state=open]:border-accent"
+            >
+              <span>
+                指标 (<span className="num">{enabledIndicatorCount}</span>)
+              </span>
+              <ChevronDown className="h-3.5 w-3.5 text-muted transition-transform duration-150 group-data-[state=open]:rotate-180" />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-[228px] p-1.5">
+            <div className="space-y-1">
+              {INDICATOR_GROUPS.map((group, gIdx) => (
+                <div key={group.title} className={gIdx > 0 ? "border-t border-line-subtle pt-1" : ""}>
+                  <div className="px-2 py-1 text-[11px] font-medium text-muted">{group.title}</div>
+                  {group.items.map(({ key, label }) => {
+                    const checked = indicators[key];
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => onToggleIndicator(key)}
+                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-ink transition-colors hover:bg-hover"
+                      >
+                        <span
+                          className={cn(
+                            "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border transition-colors",
+                            checked
+                              ? "border-accent bg-accent text-white"
+                              : "border-line-strong bg-control"
+                          )}
+                        >
+                          {checked ? <Check className="h-2.5 w-2.5 stroke-[3]" /> : null}
+                        </span>
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+              <div className="flex justify-end border-t border-line-subtle pt-1.5 px-1">
+                <button
+                  type="button"
+                  onClick={onResetIndicators}
+                  className="rounded px-2 py-1 text-xs text-muted transition-colors hover:bg-hover hover:text-ink"
+                >
+                  重置默认
+                </button>
+              </div>
+            </div>
+          </PopoverContent>
+        </Popover>
+      </div>
     </div>
   );
 }
@@ -265,27 +417,17 @@ function TerminalChartSection({
   activeSymbol,
   activeMarket,
   bars,
+  indicators,
 }: {
   activeSymbol: string;
   activeMarket: MarketType;
   bars: KLineBar[];
+  indicators: KLineIndicatorsState;
 }) {
   const interval = useMarketStore((s) => s.interval);
-  const setIntervalTf = useMarketStore((s) => s.setInterval);
   const positions = useTradingStore((s) => s.positions);
   const openOrders = useTradingStore((s) => s.openOrders);
   const mockMode = useSystemStore((s) => s.mockMode);
-
-  const [indicators, setIndicators] = useState<KLineIndicatorsState>({
-    ma: false,
-    ema200: true,
-    boll: false,
-    dc20: true,
-    volume: true,
-    macd: false,
-    showMarkers: true,
-    showPriceLines: true,
-  });
 
   useEffect(() => {
     const chs = [`kline:${activeMarket}:${activeSymbol}:${interval}`];
@@ -330,52 +472,8 @@ function TerminalChartSection({
     return lines;
   }, [positions, openOrders, activeSymbol]);
 
-  const toggleIndicator = (key: keyof KLineIndicatorsState) => {
-    setIndicators((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
-
   return (
-    <div className="flex h-full flex-col min-h-0 bg-canvas">
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line bg-panel/60 px-3 overflow-x-auto">
-        <SegmentedControl<KLineInterval>
-          size="xs"
-          aria-label="K线周期"
-          value={interval}
-          onValueChange={setIntervalTf}
-          className="shrink-0"
-          options={INTERVALS.map((iv) => ({ value: iv, label: <span className="font-mono">{iv}</span> }))}
-        />
-        <div className="flex items-center gap-1 shrink-0">
-          {([
-            ["ma", "MA"],
-            ["ema200", "EMA200"],
-            ["boll", "BOLL"],
-            ["dc20", "DC20"],
-            ["volume", "VOL"],
-            ["macd", "MACD"],
-            ["showPriceLines", "持仓线"],
-            ["showMarkers", "买卖点"],
-          ] as Array<[keyof KLineIndicatorsState, string]>).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => toggleIndicator(key)}
-              title={
-                key === "showMarkers" && terminalMarkers.length === 0
-                  ? "当前标的无策略信号标记"
-                  : undefined
-              }
-              className={`rounded border px-2 py-1 text-xs transition-colors ${
-                indicators[key]
-                  ? "border-accent/50 bg-accent/15 text-ink"
-                  : "border-transparent text-muted hover:bg-hover hover:text-ink"
-              } ${key === "showMarkers" && terminalMarkers.length === 0 ? "opacity-60" : ""}`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
+    <div className="flex h-full min-h-0 flex-col bg-canvas">
       <div className="flex-1 min-h-0">
         <KLineChart
           symbol={activeSymbol}
@@ -693,34 +791,40 @@ function AccountSummaryCard({ maxDrawdownPct }: { maxDrawdownPct: number }) {
   const warnRatio = limit * 0.7;
 
   return (
-    <div className="rounded border border-line bg-canvas p-2.5 space-y-1.5">
-      <div className="flex items-center justify-between">
-        <span className="text-xs text-muted">总权益 (USDT)</span>
-        <span className={`num text-xs ${pnlColorClass(balance.todayPnl)}`}>
+    <div className="shrink-0 border-b border-line px-3 py-3 space-y-1.5">
+      <div className="flex items-center justify-between text-xs">
+        <span className="text-muted">总权益 (USDT)</span>
+        <span className={cn("num font-medium", pnlColorClass(balance.todayPnl))}>
           今日 {formatSignedUsdt(balance.todayPnl)}
         </span>
       </div>
-      <div className="text-xl font-bold num leading-tight text-ink">{formatUsdt(balance.totalEquity)}</div>
-      <div className="grid grid-cols-2 gap-2 border-t border-line pt-1.5 text-xs">
-        <div>
-          <div className="text-muted">可用保证金</div>
-          <div className="num font-medium">{formatUsdt(balance.availableBalance)}</div>
-        </div>
-        <div className="text-right">
-          <div className="text-muted">未实现盈亏</div>
-          <div className={`num font-medium ${pnlColorClass(balance.unrealizedPnl)}`}>
+      <div className="num text-[22px] font-bold leading-tight text-ink">
+        {formatUsdt(balance.totalEquity)}
+      </div>
+      <div className="flex items-center justify-between text-xs text-muted">
+        <span>
+          可用保证金 <span className="num text-ink">{formatUsdt(balance.availableBalance)}</span>
+        </span>
+        <span>
+          未实现盈亏{" "}
+          <span className={cn("num font-medium", pnlColorClass(balance.unrealizedPnl))}>
             {formatSignedUsdt(balance.unrealizedPnl)}
-          </div>
-        </div>
+          </span>
+        </span>
       </div>
       <div className="space-y-1 pt-0.5">
-        <div className="flex justify-between text-xs text-muted num">
+        <div className="flex justify-between text-[11px] text-muted num">
           <span>峰值回撤</span>
-          <span>{killSwitch.drawdownPct.toFixed(2)}% / {limit}%</span>
+          <span>
+            {killSwitch.drawdownPct.toFixed(2)}% / {limit}%
+          </span>
         </div>
-        <div className="h-1.5 w-full overflow-hidden rounded-full bg-hover">
+        <div className="h-1 w-full overflow-hidden rounded-full bg-hover">
           <div
-            className={`h-full transition-all ${killSwitch.drawdownPct >= warnRatio ? "bg-down" : "bg-accent"}`}
+            className={cn(
+              "h-full transition-all",
+              killSwitch.drawdownPct >= warnRatio ? "bg-down" : "bg-accent"
+            )}
             style={{ width: `${Math.min(100, (killSwitch.drawdownPct / limit) * 100)}%` }}
           />
         </div>
@@ -729,22 +833,36 @@ function AccountSummaryCard({ maxDrawdownPct }: { maxDrawdownPct: number }) {
   );
 }
 
-function StrategyControlCard({ isLocked }: { isLocked: boolean }) {
+function StrategyControlPane({ isLocked }: { isLocked: boolean }) {
   const strategies = useTradingStore((s) => s.strategies);
   const killSwitch = useTradingStore((s) => s.killSwitchState);
   const anyRunning = strategies.some((s) => s.running);
 
   return (
-    <div className="rounded border border-line bg-canvas p-2.5 space-y-2">
-      <div className="flex items-center justify-between">
-        <span className="text-sm font-semibold">自动策略控制</span>
-        <Badge variant={killSwitch.systemHalted ? "down" : anyRunning ? "up" : "muted"}>
-          {killSwitch.systemHalted ? "风控熔断" : anyRunning ? "运行中" : "已暂停"}
-        </Badge>
+    <div className="flex flex-1 flex-col gap-3">
+      <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-canvas/70 px-2.5 py-2">
+        <div className="flex items-center gap-2 text-xs">
+          <span className="text-muted">状态</span>
+          <Badge variant={killSwitch.systemHalted ? "down" : anyRunning ? "up" : "muted"}>
+            {killSwitch.systemHalted ? "风控熔断" : anyRunning ? "运行中" : "已暂停"}
+          </Badge>
+        </div>
+        <Button
+          variant={anyRunning ? "danger" : "buy"}
+          size="xs"
+          disabled={!anyRunning && isLocked}
+          onClick={() => {
+            void controlStrategy({ action: anyRunning ? "PAUSE" : "START" })
+              .then(() => toast.info(anyRunning ? "已暂停全部策略" : "已启动自动策略"))
+              .catch((e: unknown) => toast.error(e instanceof Error ? e.message : "操作失败"));
+          }}
+        >
+          {anyRunning ? "暂停引擎" : "启动引擎"}
+        </Button>
       </div>
 
       {killSwitch.systemHalted ? (
-        <div className="rounded border border-down/40 bg-down/10 p-2 text-xs text-down space-y-1.5">
+        <div className="space-y-2 rounded-md border border-down/40 bg-down/10 p-2.5 text-xs text-down">
           <div className="flex items-center gap-1.5">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
             <span>{killSwitch.haltReason || "系统已触发熔断锁死"}</span>
@@ -764,65 +882,53 @@ function StrategyControlCard({ isLocked }: { isLocked: boolean }) {
         </div>
       ) : null}
 
-      <div className="space-y-1">
+      <div className="divide-y divide-line-subtle rounded-md border border-line bg-canvas/40">
         {strategies.map((st) => {
           const disableEnable = !st.enabled && isLocked;
           return (
-            <button
+            <div
               key={st.id}
-              type="button"
-              disabled={disableEnable}
-              onClick={() => {
-                void controlStrategy({ action: st.enabled ? "PAUSE" : "START", strategyId: st.id })
-                  .then(() => toast.info(`${st.name} 已${st.enabled ? "暂停" : "开启"}`))
-                  .catch((e: unknown) => toast.error(e instanceof Error ? e.message : "切换失败"));
-              }}
-              className={`flex w-full items-center justify-between rounded border px-2 py-1 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                st.enabled
-                  ? "border-up/40 bg-up/10 text-ink"
-                  : "border-line bg-panel text-muted hover:text-ink"
-              }`}
+              className="flex items-center justify-between gap-2 px-2.5 py-2.5"
             >
-              <span className="truncate font-medium">{st.name}</span>
-              <span className={`ml-2 shrink-0 text-xs font-mono ${st.enabled ? "text-up" : "text-muted"}`}>
-                {st.enabled ? "ON" : "OFF"}
-              </span>
-            </button>
+              <span className="truncate text-xs font-medium text-ink">{st.name}</span>
+              <Switch
+                checked={st.enabled}
+                disabled={disableEnable}
+                aria-label={`切换 ${st.name}`}
+                onCheckedChange={(checked) => {
+                  void controlStrategy({
+                    action: checked ? "START" : "PAUSE",
+                    strategyId: st.id,
+                  })
+                    .then(() => toast.info(`${st.name} 已${checked ? "开启" : "暂停"}`))
+                    .catch((e: unknown) =>
+                      toast.error(e instanceof Error ? e.message : "切换失败")
+                    );
+                }}
+              />
+            </div>
           );
         })}
       </div>
 
-      <div className="grid grid-cols-2 gap-1.5">
-        <Button
-          variant={anyRunning ? "danger" : "buy"}
-          size="sm"
-          disabled={!anyRunning && isLocked}
-          onClick={() => {
-            void controlStrategy({ action: anyRunning ? "PAUSE" : "START" })
-              .then(() => toast.info(anyRunning ? "已暂停全部策略" : "已启动自动策略"))
-              .catch((e: unknown) => toast.error(e instanceof Error ? e.message : "操作失败"));
-          }}
-        >
-          {anyRunning ? "暂停引擎" : "启动引擎"}
-        </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={isLocked}
-          onClick={() => {
-            void controlStrategy({ action: "SCAN_ONCE" })
-              .then(() => toast.success("已完成一轮全池扫描"))
-              .catch((e: unknown) => toast.error(e instanceof Error ? e.message : "扫描失败"));
-          }}
-        >
-          立即扫一轮
-        </Button>
-      </div>
+      <Button
+        variant="secondary"
+        size="sm"
+        className="w-full"
+        disabled={isLocked}
+        onClick={() => {
+          void controlStrategy({ action: "SCAN_ONCE" })
+            .then(() => toast.success("已完成一轮全池扫描"))
+            .catch((e: unknown) => toast.error(e instanceof Error ? e.message : "扫描失败"));
+        }}
+      >
+        手动扫一轮
+      </Button>
     </div>
   );
 }
 
-function OrderEntryCard({
+function OrderEntryPane({
   activeSymbol,
   activeMarket,
   fallbackPrice,
@@ -845,6 +951,7 @@ function OrderEntryCard({
   const lastPrice = tickerLast ?? fallbackPrice;
 
   const [sizePct, setSizePct] = useState(25);
+  const [tpslEnabled, setTpslEnabled] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pendingFatFinger, setPendingFatFinger] = useState<{
     values: OrderFormValues;
@@ -876,7 +983,9 @@ function OrderEntryCard({
   const estNotional = hasPositiveQty ? calcNotional(refOrderPrice, watchQty) : null;
   const estMargin = estNotional ? calcMargin(estNotional, leverage) : null;
   const estFee = estNotional ? calcFee(estNotional, feeRate) : null;
-  const estRR = calcRiskRewardRatio(watchSide, refOrderPrice, watchTp, watchSl);
+  const hasTpSl =
+    tpslEnabled && (toDec(watchTp).gt(0) || toDec(watchSl).gt(0));
+  const estRR = hasTpSl ? calcRiskRewardRatio(watchSide, refOrderPrice, watchTp, watchSl) : null;
 
   const applyPctSize = (pct: number) => {
     setSizePct(pct);
@@ -905,8 +1014,10 @@ function OrderEntryCard({
           values.type === "LIMIT" && toDec(values.price).gt(0)
             ? toDec(values.price).toNumber()
             : undefined,
-        tpPrice: toDec(values.tpPrice).gt(0) ? toDec(values.tpPrice).toNumber() : undefined,
-        slPrice: toDec(values.slPrice).gt(0) ? toDec(values.slPrice).toNumber() : undefined,
+        tpPrice:
+          tpslEnabled && toDec(values.tpPrice).gt(0) ? toDec(values.tpPrice).toNumber() : undefined,
+        slPrice:
+          tpslEnabled && toDec(values.slPrice).gt(0) ? toDec(values.slPrice).toNumber() : undefined,
       });
       toast.success(`已提交 ${activeSymbol} ${values.side === "LONG" ? "开多" : "开空"} 委托`);
       form.setValue("quantity", "");
@@ -940,15 +1051,10 @@ function OrderEntryCard({
 
   return (
     <>
-      <form onSubmit={onSubmitOrder} noValidate className="rounded border border-line bg-canvas p-2.5 space-y-2">
-        <div className="flex items-center justify-between">
-          <div className="text-sm font-semibold">快捷交易与干预</div>
-          {isSpot ? <Badge variant="warn">现货只读</Badge> : null}
-        </div>
-
+      <form onSubmit={onSubmitOrder} noValidate className="flex flex-1 flex-col gap-2.5">
         {isSpot ? (
           <div className="rounded border border-warn/40 bg-warn/10 px-2.5 py-2 text-xs text-warn">
-            当前为现货行情视图，快捷下单仅支持永续合约标的，请通过 Ctrl+K 切换至永续合约。
+            当前为现货行情视图，快捷下单仅支持永续合约标的，可通过 Ctrl+K 切换。
           </div>
         ) : null}
 
@@ -965,6 +1071,7 @@ function OrderEntryCard({
         />
 
         <SegmentedControl<"MARKET" | "LIMIT">
+          fullWidth
           size="sm"
           aria-label="委托类型"
           value={watchType}
@@ -981,10 +1088,10 @@ function OrderEntryCard({
             extra={
               <button
                 type="button"
-                className="text-[#6694ff] hover:underline"
+                className="text-[#7fa4ff] hover:underline"
                 onClick={() => form.setValue("price", formatPrice(lastPrice), { shouldValidate: true })}
               >
-                填入最新价
+                最新价
               </button>
             }
             error={form.formState.errors.price?.message}
@@ -1000,10 +1107,10 @@ function OrderEntryCard({
           </FormField>
         ) : null}
 
-        <div className="space-y-1">
+        <div className="space-y-1.5">
           <FormField
             label="下单数量"
-            extra={<span className="num">比例 {sizePct}%</span>}
+            extra={<span className="num text-muted">{sizePct}%</span>}
             error={form.formState.errors.quantity?.message}
           >
             <NumberInput
@@ -1021,46 +1128,49 @@ function OrderEntryCard({
             step={5}
             onValueChange={([v]) => applyPctSize(v)}
           />
-          <div className="grid grid-cols-5 gap-1">
-            {[10, 25, 50, 75, 100].map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => applyPctSize(p)}
-                className={`num rounded-md border py-1 text-xs transition-colors ${
-                  sizePct === p
-                    ? "border-accent/60 bg-accent/15 text-ink"
-                    : "border-line bg-control text-muted hover:border-line-strong hover:text-ink"
-                }`}
-              >
-                {p}%
-              </button>
-            ))}
+          <div className="num flex justify-between px-0.5 text-[10px] text-muted">
+            <span>0%</span>
+            <span>25%</span>
+            <span>50%</span>
+            <span>75%</span>
+            <span>100%</span>
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
-          <FormField label="止盈 TP（可选）">
-            <NumberInput
-              size="sm"
-              unit="USDT"
-              placeholder="可选"
-              value={watchTp ?? ""}
-              onValueChange={(v) => form.setValue("tpPrice", v)}
-            />
-          </FormField>
-          <FormField label="止损 SL（可选）">
-            <NumberInput
-              size="sm"
-              unit="USDT"
-              placeholder="可选"
-              value={watchSl ?? ""}
-              onValueChange={(v) => form.setValue("slPrice", v)}
-            />
-          </FormField>
-        </div>
+        <label className="flex cursor-pointer select-none items-center gap-2 py-0.5 text-xs text-muted hover:text-ink">
+          <input
+            type="checkbox"
+            checked={tpslEnabled}
+            onChange={(e) => setTpslEnabled(e.target.checked)}
+            className="h-3.5 w-3.5 accent-[#2962FF]"
+          />
+          <span>设置止盈 / 止损 (TP/SL)</span>
+        </label>
 
-        <div className="space-y-1 border-t border-line pt-1.5 text-xs">
+        {tpslEnabled ? (
+          <div className="grid grid-cols-2 gap-2">
+            <FormField label="止盈 TP">
+              <NumberInput
+                size="sm"
+                unit="USDT"
+                placeholder="可选"
+                value={watchTp ?? ""}
+                onValueChange={(v) => form.setValue("tpPrice", v)}
+              />
+            </FormField>
+            <FormField label="止损 SL">
+              <NumberInput
+                size="sm"
+                unit="USDT"
+                placeholder="可选"
+                value={watchSl ?? ""}
+                onValueChange={(v) => form.setValue("slPrice", v)}
+              />
+            </FormField>
+          </div>
+        ) : null}
+
+        <div className="space-y-1 border-t border-line pt-2 text-xs">
           <div className="flex justify-between">
             <span className="text-muted">预估保证金 ({leverage}x)</span>
             <span className="num">{estMargin ? `${estMargin.toFixed(2)} USDT` : "--"}</span>
@@ -1069,23 +1179,28 @@ function OrderEntryCard({
             <span className="text-muted">预估手续费 ({(feeRate * 100).toFixed(3)}%)</span>
             <span className="num">{estFee ? `${estFee.toFixed(4)} USDT` : "--"}</span>
           </div>
-          <div className="flex justify-between">
-            <span className="text-muted">预估盈亏比</span>
-            <span className="num">{estRR ? `${estRR.toFixed(2)} : 1` : "--"}</span>
-          </div>
+          {hasTpSl ? (
+            <div className="flex justify-between">
+              <span className="text-muted">预估盈亏比</span>
+              <span className="num">{estRR ? `${estRR.toFixed(2)} : 1` : "--"}</span>
+            </div>
+          ) : null}
         </div>
 
         <Button
           type="submit"
           variant={isSpot || isLocked ? "secondary" : watchSide === "LONG" ? "buy" : "sell"}
-          className={`w-full ${isSpot || isLocked ? "border-warn/40 bg-warn/10 text-warn opacity-100" : ""}`}
+          className={cn(
+            "w-full",
+            (isSpot || isLocked) && "border-line-strong bg-elevated text-muted opacity-100"
+          )}
           disabled={isSpot || isLocked}
           loading={submitting}
         >
           {isSpot
             ? "现货暂不支持下单"
             : isLocked
-              ? "行情或引擎异常，禁止下单"
+              ? "行情已断开，禁止下单"
               : submitting
                 ? "提交中…"
                 : watchSide === "LONG"
@@ -1094,7 +1209,6 @@ function OrderEntryCard({
         </Button>
       </form>
 
-      {/* 胖手指保护确认弹窗（替代原生 window.confirm） */}
       <Dialog open={pendingFatFinger !== null} onOpenChange={(o) => !o && setPendingFatFinger(null)}>
         <DialogContent className="border-warn/50">
           <DialogHeader>
@@ -1141,6 +1255,7 @@ function OrderEntryCard({
 }
 
 export function TerminalPage() {
+  const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeSymbol = useMarketStore((s) => s.activeSymbol);
   const activeMarket = useMarketStore((s) => s.activeMarket);
@@ -1149,13 +1264,13 @@ export function TerminalPage() {
   const health = useMarketStore((s) => s.health);
   const mockMode = useSystemStore((s) => s.mockMode);
   const localFatFinger = useSystemStore((s) => s.fatFingerUsd);
-  const sidebarCollapsed = useSystemStore((s) => s.watchlistSidebarCollapsed);
-  const setSidebarCollapsed = useSystemStore((s) => s.setWatchlistSidebarCollapsed);
+  const symbolPickerOpen = useSystemStore((s) => s.symbolPickerOpen);
+  const setSymbolPickerOpen = useSystemStore((s) => s.setSymbolPickerOpen);
   const openOrdersCount = useTradingStore((s) => s.openOrders.length);
 
-  const [focusSearchToken, setFocusSearchToken] = useState(0);
-  const [tagManagerOpen, setTagManagerOpen] = useState(false);
-  const [tagAssignTarget, setTagAssignTarget] = useState<TagAssignTarget | null>(null);
+  const [pickerInitialView, setPickerInitialView] = useState<"browse" | "manage">("browse");
+  const [rightTab, setRightTab] = useState<"strategy" | "trade">("strategy");
+  const [indicators, setIndicators] = useState<KLineIndicatorsState>(DEFAULT_INDICATORS);
 
   const [confirmAction, setConfirmAction] = useState<PendingConfirm | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -1165,28 +1280,44 @@ export function TerminalPage() {
   const [editTp, setEditTp] = useState("");
   const [editBusy, setEditBusy] = useState(false);
 
-  // 响应从回测页空态跳转过来的 ?watchlist=open&focus=search
+  // 响应从回测页空态跳转过来的 ?picker=open（兼容旧参数 ?watchlist=open）
   useEffect(() => {
+    const pickerParam = searchParams.get("picker");
     const wlParam = searchParams.get("watchlist");
-    const focusParam = searchParams.get("focus");
-    if (wlParam !== "open" && focusParam !== "search") return;
-    setSidebarCollapsed(false);
-    if (focusParam === "search") {
-      setFocusSearchToken((t) => t + 1);
-    }
+    if (pickerParam !== "open" && wlParam !== "open") return;
+    setPickerInitialView("browse");
+    setSymbolPickerOpen(true);
     const next = new URLSearchParams(searchParams);
+    next.delete("picker");
     next.delete("watchlist");
     next.delete("focus");
     setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams, setSidebarCollapsed]);
+  }, [searchParams, setSearchParams, setSymbolPickerOpen]);
 
-  const handleOpenWatchlistSearch = useCallback(() => {
-    setSidebarCollapsed(false);
-    setFocusSearchToken((t) => t + 1);
-  }, [setSidebarCollapsed]);
+  const handleOpenPicker = useCallback(
+    (view: "browse" | "manage" = "browse") => {
+      setPickerInitialView(view);
+      setSymbolPickerOpen(true);
+    },
+    [setSymbolPickerOpen]
+  );
 
-  const handleOpenTagAssign = useCallback((target: TagAssignTarget) => {
-    setTagAssignTarget(target);
+  const handlePickerOpenChange = useCallback(
+    (open: boolean) => {
+      setSymbolPickerOpen(open);
+      if (!open) {
+        setPickerInitialView("browse");
+      }
+    },
+    [setSymbolPickerOpen]
+  );
+
+  const handleToggleIndicator = useCallback((key: keyof KLineIndicatorsState) => {
+    setIndicators((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const handleResetIndicators = useCallback(() => {
+    setIndicators({ ...DEFAULT_INDICATORS });
   }, []);
 
   const isLocked = isUpstreamDegraded(wsStatus, health, mockMode);
@@ -1197,12 +1328,24 @@ export function TerminalPage() {
     staleTime: 60_000,
   });
 
+  // 空闲预热全市场币种缓存，避免首次打开选币弹窗时等待拉取
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void queryClient.prefetchQuery({
+        queryKey: ["market-symbols", mockMode],
+        queryFn: () => fetchMarketSymbols("all"),
+        staleTime: 5 * 60_000,
+      });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [mockMode, queryClient]);
+
   const leverage = settingsQuery.data?.config.leverage ?? 3;
   const feeRate = settingsQuery.data?.config.fee_rate ?? 0.0005;
   const maxDrawdownPct = settingsQuery.data?.config.max_drawdown_pct ?? 20;
   const fatFingerUsd = settingsQuery.data?.config.fat_finger_confirm_usdt ?? localFatFinger;
 
-  const { data: bars = [], isFetching, refetch } = useQuery({
+  const { data: bars = [] } = useQuery({
     queryKey: ["klines", activeSymbol, interval, activeMarket, mockMode],
     queryFn: () => fetchKlines(activeSymbol, interval, 320, activeMarket),
     staleTime: 10_000,
@@ -1287,113 +1430,87 @@ export function TerminalPage() {
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-canvas">
-      <TickerHeaderBar
-        fallbackPrice={fallbackPrice}
-        isFetching={isFetching}
-        onRefresh={() => void refetch()}
-        onOpenWatchlistSearch={handleOpenWatchlistSearch}
-        onOpenTagAssign={handleOpenTagAssign}
-      />
-
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        {sidebarCollapsed ? (
-          <TerminalWatchlistSidebar
-            collapsed={true}
-            onCollapsedChange={setSidebarCollapsed}
-            focusSearchToken={focusSearchToken}
-            onOpenTagManager={() => setTagManagerOpen(true)}
-            onOpenTagAssign={handleOpenTagAssign}
+    <div className="flex h-full overflow-hidden bg-canvas">
+      <PanelGroup direction="horizontal" autoSaveId="quant-terminal-2col" className="flex-1 min-w-0 min-h-0">
+        <Panel id="main-left" order={1} defaultSize={72} minSize={50} className="flex min-w-0 flex-col">
+          <TerminalTopBar
+            fallbackPrice={fallbackPrice}
+            indicators={indicators}
+            onToggleIndicator={handleToggleIndicator}
+            onResetIndicators={handleResetIndicators}
+            onOpenPicker={handleOpenPicker}
           />
-        ) : null}
 
-        <PanelGroup direction="horizontal" autoSaveId="quant-terminal-h-v2" className="flex-1 min-w-0 min-h-0">
-          {!sidebarCollapsed ? (
-            <>
-              <Panel
-                id="watchlist"
-                order={1}
-                defaultSize={18}
-                minSize={14}
-                maxSize={34}
-                className="min-w-0"
-              >
-                <TerminalWatchlistSidebar
-                  collapsed={false}
-                  onCollapsedChange={setSidebarCollapsed}
-                  focusSearchToken={focusSearchToken}
-                  onOpenTagManager={() => setTagManagerOpen(true)}
-                  onOpenTagAssign={handleOpenTagAssign}
-                />
-              </Panel>
-              <PanelResizeHandle className="w-1 bg-line hover:bg-accent transition-colors cursor-col-resize" />
-            </>
-          ) : null}
+          <PanelGroup direction="vertical" autoSaveId="quant-terminal-v" className="flex-1 min-h-0">
+            <Panel defaultSize={68} minSize={40} className="min-h-0">
+              <TerminalChartSection
+                activeSymbol={activeSymbol}
+                activeMarket={activeMarket}
+                bars={bars}
+                indicators={indicators}
+              />
+            </Panel>
 
-          <Panel
-            id="center"
-            order={2}
-            defaultSize={sidebarCollapsed ? 72 : 56}
-            minSize={38}
-            className="min-w-0"
-          >
-            <PanelGroup direction="vertical" autoSaveId="quant-terminal-v" className="h-full">
-              <Panel defaultSize={68} minSize={40} className="min-h-0">
-                <TerminalChartSection
-                  activeSymbol={activeSymbol}
-                  activeMarket={activeMarket}
-                  bars={bars}
-                />
-              </Panel>
+            <PanelResizeHandle className="h-1 bg-line hover:bg-accent transition-colors cursor-row-resize" />
 
-              <PanelResizeHandle className="h-1 bg-line hover:bg-accent transition-colors cursor-row-resize" />
+            <Panel defaultSize={32} minSize={18} className="min-h-0">
+              <AccountLedgerPanel
+                isLocked={isLocked}
+                onConfirmAction={setConfirmAction}
+                onEditProtection={handleOpenEditProtection}
+              />
+            </Panel>
+          </PanelGroup>
+        </Panel>
 
-              <Panel defaultSize={32} minSize={18} className="min-h-0">
-                <AccountLedgerPanel
-                  isLocked={isLocked}
-                  onConfirmAction={setConfirmAction}
-                  onEditProtection={handleOpenEditProtection}
-                />
-              </Panel>
-            </PanelGroup>
-          </Panel>
+        <PanelResizeHandle className="w-1 bg-line hover:bg-accent transition-colors cursor-col-resize" />
 
-          <PanelResizeHandle className="w-1 bg-line hover:bg-accent transition-colors cursor-col-resize" />
+        <Panel
+          id="main-right"
+          order={2}
+          defaultSize={28}
+          minSize={22}
+          maxSize={36}
+          className="flex min-w-0 flex-col bg-panel"
+        >
+          <AccountSummaryCard maxDrawdownPct={maxDrawdownPct} />
 
-          <Panel
-            id="right"
-            order={3}
-            defaultSize={sidebarCollapsed ? 28 : 26}
-            minSize={20}
-            maxSize={40}
-            className="flex flex-col gap-2 overflow-y-auto bg-panel p-2.5"
-          >
-            <AccountSummaryCard maxDrawdownPct={maxDrawdownPct} />
-            <StrategyControlCard isLocked={isLocked} />
-            <OrderEntryCard
-              activeSymbol={activeSymbol}
-              activeMarket={activeMarket}
-              fallbackPrice={fallbackPrice}
-              leverage={leverage}
-              feeRate={feeRate}
-              fatFingerUsd={fatFingerUsd}
-              isLocked={isLocked}
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
+            <SegmentedControl<"strategy" | "trade">
+              fullWidth
+              size="sm"
+              aria-label="右侧功能切换"
+              value={rightTab}
+              onValueChange={setRightTab}
+              options={[
+                { value: "strategy", label: "自动策略" },
+                { value: "trade", label: "手动下单" },
+              ]}
             />
-          </Panel>
-        </PanelGroup>
-      </div>
 
-      <TagAssignPopover
-        target={tagAssignTarget}
-        onClose={() => setTagAssignTarget(null)}
+            {rightTab === "strategy" ? (
+              <StrategyControlPane isLocked={isLocked} />
+            ) : (
+              <OrderEntryPane
+                activeSymbol={activeSymbol}
+                activeMarket={activeMarket}
+                fallbackPrice={fallbackPrice}
+                leverage={leverage}
+                feeRate={feeRate}
+                fatFingerUsd={fatFingerUsd}
+                isLocked={isLocked}
+              />
+            )}
+          </div>
+        </Panel>
+      </PanelGroup>
+
+      <SymbolPickerModal
+        open={symbolPickerOpen}
+        onOpenChange={handlePickerOpenChange}
+        initialView={pickerInitialView}
       />
 
-      <TagManagerDialog
-        open={tagManagerOpen}
-        onOpenChange={setTagManagerOpen}
-      />
-
-      {/* 修改持仓止盈止损弹窗 */}
       <Dialog open={editingPos !== null} onOpenChange={(o) => !o && setEditingPos(null)}>
         <DialogContent>
           <DialogHeader>
@@ -1437,7 +1554,6 @@ export function TerminalPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 平仓 / 反手 / 撤单 统一暗色二次确认弹窗 */}
       <Dialog open={confirmAction !== null} onOpenChange={(o) => !o && setConfirmAction(null)}>
         <DialogContent className={isLocked ? "border-warn/50" : undefined}>
           <DialogHeader>

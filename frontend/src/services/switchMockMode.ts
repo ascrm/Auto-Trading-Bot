@@ -19,7 +19,9 @@ export function switchMockMode(next: boolean, queryClient: QueryClient): void {
   } else {
     void fetchWatchlist()
       .then((res) => {
-        useWatchlistStore.getState().hydrate(res.items, res.tags);
+        if (res.groups && res.groups.length > 0) {
+          useWatchlistStore.getState().hydrateGroups(res.groups);
+        }
       })
       .catch(() => undefined);
   }

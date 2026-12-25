@@ -22,17 +22,25 @@ from binance_bot.bus.memory_bus import InMemoryBus
 from binance_bot.bus.redis_bus import RedisBus
 from binance_bot.config.schemas import (
     BacktestRunRequest,
+    WatchlistGroupDTO,
     WatchlistItemDTO,
     WatchlistStateUpdateRequest,
+    WatchlistSymbolRefDTO,
     WatchlistTagDTO,
 )
 from binance_bot.config.settings import (
+    ALLOWED_TIMEFRAMES,
+    DEFAULT_WATCHLIST_GROUP_ID,
+    DEFAULT_WATCHLIST_GROUP_NAME,
     BotConfig,
     EnvSettings,
+    flatten_watchlist_groups,
     validate_watchlist,
+    validate_watchlist_groups,
     validate_watchlist_tags,
 )
 from binance_bot.core.strategy import TradeSignal
+from binance_bot.data.market_store import TIMEFRAME_MS, MarketDataStore
 from binance_bot.data.repository import TradingRepository
 from binance_bot.engine import trading_engine as engine_mod
 from binance_bot.engine.trading_engine import TradingEngine
@@ -567,3 +575,158 @@ async def test_fetch_market_symbols_merges_and_sorts_by_volume() -> None:
         ("futures", "SOLUSDT"),
     ]
     await rest.close()
+
+
+def test_timeframes_1w_1m_and_windows_dir_isolation(tmp_path) -> None:
+    assert "1w" in ALLOWED_TIMEFRAMES and "1M" in ALLOWED_TIMEFRAMES
+    assert TIMEFRAME_MS["1w"] == 7 * 86_400_000
+    assert TIMEFRAME_MS["1M"] == 30 * 86_400_000
+
+    store = MarketDataStore(market_dir=tmp_path)
+    dir_1m = store._dir("klines_futures", "ETHUSDT", "1m")
+    dir_1m_month = store._dir("klines_futures", "ETHUSDT", "1M")
+    assert dir_1m.name == "1m"
+    assert dir_1m_month.name == "1month"
+    assert dir_1m != dir_1m_month
+
+
+def test_watchlist_groups_validation_default_protected_and_migration() -> None:
+    # 省略默认分组时必须自动补回内置「合约」分组，禁止删除默认分组
+    groups = validate_watchlist_groups(
+        [
+            {
+                "id": "grp_trend",
+                "name": "趋势突破",
+                "items": [
+                    {"symbol": "ETH/USDT", "market": "futures"},
+                    {"symbol": "ETHUSDT", "market": "futures"},
+                    {"symbol": "SOLUSDT", "market": "futures"},
+                ],
+            }
+        ]
+    )
+    assert groups[0]["id"] == DEFAULT_WATCHLIST_GROUP_ID
+    assert groups[0]["name"] == DEFAULT_WATCHLIST_GROUP_NAME
+    assert groups[0]["isDefault"] is True
+    assert len(groups[1]["items"]) == 2
+
+    with pytest.raises(ValueError, match="重复"):
+        validate_watchlist_groups(
+            [
+                {"id": "grp_a", "name": "观察池", "items": []},
+                {"id": "grp_b", "name": "观察池", "items": []},
+            ]
+        )
+
+    # 显式传入空自选数组时，迁移后的默认分组也必须保持为空
+    empty_cfg = BotConfig(watchlist=[], watchlist_tags=[])
+    assert empty_cfg.watchlist == []
+    assert empty_cfg.watchlist_groups == [
+        {
+            "id": DEFAULT_WATCHLIST_GROUP_ID,
+            "name": DEFAULT_WATCHLIST_GROUP_NAME,
+            "isDefault": True,
+            "items": [],
+        }
+    ]
+
+    flat = flatten_watchlist_groups(
+        [
+            {
+                "id": DEFAULT_WATCHLIST_GROUP_ID,
+                "name": DEFAULT_WATCHLIST_GROUP_NAME,
+                "isDefault": True,
+                "items": [{"symbol": "ETHUSDT", "market": "futures"}],
+            },
+            {
+                "id": "grp_trend",
+                "name": "趋势突破",
+                "isDefault": False,
+                "items": [
+                    {"symbol": "ETHUSDT", "market": "futures"},
+                    {"symbol": "ANTUSDT", "market": "futures"},
+                ],
+            },
+        ]
+    )
+    assert [(i["symbol"], i["market"]) for i in flat] == [
+        ("ETHUSDT", "futures"),
+        ("ANTUSDT", "futures"),
+    ]
+
+
+async def test_watchlist_groups_rest_put_and_engine_sync(tmp_path, monkeypatch) -> None:
+    cfg_path = tmp_path / "config.json"
+    state = {"cfg": BotConfig()}
+
+    async def _fake_load_cfg() -> BotConfig:
+        return state["cfg"]
+
+    def _fake_save_config(cfg: BotConfig) -> None:
+        state["cfg"] = cfg
+        cfg_path.write_text(cfg.model_dump_json(), encoding="utf-8")
+
+    monkeypatch.setattr(rest_mod, "_load_cfg", _fake_load_cfg)
+    monkeypatch.setattr(rest_mod, "save_config", _fake_save_config)
+
+    repo = TradingRepository(db_path=tmp_path / "wl_grp.db")
+    await repo.connect()
+    bus = InMemoryBus()
+    await bus.connect()
+    try:
+        engine = TradingEngine(
+            env=EnvSettings(run_mode="PAPER"),
+            bus=bus,
+            repository=repo,
+            config=BotConfig(),
+        )
+        engine.market_ws = MagicMock()
+        consumer = asyncio.create_task(engine.bus.consume_commands("grp-c1", engine._handle_command))
+
+        req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(bus=bus)))
+        body = WatchlistStateUpdateRequest(
+            groups=[
+                WatchlistGroupDTO(
+                    id=DEFAULT_WATCHLIST_GROUP_ID,
+                    name=DEFAULT_WATCHLIST_GROUP_NAME,
+                    isDefault=True,
+                    items=[WatchlistSymbolRefDTO(symbol="ETH/USDT", market="futures")],
+                ),
+                WatchlistGroupDTO(
+                    id="grp_trend",
+                    name="趋势突破",
+                    isDefault=False,
+                    items=[
+                        WatchlistSymbolRefDTO(symbol="ETHUSDT", market="futures"),
+                        WatchlistSymbolRefDTO(symbol="SOLUSDT", market="futures"),
+                    ],
+                ),
+            ]
+        )
+        saved = await update_watchlist(body, req)
+        assert saved["engineSynced"] is True
+        assert [g["id"] for g in saved["groups"]] == [DEFAULT_WATCHLIST_GROUP_ID, "grp_trend"]
+        assert [(i["symbol"], i["market"]) for i in saved["items"]] == [
+            ("ETHUSDT", "futures"),
+            ("SOLUSDT", "futures"),
+        ]
+
+        fetched = await get_watchlist()
+        assert len(fetched["groups"]) == 2
+        assert engine.config.watchlist_groups is not None
+        assert [g["name"] for g in engine.config.watchlist_groups] == [
+            DEFAULT_WATCHLIST_GROUP_NAME,
+            "趋势突破",
+        ]
+        assert [(i["symbol"], i["market"]) for i in engine.config.watchlist] == [
+            ("ETHUSDT", "futures"),
+            ("SOLUSDT", "futures"),
+        ]
+        engine.market_ws.update_watchlist.assert_called_once()
+
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await engine.rest.close()
+    finally:
+        await bus.close()
+        await repo.close()

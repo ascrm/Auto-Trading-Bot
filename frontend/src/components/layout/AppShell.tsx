@@ -1,18 +1,24 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
-import { AlertTriangle, PauseCircle, RefreshCw, Search, ShieldAlert } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  BookOpen,
+  RefreshCw,
+  Settings,
+  ShieldAlert,
+} from "lucide-react";
 import { toast } from "sonner";
 import {
-  controlStrategy,
   fetchHealth,
   fetchTradingSnapshot,
   fetchWatchlist,
-  saveWatchlist,
+  saveWatchlistGroups,
 } from "@/api/endpoints";
 import { CommandMenu } from "@/components/layout/CommandMenu";
 import { KillSwitchModal } from "@/components/layout/KillSwitchModal";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { eventBus } from "@/services/eventBus";
 import { switchMockMode } from "@/services/switchMockMode";
@@ -22,12 +28,13 @@ import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import { setWatchlistSyncHandler, useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { KLineInterval } from "@/types/market";
+import { cn } from "@/utils/cn";
 
 const NAV_ITEMS = [
-  { to: "/terminal", label: "盘面" },
-  { to: "/backtest", label: "回测" },
-  { to: "/records", label: "账本" },
-  { to: "/settings", label: "设置" },
+  { to: "/terminal", label: "盘面", icon: Activity },
+  { to: "/backtest", label: "回测", icon: BarChart3 },
+  { to: "/records", label: "账本", icon: BookOpen },
+  { to: "/settings", label: "设置", icon: Settings },
 ];
 
 const INTERVAL_KEYS: Record<string, KLineInterval> = {
@@ -37,6 +44,8 @@ const INTERVAL_KEYS: Record<string, KLineInterval> = {
   "4": "1h",
   "5": "4h",
   "6": "1d",
+  "7": "1w",
+  "8": "1M",
 };
 
 function playAlertBeep(): void {
@@ -66,10 +75,10 @@ export function AppShell() {
   const location = useLocation();
   const mockMode = useSystemStore((s) => s.mockMode);
   const setMockDisconnectMode = useSystemStore((s) => s.setMockDisconnectMode);
+  const setSymbolPickerOpen = useSystemStore((s) => s.setSymbolPickerOpen);
   const setCommandOpen = useSystemStore((s) => s.setCommandMenuOpen);
   const setKillOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
 
-  const activeSymbol = useMarketStore((s) => s.activeSymbol);
   const wsStatus = useMarketStore((s) => s.wsStatus);
   const latencyMs = useMarketStore((s) => s.latencyMs);
   const health = useMarketStore((s) => s.health);
@@ -80,16 +89,16 @@ export function AppShell() {
   const halted = useTradingStore((s) => s.killSwitchState.systemHalted);
   const applySnapshot = useTradingStore((s) => s.applySnapshot);
 
-  // 注册自选与标签的串行化后端同步钩子，并在模式切换时水合对应数据源
+  // 注册自选分组的串行化后端同步钩子，并在模式切换时水合对应数据源
   useEffect(() => {
-    setWatchlistSyncHandler(async (items, tags) => {
+    setWatchlistSyncHandler(async (groups) => {
       try {
-        const res = await saveWatchlist(items, tags);
+        const res = await saveWatchlistGroups(groups);
         if (res.engineSynced === false && res.syncWarning) {
           toast.warning(res.syncWarning);
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "保存自选列表失败");
+        toast.error(err instanceof Error ? err.message : "保存自选分组失败");
       }
     });
     return () => setWatchlistSyncHandler(null);
@@ -102,7 +111,9 @@ export function AppShell() {
     }
     void fetchWatchlist()
       .then((res) => {
-        useWatchlistStore.getState().hydrate(res.items, res.tags);
+        if (res.groups && res.groups.length > 0) {
+          useWatchlistStore.getState().hydrateGroups(res.groups);
+        }
       })
       .catch(() => undefined);
   }, [mockMode]);
@@ -154,23 +165,30 @@ export function AppShell() {
     };
   }, [applySnapshot, queryClient, setHealth]);
 
-  // 全局快捷键：Ctrl/Cmd+K 命令面板 + 盘面页数字键 1-6 切换周期
+  // 全局快捷键：Ctrl/Cmd+K 在盘面页打开选币弹窗，其余页打开命令面板；盘面数字键 1-8 切周期
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setCommandOpen(true);
+        if (location.pathname.startsWith("/terminal")) {
+          setSymbolPickerOpen(true);
+        } else {
+          setCommandOpen(true);
+        }
         return;
       }
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
+        return;
+      }
       if (location.pathname.startsWith("/terminal") && INTERVAL_KEYS[e.key]) {
         setIntervalTf(INTERVAL_KEYS[e.key]);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [location.pathname, setCommandOpen, setIntervalTf]);
+  }, [location.pathname, setCommandOpen, setIntervalTf, setSymbolPickerOpen]);
 
   const wsDotClass =
     wsStatus === "CONNECTED"
@@ -179,147 +197,161 @@ export function AppShell() {
         ? "bg-warn"
         : "bg-down";
 
-  const wsText =
-    wsStatus === "CONNECTED"
-      ? `WS ${latencyMs !== null ? `${latencyMs}ms` : "实时"}`
-      : wsStatus === "STALE"
-        ? "WS 超时"
-        : wsStatus === "CONNECTING"
-          ? "WS 连接中"
-          : "WS 断开";
-
   const isDegraded = isUpstreamDegraded(wsStatus, health, mockMode);
   const engineOffline = !mockMode && health !== null && !health.engineAlive;
 
+  const envLabel = mockMode
+    ? "MOCK"
+    : mode === "LIVE"
+      ? "LIVE"
+      : mode === "TESTNET"
+        ? "TEST"
+        : "SIM";
+
+  const envBadgeClass = mockMode
+    ? "border-warn/45 bg-warn/15 text-warn"
+    : mode === "LIVE"
+      ? "border-down bg-down text-white"
+      : "border-accent/45 bg-accent/15 text-[#7fa4ff]";
+
+  const wsTooltip = [
+    wsStatus === "CONNECTED"
+      ? `WebSocket 已连接${latencyMs !== null ? ` (${latencyMs}ms)` : ""}`
+      : wsStatus === "STALE"
+        ? "WebSocket 行情超时"
+        : wsStatus === "CONNECTING"
+          ? "WebSocket 连接中"
+          : "WebSocket 已断开",
+    !mockMode && health ? `引擎心跳：${health.engineAlive ? "在线" : "离线"}` : "",
+    halted ? "状态：已熔断停机" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const wsShortMs =
+    wsStatus === "CONNECTED" && latencyMs !== null
+      ? `${latencyMs}ms`
+      : wsStatus === "CONNECTED"
+        ? "OK"
+        : "--";
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink">
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-line bg-panel px-4">
-        <div className="flex items-center gap-4 min-w-0">
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="h-2.5 w-2.5 rounded-sm bg-accent" />
-            <span className="text-sm font-semibold tracking-tight">QuantTerminal</span>
+    <div className="flex h-screen w-screen flex-row overflow-hidden bg-canvas text-ink">
+      <aside className="flex w-[52px] shrink-0 select-none flex-col items-center justify-between border-r border-line bg-panel py-2.5">
+        <div className="flex w-full flex-col items-center gap-3">
+          <div
+            title="QuantTerminal"
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-accent/45 bg-accent/15 font-mono text-sm font-bold text-[#7fa4ff]"
+          >
+            Q
           </div>
-          <nav className="flex items-center gap-1 h-12">
-            {NAV_ITEMS.map((item) => (
+
+          <nav className="flex w-full flex-col items-center gap-0.5">
+            {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
               <NavLink
-                key={item.to}
-                to={item.to}
+                key={to}
+                to={to}
+                title={label}
                 className={({ isActive }) =>
-                  `flex h-12 items-center border-b-2 px-3.5 text-sm font-medium transition-colors ${
+                  cn(
+                    "relative flex w-full flex-col items-center justify-center gap-1 border-l-2 py-2.5 text-[10px] leading-none transition-colors",
                     isActive
-                      ? "border-accent text-ink"
-                      : "border-transparent text-muted hover:text-ink"
-                  }`
+                      ? "border-accent bg-accent/10 font-medium text-ink"
+                      : "border-transparent text-muted hover:bg-hover/60 hover:text-ink"
+                  )
                 }
               >
-                {item.label}
+                <Icon className="h-[18px] w-[18px]" />
+                <span>{label}</span>
               </NavLink>
             ))}
           </nav>
         </div>
 
-        <div className="hidden md:flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setCommandOpen(true)}
-            className="flex h-8 items-center gap-2 rounded border border-line bg-canvas px-3 text-xs text-muted hover:bg-hover hover:text-ink"
+        <div className="flex w-full flex-col items-center gap-2.5 px-1">
+          <div
+            title={halted ? `${envLabel} · 已熔断停机` : `运行模式：${envLabel}`}
+            className={cn(
+              "relative rounded border px-1 py-0.5 font-mono text-[9px] font-semibold leading-none tracking-tight",
+              envBadgeClass,
+              halted ? "ring-1 ring-down ring-offset-1 ring-offset-panel" : ""
+            )}
           >
-            <Search className="h-3.5 w-3.5" />
-            <span className="font-mono text-ink">{activeSymbol}</span>
-            <kbd className="rounded border border-line bg-panel px-1.5 py-0.5 text-[11px] font-mono">
-              Ctrl K
-            </kbd>
-          </button>
-
-          {mockMode ? (
-            <Badge variant="warn">MOCK 本地演示</Badge>
-          ) : mode === "LIVE" ? (
-            <Badge variant="down">LIVE 实盘</Badge>
-          ) : (
-            <Badge variant="accent">{mode === "TESTNET" ? "TESTNET 测试网" : "PAPER 模拟盘"}</Badge>
-          )}
-          {halted ? <Badge variant="down">已熔断停机</Badge> : null}
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="flex items-center gap-1.5 rounded-full border border-line bg-canvas px-3 py-1 text-xs font-mono tabular-nums">
-            <span className={`h-2 w-2 rounded-full ${wsDotClass}`} />
-            <span className={isDegraded ? "text-warn" : "text-ink"}>{wsText}</span>
+            {envLabel}
           </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={isDegraded}
-            onClick={() => {
-              void controlStrategy({ action: "PAUSE" })
-                .then(() => toast.info("已暂停全部策略"))
-                .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "操作失败"));
-            }}
-            title={isDegraded ? "WebSocket 已断开，暂不可发送策略控制指令" : "暂停全部自动策略"}
-          >
-            <PauseCircle className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">暂停策略</span>
-          </Button>
-          <Button
-            variant="danger"
-            size="sm"
-            onClick={() => setKillOpen(true)}
-            title="全局熔断：暂停策略、撤全单并一键全平"
-          >
-            <ShieldAlert className="h-3.5 w-3.5" />
-            <span>一键全平</span>
-          </Button>
-        </div>
-      </header>
 
-      {isDegraded ? (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-warn/40 bg-warn/10 px-4 py-2 text-sm text-warn">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              {engineOffline
-                ? "交易引擎心跳离线或未启动，已自动锁定开仓与策略启动。"
-                : wsStatus === "STALE"
-                  ? "行情推送已超时，已自动锁定开仓与策略启动防止盲下。"
-                  : "与后端 WebSocket 网关断开连接，已锁定开仓并正在自动重连…"}
+          <div
+            title={wsTooltip}
+            className="flex flex-col items-center gap-0.5 rounded px-1 py-0.5"
+          >
+            <span className={cn("h-2 w-2 rounded-full", wsDotClass)} />
+            <span className={cn("num text-[9px] leading-none", isDegraded ? "text-warn" : "text-muted")}>
+              {wsShortMs}
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {mockMode ? (
-              <Button
-                variant="warn"
-                size="xs"
-                onClick={() => {
-                  setMockDisconnectMode("ONLINE");
-                  toast.success("已恢复 Mock 模拟在线");
-                }}
-              >
-                <RefreshCw className="h-3 w-3" /> 恢复模拟在线
-              </Button>
-            ) : (
-              <>
-                <Button variant="warn" size="xs" onClick={() => wsClient.reconnectNow()}>
-                  <RefreshCw className="h-3 w-3" /> 立即重连
-                </Button>
+
+          <button
+            type="button"
+            onClick={() => setKillOpen(true)}
+            title="一键全平并停机"
+            aria-label="一键全平并停机"
+            className="flex h-8 w-8 items-center justify-center rounded-md border border-down/50 bg-down/10 text-down transition-colors hover:bg-down/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-down/40"
+          >
+            <ShieldAlert className="h-4 w-4" />
+          </button>
+        </div>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {isDegraded ? (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-warn/40 bg-warn/10 px-4 py-1.5 text-xs text-warn">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                {engineOffline
+                  ? "交易引擎心跳离线或未启动，已自动锁定开仓与策略启动。"
+                  : wsStatus === "STALE"
+                    ? "行情推送已超时，已自动锁定开仓与策略启动防止盲下。"
+                    : "与后端 WebSocket 网关断开连接，已锁定开仓并正在自动重连…"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {mockMode ? (
                 <Button
-                  variant="outline"
+                  variant="warn"
                   size="xs"
-                  className="border-warn/40 text-warn hover:bg-warn/15"
                   onClick={() => {
-                    switchMockMode(true, queryClient);
-                    toast.info("已切至本地 Mock 模式，可独立预览全部功能");
+                    setMockDisconnectMode("ONLINE");
+                    toast.success("已恢复 Mock 模拟在线");
                   }}
                 >
-                  切换 Mock 演示
+                  <RefreshCw className="h-3 w-3" /> 恢复模拟在线
                 </Button>
-              </>
-            )}
+              ) : (
+                <>
+                  <Button variant="warn" size="xs" onClick={() => wsClient.reconnectNow()}>
+                    <RefreshCw className="h-3 w-3" /> 立即重连
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    className="border-warn/40 text-warn hover:bg-warn/15"
+                    onClick={() => {
+                      switchMockMode(true, queryClient);
+                      toast.info("已切至本地 Mock 模式，可独立预览全部功能");
+                    }}
+                  >
+                    切换 Mock 演示
+                  </Button>
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      ) : null}
+        ) : null}
 
-      <div className="flex-1 min-h-0 overflow-hidden">
-        <Outlet />
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <Outlet />
+        </div>
       </div>
 
       <CommandMenu />

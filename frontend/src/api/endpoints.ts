@@ -33,9 +33,8 @@ import type {
   KLineInterval,
   MarketSymbolItem,
   MarketType,
-  WatchlistItem,
+  WatchlistGroup,
   WatchlistStateResponse,
-  WatchlistTag,
 } from "@/types/market";
 import type {
   ClosePositionRequest,
@@ -100,21 +99,33 @@ export async function fetchMarketSymbols(
 export async function fetchWatchlist(): Promise<WatchlistStateResponse> {
   if (isMock()) {
     const wl = useWatchlistStore.getState();
-    return { items: wl.items, tags: wl.tags, engineSynced: true, syncWarning: "" };
+    return {
+      items: wl.items,
+      tags: [],
+      groups: wl.groups,
+      engineSynced: true,
+      syncWarning: "",
+    };
   }
   return apiFetch<WatchlistStateResponse>("/api/v1/watchlist");
 }
 
-export async function saveWatchlist(
-  items: WatchlistItem[],
-  tags: WatchlistTag[]
+export async function saveWatchlistGroups(
+  groups: WatchlistGroup[]
 ): Promise<WatchlistStateResponse> {
   if (isMock()) {
-    return { items, tags, engineSynced: true, syncWarning: "" };
+    const wl = useWatchlistStore.getState();
+    return {
+      items: wl.items,
+      tags: [],
+      groups,
+      engineSynced: true,
+      syncWarning: "",
+    };
   }
   return apiFetch<WatchlistStateResponse>("/api/v1/watchlist", {
     method: "PUT",
-    body: JSON.stringify({ items, tags }),
+    body: JSON.stringify({ groups }),
   });
 }
 

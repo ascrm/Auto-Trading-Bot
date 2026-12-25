@@ -31,6 +31,7 @@ from binance_bot.config.schemas import (
     WatchlistStateUpdateRequest,
 )
 from binance_bot.config.settings import (
+    flatten_watchlist_groups,
     is_masked_secret,
     load_config,
     load_env_settings,
@@ -40,6 +41,7 @@ from binance_bot.config.settings import (
     update_env_file,
     validate_config,
     validate_watchlist,
+    validate_watchlist_groups,
     validate_watchlist_tags,
 )
 from binance_bot.data.market_store import TIMEFRAME_MS
@@ -114,7 +116,8 @@ async def get_klines(
     if interval not in TIMEFRAME_MS:
         raise ApiError(400, "INVALID_INTERVAL", f"不支持的周期: {interval}")
     now_ms = int(time.time() * 1000)
-    start_ms = now_ms - (limit + 5) * TIMEFRAME_MS[interval]
+    # 限制历史下界为 2017-01-01，防止 1w/1M 周期请求早于币安上线时间
+    start_ms = max(1_483_228_800_000, now_ms - (limit + 5) * TIMEFRAME_MS[interval])
     try:
         bars = await st.market_store.sync_klines(
             st.rest, to_binance_symbol(symbol), interval, start_ms, now_ms, market=market
@@ -142,6 +145,7 @@ async def get_watchlist() -> dict[str, Any]:
     return {
         "items": cfg.watchlist,
         "tags": cfg.watchlist_tags,
+        "groups": cfg.watchlist_groups or [],
         "engineSynced": True,
         "syncWarning": "",
     }
@@ -150,15 +154,21 @@ async def get_watchlist() -> dict[str, Any]:
 @router.put("/watchlist", response_model=WatchlistStateResponse)
 async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) -> dict[str, Any]:
     try:
-        new_tags = validate_watchlist_tags([t.model_dump() for t in body.tags])
-        valid_tag_ids = {t["id"] for t in new_tags}
-        new_items = validate_watchlist(
-            [item.model_dump() for item in body.items], valid_tag_ids=valid_tag_ids
-        )
         current_cfg = await _load_cfg()
         merged = current_cfg.model_dump(mode="json")
-        merged["watchlist_tags"] = new_tags
-        merged["watchlist"] = new_items
+        if body.groups is not None:
+            new_groups = validate_watchlist_groups([g.model_dump() for g in body.groups])
+            merged["watchlist_groups"] = new_groups
+            merged["watchlist"] = flatten_watchlist_groups(new_groups)
+        else:
+            new_tags = validate_watchlist_tags([t.model_dump() for t in body.tags])
+            valid_tag_ids = {t["id"] for t in new_tags}
+            new_items = validate_watchlist(
+                [item.model_dump() for item in body.items], valid_tag_ids=valid_tag_ids
+            )
+            merged["watchlist_tags"] = new_tags
+            merged["watchlist"] = new_items
+            merged["watchlist_groups"] = None
         new_cfg = validate_config(merged)
     except (ValueError, TypeError) as exc:
         raise ApiError(400, "INVALID_WATCHLIST", str(exc)) from exc
@@ -170,7 +180,11 @@ async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) 
     try:
         reply = await _state(request).bus.send_command(
             "UPDATE_WATCHLIST",
-            {"items": new_cfg.watchlist, "tags": new_cfg.watchlist_tags},
+            {
+                "items": new_cfg.watchlist,
+                "tags": new_cfg.watchlist_tags,
+                "groups": new_cfg.watchlist_groups,
+            },
             timeout=6.0,
         )
         if not reply.ok:
@@ -184,6 +198,7 @@ async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) 
     return {
         "items": new_cfg.watchlist,
         "tags": new_cfg.watchlist_tags,
+        "groups": new_cfg.watchlist_groups or [],
         "engineSynced": engine_synced,
         "syncWarning": sync_warning,
     }

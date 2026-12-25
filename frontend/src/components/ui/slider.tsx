@@ -13,7 +13,7 @@ export interface SliderProps
 export const Slider = React.forwardRef<
   React.ComponentRef<typeof SliderPrimitive.Root>,
   SliderProps
->(({ className, showStops = true, showTooltip = true, value, defaultValue, min = 0, max = 100, ...props }, ref) => {
+>(({ className, showStops = true, showTooltip = true, value, defaultValue, min = 0, max = 100, onValueChange, disabled, ...props }, ref) => {
   const [dragging, setDragging] = React.useState(false);
   const currentVal = value?.[0] ?? defaultValue?.[0] ?? min;
   const span = Math.max(1, max - min);
@@ -26,6 +26,8 @@ export const Slider = React.forwardRef<
       defaultValue={defaultValue}
       min={min}
       max={max}
+      disabled={disabled}
+      onValueChange={onValueChange}
       onPointerDown={() => setDragging(true)}
       onPointerUp={() => setDragging(false)}
       onPointerCancel={() => setDragging(false)}
@@ -37,12 +39,22 @@ export const Slider = React.forwardRef<
         {showStops
           ? SLIDER_STOPS.map((stop) => {
               const reached = currentPct >= stop;
+              const stopVal = min + (span * stop) / 100;
               return (
-                <span
+                <button
                   key={stop}
+                  type="button"
+                  disabled={disabled}
+                  title={`${stop}%`}
+                  aria-label={`设至 ${stop}%`}
                   style={{ left: `${stop}%` }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!disabled) onValueChange?.([stopVal]);
+                  }}
                   className={cn(
-                    "pointer-events-none absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full border transition-colors",
+                    "absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border transition-transform hover:scale-125 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-not-allowed disabled:opacity-50",
                     reached
                       ? "border-accent bg-accent"
                       : "border-line-strong bg-panel"

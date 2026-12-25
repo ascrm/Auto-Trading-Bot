@@ -1,6 +1,6 @@
 export type MarketType = "spot" | "futures";
 
-export type KLineInterval = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+export type KLineInterval = "1m" | "5m" | "15m" | "1h" | "4h" | "1d" | "1w" | "1M";
 
 export interface KLineBar {
   ts: number;
@@ -70,9 +70,22 @@ export interface MarketSymbolItem {
   quoteVolume24h?: number | null;
 }
 
+export interface WatchlistSymbolRef {
+  symbol: string;
+  market: MarketType;
+}
+
+export interface WatchlistGroup {
+  id: string;
+  name: string;
+  isDefault?: boolean;
+  items: WatchlistSymbolRef[];
+}
+
 export interface WatchlistStateResponse {
   items: WatchlistItem[];
   tags: WatchlistTag[];
+  groups?: WatchlistGroup[];
   engineSynced?: boolean;
   syncWarning?: string;
 }

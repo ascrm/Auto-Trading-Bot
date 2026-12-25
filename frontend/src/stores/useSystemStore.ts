@@ -10,7 +10,7 @@ interface SystemState {
   wsUrl: string;
   soundEnabled: boolean;
   fatFingerUsd: number;
-  watchlistSidebarCollapsed: boolean;
+  symbolPickerOpen: boolean;
   commandMenuOpen: boolean;
   killSwitchModalOpen: boolean;
   setMockMode: (enabled: boolean) => void;
@@ -18,7 +18,7 @@ interface SystemState {
   setEndpoints: (restBaseUrl: string, wsUrl: string) => void;
   setSoundEnabled: (enabled: boolean) => void;
   setFatFingerUsd: (value: number) => void;
-  setWatchlistSidebarCollapsed: (collapsed: boolean) => void;
+  setSymbolPickerOpen: (open: boolean) => void;
   setCommandMenuOpen: (open: boolean) => void;
   setKillSwitchModalOpen: (open: boolean) => void;
 }
@@ -37,7 +37,7 @@ export const useSystemStore = create<SystemState>()(
       wsUrl: defaultWsUrl,
       soundEnabled: false,
       fatFingerUsd: 200,
-      watchlistSidebarCollapsed: false,
+      symbolPickerOpen: false,
       commandMenuOpen: false,
       killSwitchModalOpen: false,
       setMockMode: (mockMode) => set({ mockMode }),
@@ -45,7 +45,7 @@ export const useSystemStore = create<SystemState>()(
       setEndpoints: (restBaseUrl, wsUrl) => set({ restBaseUrl, wsUrl }),
       setSoundEnabled: (soundEnabled) => set({ soundEnabled }),
       setFatFingerUsd: (fatFingerUsd) => set({ fatFingerUsd }),
-      setWatchlistSidebarCollapsed: (watchlistSidebarCollapsed) => set({ watchlistSidebarCollapsed }),
+      setSymbolPickerOpen: (symbolPickerOpen) => set({ symbolPickerOpen }),
       setCommandMenuOpen: (commandMenuOpen) => set({ commandMenuOpen }),
       setKillSwitchModalOpen: (killSwitchModalOpen) => set({ killSwitchModalOpen }),
     }),
@@ -57,7 +57,6 @@ export const useSystemStore = create<SystemState>()(
         wsUrl: state.wsUrl,
         soundEnabled: state.soundEnabled,
         fatFingerUsd: state.fatFingerUsd,
-        watchlistSidebarCollapsed: state.watchlistSidebarCollapsed,
       }),
     }
   )

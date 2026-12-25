@@ -75,9 +75,22 @@ class WatchlistItemDTO(CamelModel):
     addedAtTs: int = 0
 
 
+class WatchlistSymbolRefDTO(CamelModel):
+    symbol: str
+    market: Literal["spot", "futures"] = "futures"
+
+
+class WatchlistGroupDTO(CamelModel):
+    id: str = ""
+    name: str
+    isDefault: bool = False
+    items: list[WatchlistSymbolRefDTO] = Field(default_factory=list)
+
+
 class WatchlistStateResponse(CamelModel):
     items: list[WatchlistItemDTO] = Field(default_factory=list)
     tags: list[WatchlistTagDTO] = Field(default_factory=list)
+    groups: list[WatchlistGroupDTO] = Field(default_factory=list)
     engineSynced: bool = True
     syncWarning: str = ""
 
@@ -85,6 +98,7 @@ class WatchlistStateResponse(CamelModel):
 class WatchlistStateUpdateRequest(CamelModel):
     items: list[WatchlistItemDTO] = Field(default_factory=list)
     tags: list[WatchlistTagDTO] = Field(default_factory=list)
+    groups: list[WatchlistGroupDTO] | None = None
 
 
 class MarketSymbolDTO(CamelModel):

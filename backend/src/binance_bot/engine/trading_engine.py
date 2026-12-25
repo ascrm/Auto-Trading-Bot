@@ -25,10 +25,13 @@ from binance_bot.bus.base import (
 from binance_bot.config.settings import (
     BotConfig,
     EnvSettings,
+    flatten_watchlist_groups,
     load_config,
+    migrate_watchlist_to_groups,
     save_config,
     to_binance_symbol,
     validate_watchlist,
+    validate_watchlist_groups,
     validate_watchlist_tags,
 )
 from binance_bot.core.risk import check_entry_risk, evaluate_drawdown_guards
@@ -1373,11 +1376,18 @@ class TradingEngine:
                 return BusReply(cmd.cmd_id, True, data=dto)
 
             if act == "UPDATE_WATCHLIST":
-                new_tags = validate_watchlist_tags(p.get("tags"))
-                valid_tag_ids = {t["id"] for t in new_tags}
-                new_items = validate_watchlist(p.get("items"), valid_tag_ids=valid_tag_ids)
-                self.config.watchlist_tags = new_tags
-                self.config.watchlist = new_items
+                if p.get("groups") is not None:
+                    new_groups = validate_watchlist_groups(p.get("groups"))
+                    new_items = flatten_watchlist_groups(new_groups)
+                    self.config.watchlist_groups = new_groups
+                    self.config.watchlist = new_items
+                else:
+                    new_tags = validate_watchlist_tags(p.get("tags"))
+                    valid_tag_ids = {t["id"] for t in new_tags}
+                    new_items = validate_watchlist(p.get("items"), valid_tag_ids=valid_tag_ids)
+                    self.config.watchlist_tags = new_tags
+                    self.config.watchlist = new_items
+                    self.config.watchlist_groups = migrate_watchlist_to_groups(new_items, new_tags)
                 if self.market_ws is not None:
                     self.market_ws.update_watchlist(new_items)
                 dto = await self._publish_account_snapshot(force=True)

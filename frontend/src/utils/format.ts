@@ -48,6 +48,17 @@ export function formatVolume(val: number | string | null | undefined): string {
   return d.toFixed(2);
 }
 
+export function formatVolumeCn(val: number | string | null | undefined): string {
+  if (val === null || val === undefined || val === "") return "--";
+  const d = toDec(val, "NaN");
+  if (!d.isFinite() || d.lte(0)) return "--";
+  if (d.gte(1e12)) return `${d.div(1e12).toFixed(2)}万亿`;
+  if (d.gte(1e8)) return `${d.div(1e8).toFixed(2)}亿`;
+  if (d.gte(1e7)) return `${d.div(1e7).toFixed(2)}千万`;
+  if (d.gte(1e4)) return `${d.div(1e4).toFixed(2)}万`;
+  return d.toFixed(2);
+}
+
 export function formatTime(tsMs: number | null | undefined, withSeconds: boolean = false): string {
   if (!tsMs) return "--";
   const d = new Date(tsMs);

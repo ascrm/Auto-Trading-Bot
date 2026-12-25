@@ -714,7 +714,7 @@ export function BacktestPage() {
                     form.setValue("symbol", sym, { shouldValidate: true });
                     form.setValue("market", mkt, { shouldValidate: true });
                   }}
-                  onGoAddWatchlist={() => navigate("/terminal?watchlist=open&focus=search")}
+                  onGoAddWatchlist={() => navigate("/terminal?picker=open")}
                 />
                 <p className="min-h-[16px] text-xs text-down">{errors.symbol?.message ?? ""}</p>
               </div>

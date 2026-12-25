@@ -11,6 +11,7 @@ import type {
   MarketType,
   SignalMarker,
   TickerData,
+  WatchlistGroup,
   WatchlistItem,
   WatchlistTag,
 } from "@/types/market";
@@ -36,6 +37,39 @@ const BASE_PRICES: Record<string, number> = {
   SUIUSDT: 4.12,
   BNBUSDT: 692,
 };
+
+export const DEFAULT_WATCHLIST_GROUP_ID = "default_futures";
+
+export const MOCK_WATCHLIST_GROUPS: WatchlistGroup[] = [
+  {
+    id: DEFAULT_WATCHLIST_GROUP_ID,
+    name: "合约",
+    isDefault: true,
+    items: [
+      { symbol: "ETHUSDT", market: "futures" },
+      { symbol: "SOLUSDT", market: "futures" },
+      { symbol: "BTCUSDT", market: "futures" },
+      { symbol: "ANTUSDT", market: "futures" },
+    ],
+  },
+  {
+    id: "grp_trend",
+    name: "趋势突破",
+    items: [
+      { symbol: "ETHUSDT", market: "futures" },
+      { symbol: "SOLUSDT", market: "futures" },
+      { symbol: "SUIUSDT", market: "futures" },
+    ],
+  },
+  {
+    id: "grp_alert",
+    name: "异动观察",
+    items: [
+      { symbol: "ANTUSDT", market: "futures" },
+      { symbol: "DOGEUSDT", market: "futures" },
+    ],
+  },
+];
 
 export const MOCK_WATCHLIST_TAGS: WatchlistTag[] = [
   { id: "tag_core", name: "主流核心", color: "blue", order: 0 },
@@ -150,6 +184,8 @@ export const INTERVAL_MS_MAP: Record<KLineInterval, number> = {
   "1h": 3_600_000,
   "4h": 14_400_000,
   "1d": 86_400_000,
+  "1w": 7 * 86_400_000,
+  "1M": 30 * 86_400_000,
 };
 
 function seededRandom(seed: number): () => number {
@@ -191,7 +227,11 @@ export function generateMockKLines(
             ? 0.0085
             : interval === "4h"
               ? 0.014
-              : 0.022;
+              : interval === "1d"
+                ? 0.022
+                : interval === "1w"
+                  ? 0.045
+                  : 0.08;
 
   for (let i = limit - 1; i >= 0; i--) {
     const ts = now - i * stepMs;

@@ -4,9 +4,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
-import type { MarketType, WatchlistTag } from "@/types/market";
+import type { MarketType, WatchlistSymbolRef } from "@/types/market";
 import { normalizeBinanceSymbol } from "@/utils/format";
-import { TAG_COLOR_STYLES } from "@/utils/tagColors";
 import { cn } from "@/utils/cn";
 
 interface WatchlistSymbolSelectProps {
@@ -26,12 +25,12 @@ export function WatchlistSymbolSelect({
   onChange,
   onGoAddWatchlist,
 }: WatchlistSymbolSelectProps) {
-  const items = useWatchlistStore((s) => s.items);
-  const tags = useWatchlistStore((s) => s.tags);
+  const groups = useWatchlistStore((s) => s.groups);
+  const allItems = useWatchlistStore((s) => s.items);
 
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [selectedTagId, setSelectedTagId] = useState<string>("ALL");
+  const [selectedGroupId, setSelectedGroupId] = useState<string>("ALL");
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -44,47 +43,35 @@ export function WatchlistSymbolSelect({
   }, [open]);
 
   useEffect(() => {
-    if (selectedTagId === "ALL" || selectedTagId === "UNTAGGED") return;
-    if (!tags.some((t) => t.id === selectedTagId)) {
-      setSelectedTagId("ALL");
+    if (selectedGroupId === "ALL") return;
+    if (!groups.some((g) => g.id === selectedGroupId)) {
+      setSelectedGroupId("ALL");
     }
-  }, [tags, selectedTagId]);
-
-  const tagsById = useMemo(() => {
-    const map = new Map<string, WatchlistTag>();
-    for (const tag of tags) map.set(tag.id, tag);
-    return map;
-  }, [tags]);
+  }, [groups, selectedGroupId]);
 
   const eligibleCount = useMemo(
-    () => (futuresOnly ? items.filter((i) => i.market === "futures").length : items.length),
-    [items, futuresOnly]
+    () => (futuresOnly ? allItems.filter((i) => i.market === "futures").length : allItems.length),
+    [allItems, futuresOnly]
   );
 
   const normValue = normalizeBinanceSymbol(value);
-  const selectedItem = useMemo(
-    () => items.find((i) => i.symbol === normValue && i.market === market) ?? null,
-    [items, normValue, market]
+  const selectedExists = useMemo(
+    () => allItems.some((i) => i.symbol === normValue && i.market === market),
+    [allItems, normValue, market]
   );
+
+  const groupSymbols = useMemo<WatchlistSymbolRef[]>(() => {
+    if (selectedGroupId === "ALL") {
+      return allItems.map((i) => ({ symbol: i.symbol, market: i.market }));
+    }
+    return groups.find((g) => g.id === selectedGroupId)?.items ?? [];
+  }, [selectedGroupId, groups, allItems]);
 
   const filteredItems = useMemo(() => {
     const kw = query.trim().toLowerCase();
-    return items.filter((item) => {
-      if (selectedTagId === "UNTAGGED" && item.tagIds.length > 0) return false;
-      if (selectedTagId !== "ALL" && selectedTagId !== "UNTAGGED" && !item.tagIds.includes(selectedTagId)) {
-        return false;
-      }
-      if (!kw) return true;
-      const tagNames = item.tagIds
-        .map((tid) => tagsById.get(tid)?.name.toLowerCase() ?? "")
-        .join(" ");
-      return (
-        item.symbol.toLowerCase().includes(kw) ||
-        item.label.toLowerCase().includes(kw) ||
-        tagNames.includes(kw)
-      );
-    });
-  }, [items, selectedTagId, query, tagsById]);
+    if (!kw) return groupSymbols;
+    return groupSymbols.filter((ref) => ref.symbol.toLowerCase().includes(kw));
+  }, [groupSymbols, query]);
 
   if (eligibleCount === 0) {
     return (
@@ -118,18 +105,18 @@ export function WatchlistSymbolSelect({
           <span className="flex items-center gap-1.5 min-w-0">
             <Star className="h-3.5 w-3.5 shrink-0 fill-[#F0B90B] text-[#F0B90B]" />
             <span className="font-mono font-medium text-ink truncate">
-              {selectedItem ? selectedItem.symbol : "请选择自选币种"}
+              {selectedExists ? normValue : "请选择自选币种"}
             </span>
-            {selectedItem ? (
+            {selectedExists ? (
               <span
                 className={cn(
                   "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium",
-                  selectedItem.market === "futures"
+                  market === "futures"
                     ? "bg-accent/15 text-[#7fa4ff]"
                     : "bg-elevated text-muted"
                 )}
               >
-                {selectedItem.market === "futures" ? "永续" : "现货"}
+                {market === "futures" ? "永续" : "现货"}
               </span>
             ) : null}
           </span>
@@ -155,68 +142,51 @@ export function WatchlistSymbolSelect({
           <div className="flex items-center gap-1 overflow-x-auto border-b border-line px-2 py-1.5">
             <button
               type="button"
-              onClick={() => setSelectedTagId("ALL")}
+              onClick={() => setSelectedGroupId("ALL")}
               className={cn(
                 "shrink-0 rounded-full border px-2 py-0.5 text-[11px]",
-                selectedTagId === "ALL"
-                  ? "border-accent bg-accent/20 text-ink"
+                selectedGroupId === "ALL"
+                  ? "border-accent/60 bg-accent/15 text-ink"
                   : "border-line bg-control text-muted hover:text-ink"
               )}
             >
               全部
             </button>
-            {tags.map((tag) => {
-              const style = TAG_COLOR_STYLES[tag.color];
-              const active = selectedTagId === tag.id;
+            {groups.map((g) => {
+              const active = selectedGroupId === g.id;
               return (
                 <button
-                  key={tag.id}
+                  key={g.id}
                   type="button"
-                  onClick={() => setSelectedTagId(tag.id)}
+                  onClick={() => setSelectedGroupId(g.id)}
                   className={cn(
                     "inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]",
-                    active ? style.pill : "border-line bg-control text-muted hover:text-ink"
+                    active
+                      ? "border-accent/60 bg-accent/15 text-ink"
+                      : "border-line bg-control text-muted hover:text-ink"
                   )}
                 >
-                  <span className={cn("h-1.5 w-1.5 rounded-full", style.dot)} />
-                  {tag.name}
+                  {g.name}
+                  <span className="num opacity-75">({g.items.length})</span>
                 </button>
               );
             })}
-            <button
-              type="button"
-              onClick={() => setSelectedTagId("UNTAGGED")}
-              className={cn(
-                "shrink-0 rounded-full border px-2 py-0.5 text-[11px]",
-                selectedTagId === "UNTAGGED"
-                  ? "border-accent bg-accent/20 text-ink"
-                  : "border-line bg-control text-muted hover:text-ink"
-              )}
-            >
-              未分组
-            </button>
           </div>
 
           <div className="max-h-64 overflow-y-auto p-1 space-y-0.5">
             {filteredItems.length === 0 ? (
               <div className="py-6 text-center text-xs text-muted">无匹配自选币种</div>
             ) : (
-              filteredItems.map((item) => {
-                const disabled = futuresOnly && item.market === "spot";
-                const isSelected = item.symbol === normValue && item.market === market;
-                const rowTags = item.tagIds
-                  .map((tid) => tagsById.get(tid))
-                  .filter((t): t is WatchlistTag => Boolean(t));
-                const visible = rowTags.slice(0, 2);
-                const extra = Math.max(0, rowTags.length - 2);
-
+              filteredItems.map((ref) => {
+                const disabled = futuresOnly && ref.market === "spot";
+                const isSelected = ref.symbol === normValue && ref.market === market;
                 return (
                   <button
-                    key={`${item.market}:${item.symbol}`}
+                    key={`${ref.market}:${ref.symbol}`}
                     type="button"
                     disabled={disabled}
                     onClick={() => {
-                      onChange(item.symbol, item.market);
+                      onChange(ref.symbol, ref.market);
                       setOpen(false);
                     }}
                     className={cn(
@@ -232,41 +202,21 @@ export function WatchlistSymbolSelect({
                       <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                         {isSelected ? <Check className="h-3.5 w-3.5 text-accent" /> : null}
                       </span>
-                      <span className="font-mono font-medium truncate">{item.symbol}</span>
+                      <span className="font-mono font-medium truncate">{ref.symbol}</span>
                       <span
                         className={cn(
                           "shrink-0 rounded px-1 py-0 text-[10px]",
-                          item.market === "futures"
+                          ref.market === "futures"
                             ? "bg-accent/15 text-[#7fa4ff]"
                             : "bg-elevated text-muted"
                         )}
                       >
-                        {item.market === "futures" ? "永续" : "现货"}
+                        {ref.market === "futures" ? "永续" : "现货"}
                       </span>
                       {disabled ? (
                         <span className="shrink-0 text-[10px] text-muted">
                           (策略二仅支持永续)
                         </span>
-                      ) : null}
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {visible.map((tag) => {
-                        const style = TAG_COLOR_STYLES[tag.color];
-                        return (
-                          <span
-                            key={tag.id}
-                            className={cn(
-                              "inline-flex items-center gap-1 rounded border px-1 py-0 text-[10px]",
-                              style.pill
-                            )}
-                          >
-                            <span className={cn("h-1.5 w-1.5 rounded-full", style.dot)} />
-                            {tag.name}
-                          </span>
-                        );
-                      })}
-                      {extra > 0 ? (
-                        <span className="num text-[10px] text-muted">+{extra}</span>
                       ) : null}
                     </div>
                   </button>

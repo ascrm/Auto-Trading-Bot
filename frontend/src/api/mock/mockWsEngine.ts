@@ -33,7 +33,6 @@ export class MockWsEngine {
     trading.applySnapshot({
       ...snap,
       watchlist: wlItems,
-      watchlistTags: useWatchlistStore.getState().tags,
     });
 
     const initialBatch: Record<string, ReturnType<typeof createMockTicker>> = {};
@@ -157,7 +156,6 @@ export class MockWsEngine {
         strategies: trading.strategies,
         killSwitchState: trading.killSwitchState,
         watchlist: wlItems,
-        watchlistTags: useWatchlistStore.getState().tags,
         activeSymbol: activeSym,
         activeMarket: market.activeMarket,
         serverTs: now,

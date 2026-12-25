@@ -20,9 +20,11 @@ import { switchMockMode } from "@/services/switchMockMode";
 import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
-import type { WatchlistTag } from "@/types/market";
-import { TAG_COLOR_STYLES, watchlistItemKey } from "@/utils/tagColors";
-import { cn } from "@/utils/cn";
+import { normalizeBinanceSymbol } from "@/utils/format";
+
+function pairKey(market: string, symbol: string): string {
+  return `${market}:${normalizeBinanceSymbol(symbol)}`;
+}
 
 export function CommandMenu() {
   const queryClient = useQueryClient();
@@ -30,8 +32,8 @@ export function CommandMenu() {
   const setOpen = useSystemStore((s) => s.setCommandMenuOpen);
   const mockMode = useSystemStore((s) => s.mockMode);
   const setKillOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
+  const groups = useWatchlistStore((s) => s.groups);
   const watchlist = useWatchlistStore((s) => s.items);
-  const tags = useWatchlistStore((s) => s.tags);
   const setActiveInstrument = useMarketStore((s) => s.setActiveInstrument);
   const navigate = useNavigate();
 
@@ -42,20 +44,27 @@ export function CommandMenu() {
     enabled: open,
   });
 
-  const tagsById = useMemo(() => {
-    const map = new Map<string, WatchlistTag>();
-    for (const tag of tags) map.set(tag.id, tag);
+  const groupNamesByKey = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const g of groups) {
+      for (const ref of g.items) {
+        const key = pairKey(ref.market, ref.symbol);
+        const list = map.get(key) ?? [];
+        list.push(g.name);
+        map.set(key, list);
+      }
+    }
     return map;
-  }, [tags]);
+  }, [groups]);
 
   const favoriteKeys = useMemo(
-    () => new Set(watchlist.map((i) => watchlistItemKey(i.market, i.symbol))),
+    () => new Set(watchlist.map((i) => pairKey(i.market, i.symbol))),
     [watchlist]
   );
 
   const marketCatalog = useMemo(() => {
     return (symbolsQuery.data ?? [])
-      .filter((m) => !favoriteKeys.has(watchlistItemKey(m.market, m.symbol)))
+      .filter((m) => !favoriteKeys.has(pairKey(m.market, m.symbol)))
       .slice(0, 80);
   }, [symbolsQuery.data, favoriteKeys]);
 
@@ -69,13 +78,13 @@ export function CommandMenu() {
       <DialogContent className="p-0 overflow-hidden w-[min(92vw,560px)]">
         <DialogTitle className="sr-only">全局命令面板</DialogTitle>
         <DialogDescription className="sr-only">
-          搜索交易对、标签、跳转页面或执行快捷指令
+          搜索交易对、分组、跳转页面或执行快捷指令
         </DialogDescription>
         <Command className="bg-panel text-ink">
           <div className="flex items-center gap-2 border-b border-line px-3 pr-10">
             <Search className="h-3.5 w-3.5 text-muted" />
             <Command.Input
-              placeholder="搜索交易对、标签、跳转页面或执行指令…"
+              placeholder="搜索交易对、分组、跳转页面或执行指令…"
               className="flex h-11 w-full bg-transparent text-sm text-ink outline-none placeholder:text-muted"
             />
           </div>
@@ -84,14 +93,12 @@ export function CommandMenu() {
 
             <Command.Group heading="自选交易对" className="text-xs text-muted px-2 py-1">
               {watchlist.map((item) => {
-                const rowTags = item.tagIds
-                  .map((tid) => tagsById.get(tid))
-                  .filter((t): t is WatchlistTag => Boolean(t));
-                const tagKeywords = rowTags.map((t) => t.name).join(" ");
+                const pk = pairKey(item.market, item.symbol);
+                const gNames = groupNamesByKey.get(pk) ?? [];
                 return (
                   <Command.Item
-                    key={`${item.market}:${item.symbol}`}
-                    value={`自选 ${item.symbol} ${item.label} ${tagKeywords}`}
+                    key={pk}
+                    value={`自选 ${item.symbol} ${gNames.join(" ")}`}
                     onSelect={() =>
                       run(() => {
                         setActiveInstrument(item.symbol, item.market);
@@ -108,23 +115,16 @@ export function CommandMenu() {
                       </span>
                     </span>
                     <span className="flex items-center gap-1 shrink-0">
-                      {rowTags.slice(0, 3).map((tag) => {
-                        const style = TAG_COLOR_STYLES[tag.color];
-                        return (
-                          <span
-                            key={tag.id}
-                            className={cn(
-                              "inline-flex items-center gap-1 rounded border px-1.5 py-0 text-[10px]",
-                              style.pill
-                            )}
-                          >
-                            <span className={cn("h-1.5 w-1.5 rounded-full", style.dot)} />
-                            {tag.name}
-                          </span>
-                        );
-                      })}
-                      {rowTags.length > 3 ? (
-                        <span className="num text-[10px] text-muted">+{rowTags.length - 3}</span>
+                      {gNames.slice(0, 2).map((name) => (
+                        <span
+                          key={name}
+                          className="rounded border border-line bg-elevated px-1.5 py-0 text-[10px] text-muted"
+                        >
+                          {name}
+                        </span>
+                      ))}
+                      {gNames.length > 2 ? (
+                        <span className="num text-[10px] text-muted">+{gNames.length - 2}</span>
                       ) : null}
                     </span>
                   </Command.Item>
@@ -136,7 +136,7 @@ export function CommandMenu() {
               <Command.Group heading="全市场交易对" className="text-xs text-muted px-2 py-1">
                 {marketCatalog.map((m) => (
                   <Command.Item
-                    key={`mkt:${m.market}:${m.symbol}`}
+                    key={`mkt:${pairKey(m.market, m.symbol)}`}
                     value={`全市场 ${m.symbol} ${m.baseAsset} ${m.market === "futures" ? "永续 futures" : "现货 spot"}`}
                     onSelect={() =>
                       run(() => {

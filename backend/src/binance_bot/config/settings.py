@@ -21,7 +21,7 @@ LOG_DIR = DATA_DIR / "logs"
 
 ALLOWED_MODES = ("PAPER", "TESTNET", "LIVE")
 ALLOWED_MARKETS = ("spot", "futures")
-ALLOWED_TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h", "1d")
+ALLOWED_TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h", "1d", "1w", "1M")
 ALLOWED_STRATEGIES = (
     "s1_donchian",
     "s2a_squeeze_long",
@@ -31,7 +31,10 @@ ALLOWED_STRATEGIES = (
 )
 MAX_WATCHLIST_SIZE = 100
 MAX_WATCHLIST_TAGS = 30
+MAX_WATCHLIST_GROUPS = 20
 MAX_S1_POOL_SIZE = 40
+DEFAULT_WATCHLIST_GROUP_ID = "default_futures"
+DEFAULT_WATCHLIST_GROUP_NAME = "合约"
 ALLOWED_TAG_COLORS = ("blue", "green", "yellow", "red", "purple", "cyan", "slate")
 
 DEFAULT_S1_POOL = (
@@ -61,6 +64,172 @@ def default_watchlist() -> list[dict[str, Any]]:
         {"symbol": "SOLUSDT", "market": "futures", "label": "SOL 永续", "tagIds": [], "addedAtTs": 0},
         {"symbol": "ANTUSDT", "market": "futures", "label": "Anthropic", "tagIds": [], "addedAtTs": 0},
     ]
+
+
+def default_watchlist_groups() -> list[dict[str, Any]]:
+    """返回默认分组驱动的自选列表副本。"""
+    return [
+        {
+            "id": DEFAULT_WATCHLIST_GROUP_ID,
+            "name": DEFAULT_WATCHLIST_GROUP_NAME,
+            "isDefault": True,
+            "items": [
+                {"symbol": "BTCUSDT", "market": "spot"},
+                {"symbol": "ETHUSDT", "market": "futures"},
+                {"symbol": "SOLUSDT", "market": "futures"},
+                {"symbol": "ANTUSDT", "market": "futures"},
+            ],
+        }
+    ]
+
+
+def validate_watchlist_groups(raw_groups: Any) -> list[dict[str, Any]]:
+    """校验并规范化自选分组列表，确保内置默认「合约」分组始终存在且不可删除。"""
+    if raw_groups is None:
+        return default_watchlist_groups()
+    if not isinstance(raw_groups, list):
+        raise TypeError("自选分组格式必须为数组")
+    if len(raw_groups) > MAX_WATCHLIST_GROUPS:
+        raise ValueError(f"最多支持创建 {MAX_WATCHLIST_GROUPS} 个分组")
+
+    result: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_names: set[str] = set()
+    default_found = False
+
+    for item in raw_groups:
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        if not isinstance(item, dict):
+            raise ValueError("分组项格式必须为对象")
+
+        raw_id = str(item.get("id") or "").strip()[:48]
+        is_default = not default_found and (
+            raw_id == DEFAULT_WATCHLIST_GROUP_ID or bool(item.get("isDefault"))
+        )
+        if is_default:
+            default_found = True
+            group_id = DEFAULT_WATCHLIST_GROUP_ID
+            name = DEFAULT_WATCHLIST_GROUP_NAME
+        else:
+            name = str(item.get("name") or "").strip()
+            if not name or len(name) > 12:
+                raise ValueError("分组名称长度须为 1–12 个字符")
+            group_id = raw_id if raw_id and raw_id != DEFAULT_WATCHLIST_GROUP_ID else f"grp_{uuid.uuid4().hex[:8]}"
+            while group_id in seen_ids:
+                group_id = f"grp_{uuid.uuid4().hex[:8]}"
+
+        name_key = name.casefold()
+        if name_key in seen_names:
+            raise ValueError(f"分组名称重复：{name}")
+        seen_names.add(name_key)
+        seen_ids.add(group_id)
+
+        raw_items = item.get("items") or []
+        if not isinstance(raw_items, list):
+            raise ValueError("分组币种列表格式必须为数组")
+
+        group_items: list[dict[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for ref in raw_items:
+            if isinstance(ref, BaseModel):
+                ref = ref.model_dump()
+            if not isinstance(ref, dict):
+                raise ValueError("分组币种项格式必须为对象")
+            sym = to_binance_symbol(ref.get("symbol", ""))
+            mkt = normalize_market(ref.get("market", "futures"))
+            pair = (sym, mkt)
+            if pair in seen_pairs:
+                continue
+            if len(group_items) >= MAX_WATCHLIST_SIZE:
+                raise ValueError(f"单个分组最多支持 {MAX_WATCHLIST_SIZE} 个标的")
+            seen_pairs.add(pair)
+            group_items.append({"symbol": sym, "market": mkt})
+
+        result.append(
+            {
+                "id": group_id,
+                "name": name,
+                "isDefault": is_default,
+                "items": group_items,
+            }
+        )
+
+    if not default_found:
+        if DEFAULT_WATCHLIST_GROUP_NAME.casefold() in seen_names:
+            raise ValueError(f"分组名称不能与默认分组「{DEFAULT_WATCHLIST_GROUP_NAME}」重复")
+        if len(result) >= MAX_WATCHLIST_GROUPS:
+            raise ValueError(f"最多支持创建 {MAX_WATCHLIST_GROUPS} 个分组")
+        result.insert(
+            0,
+            {
+                "id": DEFAULT_WATCHLIST_GROUP_ID,
+                "name": DEFAULT_WATCHLIST_GROUP_NAME,
+                "isDefault": True,
+                "items": [],
+            },
+        )
+    return result
+
+
+def flatten_watchlist_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按分组顺序展平去重自选币种，兼容行情订阅、策略扫描与回测白名单。"""
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for group in groups:
+        for ref in group.get("items") or []:
+            sym = to_binance_symbol(ref.get("symbol", ""))
+            mkt = normalize_market(ref.get("market", "futures"))
+            pair = (sym, mkt)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            result.append(
+                {
+                    "symbol": sym,
+                    "market": mkt,
+                    "label": "",
+                    "tagIds": [],
+                    "addedAtTs": 0,
+                }
+            )
+    return result
+
+
+def migrate_watchlist_to_groups(
+    items: list[dict[str, Any]], tags: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """将旧版扁平自选与多对多标签无损迁移为分组驱动结构。"""
+    default_items = [{"symbol": w["symbol"], "market": w["market"]} for w in items]
+    migrated: list[dict[str, Any]] = [
+        {
+            "id": DEFAULT_WATCHLIST_GROUP_ID,
+            "name": DEFAULT_WATCHLIST_GROUP_NAME,
+            "isDefault": True,
+            "items": default_items,
+        }
+    ]
+    for tag in tags:
+        tid = str(tag.get("id") or "")
+        tag_name = str(tag.get("name") or "").strip()
+        if not tid or not tag_name or tag_name.casefold() == DEFAULT_WATCHLIST_GROUP_NAME.casefold():
+            continue
+        if len(migrated) >= MAX_WATCHLIST_GROUPS:
+            break
+        group_items = [
+            {"symbol": w["symbol"], "market": w["market"]}
+            for w in items
+            if tid in (w.get("tagIds") or [])
+        ]
+        migrated.append(
+            {
+                "id": tid,
+                "name": tag_name,
+                "isDefault": False,
+                "items": group_items,
+            }
+        )
+    return validate_watchlist_groups(migrated)
 
 
 def validate_watchlist_tags(raw_tags: Any) -> list[dict[str, Any]]:
@@ -327,9 +496,10 @@ class BotConfig(BaseModel):
     mode: Literal["PAPER", "TESTNET", "LIVE"] = "PAPER"
     symbol: str = "BTC/USDT"
     market: Literal["spot", "futures"] = "spot"
-    timeframe: Literal["1m", "5m", "15m", "1h", "4h", "1d"] = "1h"
+    timeframe: Literal["1m", "5m", "15m", "1h", "4h", "1d", "1w", "1M"] = "1h"
     watchlist: list[dict[str, Any]] = Field(default_factory=default_watchlist)
     watchlist_tags: list[dict[str, Any]] = Field(default_factory=list)
+    watchlist_groups: list[dict[str, Any]] | None = None
 
     # 账户与风控参数
     paper_initial_usdt: float = Field(default=500.0, ge=10.0)
@@ -396,8 +566,13 @@ class BotConfig(BaseModel):
     def model_post_init(self, context: Any, /) -> None:
         _ = context
         self.watchlist_tags = validate_watchlist_tags(self.watchlist_tags)
-        valid_ids = {t["id"] for t in self.watchlist_tags}
-        self.watchlist = validate_watchlist(self.watchlist, valid_tag_ids=valid_ids)
+        if self.watchlist_groups is not None:
+            self.watchlist_groups = validate_watchlist_groups(self.watchlist_groups)
+            self.watchlist = flatten_watchlist_groups(self.watchlist_groups)
+        else:
+            valid_ids = {t["id"] for t in self.watchlist_tags}
+            self.watchlist = validate_watchlist(self.watchlist, valid_tag_ids=valid_ids)
+            self.watchlist_groups = migrate_watchlist_to_groups(self.watchlist, self.watchlist_tags)
 
 
 def load_env_settings() -> EnvSettings:
