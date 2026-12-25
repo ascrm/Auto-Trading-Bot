@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { AlertTriangle, Download, RefreshCw, Search } from "lucide-react";
+import { AlertTriangle, Download, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import { fetchRecordsList, fetchRecordsSummary } from "@/api/endpoints";
 import { VirtualDataTable } from "@/components/tables/VirtualDataTable";
@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DateRangePicker } from "@/components/ui/date-picker";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import {
   Select,
@@ -27,6 +28,7 @@ import type {
   RecordTab,
   TransferRecord,
 } from "@/types/ledger";
+import { cn } from "@/utils/cn";
 import {
   exportToCsv,
   formatDuration,
@@ -41,8 +43,9 @@ import {
   normalizeBinanceSymbol,
   pnlColorClass,
 } from "@/utils/format";
-import { cn } from "@/utils/cn";
 
+type PrimaryTab = "closed_pnl" | "fills" | "fees_transfers";
+type FeeSubTab = "funding" | "transfers";
 type RangePreset = "today" | "7d" | "30d" | "all" | "custom";
 
 function calcDateRange(
@@ -69,7 +72,7 @@ function calcDateRange(
   return {};
 }
 
-const VALID_TABS: RecordTab[] = ["fills", "closed_pnl", "funding", "transfers"];
+const VALID_API_TABS: RecordTab[] = ["closed_pnl", "fills", "funding", "transfers"];
 const VALID_RANGES: RangePreset[] = ["today", "7d", "30d", "all", "custom"];
 const PAGE_SIZE = 500;
 
@@ -78,7 +81,11 @@ export function RecordsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const rawTab = searchParams.get("tab") as RecordTab | null;
-  const tab: RecordTab = rawTab && VALID_TABS.includes(rawTab) ? rawTab : "fills";
+  const apiTab: RecordTab =
+    rawTab && VALID_API_TABS.includes(rawTab) ? rawTab : "closed_pnl";
+  const primaryTab: PrimaryTab =
+    apiTab === "funding" || apiTab === "transfers" ? "fees_transfers" : apiTab;
+  const feeSubTab: FeeSubTab = apiTab === "transfers" ? "transfers" : "funding";
 
   const rawRange = searchParams.get("range") as RangePreset | null;
   const range: RangePreset = rawRange && VALID_RANGES.includes(rawRange) ? rawRange : "all";
@@ -94,7 +101,12 @@ export function RecordsPage() {
   const patchParams = (updates: Record<string, string | null>) => {
     const next = new URLSearchParams(searchParams);
     for (const [k, v] of Object.entries(updates)) {
-      if (!v || v === "ALL" || (k === "tab" && v === "fills") || (k === "range" && v === "all")) {
+      if (
+        !v ||
+        v === "ALL" ||
+        (k === "tab" && v === "closed_pnl") ||
+        (k === "range" && v === "all")
+      ) {
         next.delete(k);
       } else {
         next.set(k, v);
@@ -103,6 +115,49 @@ export function RecordsPage() {
     setSearchParams(next, { replace: true });
     setPage(1);
   };
+
+  const handlePrimaryTabChange = (nextTab: string) => {
+    if (nextTab === "closed_pnl") {
+      patchParams({ tab: "closed_pnl", side: null, strategy: null });
+    } else if (nextTab === "fills") {
+      patchParams({ tab: "fills", side: null, strategy: null });
+    } else {
+      patchParams({ tab: "funding", side: null, strategy: null, q: null });
+    }
+  };
+
+  const handleFeeSubTabChange = (nextSub: FeeSubTab) => {
+    if (nextSub === "funding") {
+      patchParams({ tab: "funding", side: null, strategy: null, q: null });
+    } else {
+      patchParams({ tab: "transfers", side: null, strategy: null, symbol: null });
+    }
+  };
+
+  const handleResetFilters = () => {
+    patchParams({
+      range: null,
+      start: null,
+      end: null,
+      symbol: null,
+      side: null,
+      strategy: null,
+      q: null,
+    });
+  };
+
+  const showSymbolFilter = apiTab !== "transfers";
+  const showSearchFilter = apiTab !== "funding";
+  const showMoreFilters = apiTab === "closed_pnl" || apiTab === "fills";
+  const activeMoreCount =
+    (showMoreFilters && side !== "ALL" ? 1 : 0) +
+    (showMoreFilters && strategy !== "ALL" ? 1 : 0);
+
+  const hasActiveFilters =
+    range !== "all" ||
+    (showSymbolFilter && symbol !== "ALL") ||
+    activeMoreCount > 0 ||
+    (showSearchFilter && keyword.trim() !== "");
 
   const dedupedSymbols = useMemo(() => {
     const seen = new Set<string>();
@@ -121,6 +176,11 @@ export function RecordsPage() {
     [range, customStart, customEnd]
   );
 
+  const effectiveSymbol = showSymbolFilter && symbol !== "ALL" ? symbol : undefined;
+  const effectiveSide = showMoreFilters && side !== "ALL" ? side : undefined;
+  const effectiveStrategy = showMoreFilters && strategy !== "ALL" ? strategy : undefined;
+  const effectiveQuery = showSearchFilter && keyword.trim() ? keyword.trim() : undefined;
+
   const summaryQuery = useQuery({
     queryKey: ["records-summary"],
     queryFn: fetchRecordsSummary,
@@ -128,16 +188,26 @@ export function RecordsPage() {
   });
 
   const listQuery = useQuery({
-    queryKey: ["records-list", tab, symbol, side, strategy, startTs, endTs, keyword, page],
+    queryKey: [
+      "records-list",
+      apiTab,
+      effectiveSymbol,
+      effectiveSide,
+      effectiveStrategy,
+      startTs,
+      endTs,
+      effectiveQuery,
+      page,
+    ],
     queryFn: () =>
       fetchRecordsList({
-        tab,
-        symbol: symbol === "ALL" ? undefined : symbol,
-        side: side === "ALL" ? undefined : side,
-        strategy: strategy === "ALL" ? undefined : strategy,
+        tab: apiTab,
+        symbol: effectiveSymbol,
+        side: effectiveSide,
+        strategy: effectiveStrategy,
         startTs,
         endTs,
-        q: keyword.trim() || undefined,
+        q: effectiveQuery,
         page,
         pageSize: PAGE_SIZE,
       }),
@@ -146,88 +216,10 @@ export function RecordsPage() {
   const summary = summaryQuery.data;
   const total = listQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-
-  const fillColumns = useMemo<ColumnDef<FillRecord, unknown>[]>(
-    () => [
-      {
-        accessorKey: "ts_ms",
-        header: "成交时间",
-        size: 154,
-        cell: ({ row }) => (
-          <span className="num text-muted">{formatFullTime(row.original.ts_ms)}</span>
-        ),
-      },
-      {
-        accessorKey: "symbol",
-        header: "交易对",
-        cell: ({ row }) => (
-          <span className="font-mono font-medium text-ink">{row.original.symbol}</span>
-        ),
-      },
-      {
-        accessorKey: "side",
-        header: "方向",
-        size: 86,
-        cell: ({ row }) => {
-          const info = formatOrderSide(row.original.side);
-          return <Badge variant={info.variant}>{info.label}</Badge>;
-        },
-      },
-      {
-        accessorKey: "price",
-        header: "成交价 (USDT)",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="num">{formatPrice(row.original.price)}</span>,
-      },
-      {
-        accessorKey: "quantity",
-        header: "数量",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="num">{formatQty(row.original.quantity)}</span>,
-      },
-      {
-        accessorKey: "quote_amount",
-        header: "成交额 (USDT)",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className="num">{formatUsdt(row.original.quote_amount)}</span>
-        ),
-      },
-      {
-        accessorKey: "role",
-        header: "角色",
-        size: 76,
-        cell: ({ row }) => <span className="text-muted">{row.original.role || "--"}</span>,
-      },
-      {
-        accessorKey: "fee",
-        header: "手续费",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className="num text-muted">
-            {formatUsdt(row.original.fee, 4)} {row.original.fee_asset}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "strategy",
-        header: "来源策略",
-        cell: ({ row }) => (
-          <span className="text-muted">{formatStrategyName(row.original.strategy)}</span>
-        ),
-      },
-      {
-        accessorKey: "client_order_id",
-        header: "客户单号",
-        cell: ({ row }) => (
-          <span className="num text-xs text-muted">
-            {row.original.client_order_id}
-          </span>
-        ),
-      },
-    ],
-    []
-  );
+  const prevEquity = summary ? summary.totalEquity - summary.todayPnl : 0;
+  const todayChangePct =
+    summary && prevEquity > 0 ? (summary.todayPnl / prevEquity) * 100 : null;
+  const totalCost = summary ? summary.totalFees - summary.totalFundingFees : 0;
 
   const closedColumns = useMemo<ColumnDef<ClosedPnlRecord, unknown>[]>(
     () => [
@@ -249,7 +241,7 @@ export function RecordsPage() {
       {
         accessorKey: "side",
         header: "方向",
-        size: 80,
+        size: 76,
         cell: ({ row }) => {
           const info = formatOrderSide(row.original.side);
           return <Badge variant={info.variant}>{info.label}</Badge>;
@@ -294,7 +286,7 @@ export function RecordsPage() {
       },
       {
         accessorKey: "fee_total",
-        header: "总手续费 (USDT)",
+        header: "总手续费",
         meta: { align: "right" },
         cell: ({ row }) => (
           <span className="num text-muted">{formatUsdt(row.original.fee_total, 2)}</span>
@@ -315,7 +307,7 @@ export function RecordsPage() {
         header: "收益率",
         meta: { align: "right" },
         cell: ({ row }) => (
-          <span className={cn("num", pnlColorClass(row.original.return_pct))}>
+          <span className={cn("num font-semibold", pnlColorClass(row.original.return_pct))}>
             {formatPct(row.original.return_pct)}
           </span>
         ),
@@ -326,6 +318,105 @@ export function RecordsPage() {
         cell: ({ row }) => (
           <span className="text-muted">{row.original.close_reason || "--"}</span>
         ),
+      },
+    ],
+    []
+  );
+
+  const fillColumns = useMemo<ColumnDef<FillRecord, unknown>[]>(
+    () => [
+      {
+        accessorKey: "ts_ms",
+        header: "成交时间",
+        size: 154,
+        cell: ({ row }) => (
+          <span className="num text-muted">{formatFullTime(row.original.ts_ms)}</span>
+        ),
+      },
+      {
+        accessorKey: "symbol",
+        header: "交易对",
+        cell: ({ row }) => (
+          <span className="font-mono font-medium text-ink">{row.original.symbol}</span>
+        ),
+      },
+      {
+        accessorKey: "side",
+        header: "方向",
+        size: 82,
+        cell: ({ row }) => {
+          const info = formatOrderSide(row.original.side);
+          return <Badge variant={info.variant}>{info.label}</Badge>;
+        },
+      },
+      {
+        accessorKey: "price",
+        header: "成交价",
+        meta: { align: "right" },
+        cell: ({ row }) => <span className="num">{formatPrice(row.original.price)}</span>,
+      },
+      {
+        accessorKey: "quantity",
+        header: "数量",
+        meta: { align: "right" },
+        cell: ({ row }) => <span className="num">{formatQty(row.original.quantity)}</span>,
+      },
+      {
+        accessorKey: "quote_amount",
+        header: "成交额",
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <span className="num">{formatUsdt(row.original.quote_amount)}</span>
+        ),
+      },
+      {
+        accessorKey: "role",
+        header: "角色",
+        size: 76,
+        cell: ({ row }) => <span className="text-muted">{row.original.role || "--"}</span>,
+      },
+      {
+        accessorKey: "fee",
+        header: "手续费",
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <span className="num text-muted">
+            {formatUsdt(row.original.fee, 4)} {row.original.fee_asset}
+          </span>
+        ),
+      },
+      {
+        accessorKey: "strategy",
+        header: "来源策略",
+        cell: ({ row }) => (
+          <span className="text-muted">{formatStrategyName(row.original.strategy)}</span>
+        ),
+      },
+      {
+        accessorKey: "client_order_id",
+        header: "客户单号",
+        cell: ({ row }) => {
+          const cid = row.original.client_order_id;
+          return (
+            <button
+              type="button"
+              title={`${cid}（点击复制）`}
+              onClick={() => {
+                if (!navigator.clipboard) {
+                  toast.error("当前环境不支持剪贴板复制");
+                  return;
+                }
+                void navigator.clipboard
+                  .writeText(cid)
+                  .then(() => toast.success("已复制客户单号"))
+                  .catch(() => toast.error("复制失败"));
+              }}
+              className="num block max-w-[140px] truncate text-left text-xs text-muted hover:text-ink"
+            >
+              {cid}
+            </button>
+          );
+        },
       },
     ],
     []
@@ -369,9 +460,7 @@ export function RecordsPage() {
         header: "资金费率",
         meta: { align: "right" },
         cell: ({ row }) => (
-          <span className="num">
-            {formatPct(row.original.funding_rate * 100, 4)}
-          </span>
+          <span className="num">{formatPct(row.original.funding_rate * 100, 4)}</span>
         ),
       },
       {
@@ -447,7 +536,7 @@ export function RecordsPage() {
       return;
     }
     const stamp = new Date().toISOString().slice(0, 10);
-    if (tab === "fills") {
+    if (apiTab === "fills") {
       const rows = (items as FillRecord[]).map((r) => [
         formatFullTime(r.ts_ms),
         r.symbol,
@@ -466,7 +555,7 @@ export function RecordsPage() {
         ["时间", "交易对", "方向", "成交价", "数量", "成交额(USDT)", "角色", "手续费", "手续费币种", "策略", "客户单号"],
         rows
       );
-    } else if (tab === "closed_pnl") {
+    } else if (apiTab === "closed_pnl") {
       const rows = (items as ClosedPnlRecord[]).map((r) => [
         formatFullTime(r.close_ts_ms),
         r.symbol,
@@ -487,7 +576,7 @@ export function RecordsPage() {
         ["平仓时间", "交易对", "方向", "策略", "开仓价", "平仓价", "数量", "持仓秒", "毛盈亏", "手续费", "净盈亏", "收益率%", "原因"],
         rows
       );
-    } else if (tab === "funding") {
+    } else if (apiTab === "funding") {
       const rows = (items as FundingFeeRecord[]).map((r) => [
         formatFullTime(r.ts_ms),
         r.symbol,
@@ -524,58 +613,76 @@ export function RecordsPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2.5 overflow-hidden bg-canvas p-3">
-      {/* 顶部 6 张资金 KPI 卡（固定不滚出） */}
-      <div className="grid shrink-0 grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
-        <div className="flex flex-col justify-between rounded border border-line bg-panel px-3 py-2.5">
-          <span className="text-xs text-muted">账户总净值 (USDT)</span>
-          <span className="num mt-1 text-lg font-semibold text-ink">
-            {summary ? formatUsdt(summary.totalEquity) : "--"}
+      {/* 顶部单行 4 格资产 KPI */}
+      <div className="grid shrink-0 grid-cols-2 gap-2 lg:grid-cols-4">
+        <div className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-3 py-2.5">
+          <span className="text-[11px] text-muted">账户总净值</span>
+          <span className="num mt-1 text-[18px] font-semibold leading-tight text-ink">
+            {summary ? `${formatUsdt(summary.totalEquity)} USDT` : "--"}
+          </span>
+          <span className="num mt-1 text-[11px] text-muted">
+            可用余额 {summary ? `${formatUsdt(summary.availableBalance)} USDT` : "--"}
           </span>
         </div>
-        <div className="flex flex-col justify-between rounded border border-line bg-panel px-3 py-2.5">
-          <span className="text-xs text-muted">可用余额 (USDT)</span>
-          <span className="num mt-1 text-lg font-semibold text-ink">
-            {summary ? formatUsdt(summary.availableBalance) : "--"}
+
+        <div className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-3 py-2.5">
+          <span className="text-[11px] text-muted">今日盈亏</span>
+          <span
+            className={cn(
+              "num mt-1 text-[18px] font-semibold leading-tight",
+              pnlColorClass(summary?.todayPnl)
+            )}
+          >
+            {summary ? `${formatSignedUsdt(summary.todayPnl)} USDT` : "--"}
           </span>
-        </div>
-        <div className="flex flex-col justify-between rounded border border-line bg-panel px-3 py-2.5">
-          <span className="text-xs text-muted">今日盈亏 (USDT)</span>
-          <span className={cn("num mt-1 text-lg font-semibold", pnlColorClass(summary?.todayPnl))}>
-            {summary ? formatSignedUsdt(summary.todayPnl) : "--"}
-          </span>
-        </div>
-        <div className="flex flex-col justify-between rounded border border-line bg-panel px-3 py-2.5">
-          <span className="text-xs text-muted">近 7 日盈亏 (USDT)</span>
-          <span className={cn("num mt-1 text-lg font-semibold", pnlColorClass(summary?.pnl7d))}>
-            {summary ? formatSignedUsdt(summary.pnl7d) : "--"}
-          </span>
-        </div>
-        <div className="flex flex-col justify-between rounded border border-line bg-panel px-3 py-2.5">
-          <span className="text-xs text-muted">近 30 日盈亏 (USDT)</span>
-          <span className={cn("num mt-1 text-lg font-semibold", pnlColorClass(summary?.pnl30d))}>
-            {summary ? formatSignedUsdt(summary.pnl30d) : "--"}
-          </span>
-        </div>
-        <div className="flex flex-col justify-between rounded border border-line bg-panel px-3 py-2.5">
-          <span className="text-xs text-muted">累计手续费 / 资金费 (USDT)</span>
-          <span className="num mt-1 text-lg font-semibold text-muted">
-            {summary ? (
+          <span className="num mt-1 text-[11px] text-muted">
+            {todayChangePct !== null ? (
               <>
-                <span className="text-ink">{formatUsdt(summary.totalFees, 2)}</span>
-                <span className="mx-1 text-muted">/</span>
-                <span className={pnlColorClass(summary.totalFundingFees)}>
-                  {formatSignedUsdt(summary.totalFundingFees, 2)}
+                较昨日{" "}
+                <span className={pnlColorClass(summary?.todayPnl)}>
+                  {formatPct(todayChangePct)}
                 </span>
               </>
             ) : (
-              "--"
+              "当日已实现+浮动"
             )}
+          </span>
+        </div>
+
+        <div className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-3 py-2.5">
+          <span className="text-[11px] text-muted">近 30 日盈亏</span>
+          <span
+            className={cn(
+              "num mt-1 text-[18px] font-semibold leading-tight",
+              pnlColorClass(summary?.pnl30d)
+            )}
+          >
+            {summary ? `${formatSignedUsdt(summary.pnl30d)} USDT` : "--"}
+          </span>
+          <span className="num mt-1 text-[11px] text-muted">
+            近 7 日{" "}
+            <span className={pnlColorClass(summary?.pnl7d)}>
+              {summary ? `${formatSignedUsdt(summary.pnl7d)} USDT` : "--"}
+            </span>
+          </span>
+        </div>
+
+        <div className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-3 py-2.5">
+          <span className="text-[11px] text-muted">累计交易成本</span>
+          <span className="num mt-1 text-[18px] font-semibold leading-tight text-ink">
+            {summary ? `${formatUsdt(totalCost)} USDT` : "--"}
+          </span>
+          <span className="num mt-1 text-[11px] text-muted">
+            手续费 {summary ? formatUsdt(summary.totalFees, 2) : "--"} · 资金费{" "}
+            <span className={pnlColorClass(summary?.totalFundingFees)}>
+              {summary ? formatSignedUsdt(summary.totalFundingFees, 2) : "--"}
+            </span>
           </span>
         </div>
       </div>
 
       {summaryQuery.isError ? (
-        <div className="flex shrink-0 items-center justify-between rounded border border-down/40 bg-down/10 px-3 py-1.5 text-xs text-down">
+        <div className="flex shrink-0 items-center justify-between rounded-md border border-down/40 bg-down/10 px-3 py-1.5 text-xs text-down">
           <span className="flex items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5" />
             汇总 KPI 加载失败
@@ -586,192 +693,253 @@ export function RecordsPage() {
         </div>
       ) : null}
 
-      {/* 多维筛选条 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-3 py-2">
-        <SegmentedControl<RangePreset>
-          size="sm"
-          aria-label="时间范围"
-          value={range}
-          onValueChange={(v) => patchParams({ range: v })}
-          options={[
-            { value: "today", label: "今日" },
-            { value: "7d", label: "7D" },
-            { value: "30d", label: "30D" },
-            { value: "all", label: "全部" },
-            { value: "custom", label: "自定义" },
-          ]}
-        />
-
-        {range === "custom" ? (
-          <DateRangePicker
-            size="sm"
-            value={{ start: customStart, end: customEnd }}
-            onChange={(next) =>
-              patchParams({
-                start: next.start || null,
-                end: next.end || null,
-              })
-            }
-            className="w-[248px]"
-          />
-        ) : null}
-
-        <Select
-          value={symbol}
-          onValueChange={(v) => patchParams({ symbol: v })}
-        >
-          <SelectTrigger size="sm" className="w-[136px]">
-            <SelectValue placeholder="交易对" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="ALL">全部币种</SelectItem>
-            {dedupedSymbols.map((sym) => (
-              <SelectItem key={sym} value={sym}>
-                {sym}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select value={side} onValueChange={(v) => patchParams({ side: v })}>
-          <SelectTrigger size="sm" className="w-[126px]">
-            <SelectValue placeholder="方向" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="ALL">全部方向</SelectItem>
-            <SelectItem value="OPEN_LONG">开多 (OPEN_LONG)</SelectItem>
-            <SelectItem value="OPEN_SHORT">开空 (OPEN_SHORT)</SelectItem>
-            <SelectItem value="CLOSE_LONG">平多 (CLOSE_LONG)</SelectItem>
-            <SelectItem value="CLOSE_SHORT">平空 (CLOSE_SHORT)</SelectItem>
-            <SelectItem value="LONG">多单 (LONG)</SelectItem>
-            <SelectItem value="SHORT">空单 (SHORT)</SelectItem>
-            <SelectItem value="BUY">买入 (BUY)</SelectItem>
-            <SelectItem value="SELL">卖出 (SELL)</SelectItem>
-          </SelectContent>
-        </Select>
-
-        <Select
-          value={strategy}
-          onValueChange={(v) => patchParams({ strategy: v })}
-        >
-          <SelectTrigger size="sm" className="w-[178px]">
-            <SelectValue placeholder="策略来源" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="ALL">全部策略</SelectItem>
-            <SelectItem value="s1_donchian">策略一 · 唐奇安</SelectItem>
-            <SelectItem value="s2a_squeeze_long">策略二 2A · 轧空多</SelectItem>
-            <SelectItem value="s2b_exhaustion_short">策略二 2B · 撤退空</SelectItem>
-            <SelectItem value="manual">手动交易</SelectItem>
-          </SelectContent>
-        </Select>
-
-        <Input
-          size="sm"
-          prefix={<Search className="h-3.5 w-3.5" />}
-          clearable
-          onClear={() => patchParams({ q: null })}
-          value={keyword}
-          onChange={(e) => patchParams({ q: e.target.value || null })}
-          placeholder="搜索单号 / 原因 / 备注"
-          className="min-w-[180px] max-w-[360px] flex-1"
-        />
-
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            void summaryQuery.refetch();
-            void listQuery.refetch();
-          }}
-        >
-          <RefreshCw className={cn("h-3.5 w-3.5", listQuery.isFetching && "animate-spin")} />
-          刷新
-        </Button>
-
-        <Button variant="secondary" size="sm" onClick={handleExportCsv}>
-          <Download className="h-3.5 w-3.5" />
-          导出 CSV
-        </Button>
-      </div>
-
-      {/* 4 Tab 账本切换 + 真正内部虚拟滚动表格 */}
-      <div className="flex min-h-0 flex-1 flex-col gap-2">
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-t border border-line bg-panel px-3">
-          <Tabs value={tab} onValueChange={(v) => patchParams({ tab: v })}>
+      {/* 统一账本大卡片：Tab + 上下文筛选 + 虚拟滚动表格 + 贴底分页 */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3">
+          <Tabs value={primaryTab} onValueChange={handlePrimaryTabChange}>
             <TabsList className="border-b-0">
-              <TabsTrigger value="fills">成交明细</TabsTrigger>
-              <TabsTrigger value="closed_pnl">已实现盈亏</TabsTrigger>
-              <TabsTrigger value="funding">资金费率流水</TabsTrigger>
-              <TabsTrigger value="transfers">资金划转 / 调账</TabsTrigger>
+              <TabsTrigger value="closed_pnl" className="py-2.5 text-xs">
+                已实现盈亏
+              </TabsTrigger>
+              <TabsTrigger value="fills" className="py-2.5 text-xs">
+                成交明细
+              </TabsTrigger>
+              <TabsTrigger value="fees_transfers" className="py-2.5 text-xs">
+                费用与划转
+              </TabsTrigger>
             </TabsList>
           </Tabs>
-          <span className="num text-xs text-muted">
-            共 <strong className="text-ink">{total}</strong> 条 · 当前展示{" "}
-            <strong className="text-ink">{items.length}</strong> 条
+          <span className="num shrink-0 text-xs text-muted">
+            共 <strong className="text-ink">{total}</strong> 条
           </span>
         </div>
 
-        <div className="min-h-0 flex-1">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {primaryTab === "fees_transfers" ? (
+              <SegmentedControl<FeeSubTab>
+                size="sm"
+                aria-label="费用与划转子类型"
+                value={feeSubTab}
+                onValueChange={handleFeeSubTabChange}
+                options={[
+                  { value: "funding", label: "资金费率" },
+                  { value: "transfers", label: "资金划转" },
+                ]}
+              />
+            ) : null}
+
+            <SegmentedControl<RangePreset>
+              size="sm"
+              aria-label="时间范围"
+              value={range}
+              onValueChange={(v) => patchParams({ range: v })}
+              options={[
+                { value: "today", label: "今日" },
+                { value: "7d", label: "7D" },
+                { value: "30d", label: "30D" },
+                { value: "all", label: "全部" },
+                { value: "custom", label: "自定义" },
+              ]}
+            />
+
+            {range === "custom" ? (
+              <DateRangePicker
+                size="sm"
+                value={{ start: customStart, end: customEnd }}
+                onChange={(next) =>
+                  patchParams({
+                    start: next.start || null,
+                    end: next.end || null,
+                  })
+                }
+                className="w-[228px]"
+              />
+            ) : null}
+
+            {showSymbolFilter ? (
+              <Select value={symbol} onValueChange={(v) => patchParams({ symbol: v })}>
+                <SelectTrigger size="sm" className="w-[132px]">
+                  <SelectValue placeholder="交易对" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ALL">全部币种</SelectItem>
+                  {dedupedSymbols.map((sym) => (
+                    <SelectItem key={sym} value={sym} className="font-mono">
+                      {sym}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : null}
+
+            {showSearchFilter ? (
+              <Input
+                size="sm"
+                prefix={<Search className="h-3.5 w-3.5" />}
+                clearable
+                onClear={() => patchParams({ q: null })}
+                value={keyword}
+                onChange={(e) => patchParams({ q: e.target.value || null })}
+                placeholder={apiTab === "transfers" ? "搜索备注" : "搜索单号 / 原因"}
+                className="w-[240px]"
+              />
+            ) : null}
+
+            {showMoreFilters ? (
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors",
+                      activeMoreCount > 0
+                        ? "border-accent/60 bg-accent/15 text-ink"
+                        : "border-line bg-control text-muted hover:border-line-strong hover:text-ink"
+                    )}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>
+                      更多筛选
+                      {activeMoreCount > 0 ? (
+                        <span className="num ml-1">({activeMoreCount})</span>
+                      ) : null}
+                    </span>
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="w-[248px] space-y-3 p-3">
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-medium text-muted">方向</label>
+                    <Select value={side} onValueChange={(v) => patchParams({ side: v })}>
+                      <SelectTrigger size="sm">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ALL">全部方向</SelectItem>
+                        {apiTab === "closed_pnl" ? (
+                          <>
+                            <SelectItem value="LONG">多单</SelectItem>
+                            <SelectItem value="SHORT">空单</SelectItem>
+                          </>
+                        ) : (
+                          <>
+                            <SelectItem value="OPEN_LONG">开多</SelectItem>
+                            <SelectItem value="OPEN_SHORT">开空</SelectItem>
+                            <SelectItem value="CLOSE_LONG">平多</SelectItem>
+                            <SelectItem value="CLOSE_SHORT">平空</SelectItem>
+                          </>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-medium text-muted">策略来源</label>
+                    <Select value={strategy} onValueChange={(v) => patchParams({ strategy: v })}>
+                      <SelectTrigger size="sm">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ALL">全部策略</SelectItem>
+                        <SelectItem value="s1_donchian">顺势突破追踪</SelectItem>
+                        <SelectItem value="s2a_squeeze_long">主力轧空</SelectItem>
+                        <SelectItem value="s2b_exhaustion_short">高位撤退</SelectItem>
+                        <SelectItem value="manual">手动交易</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="flex justify-end border-t border-line-subtle pt-2">
+                    <button
+                      type="button"
+                      onClick={() => patchParams({ side: null, strategy: null })}
+                      className="rounded px-2 py-1 text-xs text-muted hover:bg-hover hover:text-ink"
+                    >
+                      清空筛选
+                    </button>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            ) : null}
+          </div>
+
+          <Button variant="secondary" size="sm" onClick={handleExportCsv} className="shrink-0">
+            <Download className="h-3.5 w-3.5" />
+            导出 CSV
+          </Button>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-hidden">
           {listQuery.isError ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 rounded border border-down/40 bg-panel p-8 text-center">
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
               <AlertTriangle className="h-6 w-6 text-down" />
               <p className="text-sm text-down">
-                账本数据加载失败：{listQuery.error instanceof Error ? listQuery.error.message : "请稍后重试"}
+                账本数据加载失败：
+                {listQuery.error instanceof Error ? listQuery.error.message : "请稍后重试"}
               </p>
               <Button variant="outline" size="sm" onClick={() => void listQuery.refetch()}>
                 <RefreshCw className="h-3.5 w-3.5" />
-                重新加载
+                重试
+              </Button>
+            </div>
+          ) : !listQuery.isLoading && items.length === 0 && hasActiveFilters ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
+              <p className="text-sm text-muted">当前筛选条件下暂无匹配记录</p>
+              <Button variant="outline" size="sm" onClick={handleResetFilters}>
+                清空筛选条件
               </Button>
             </div>
           ) : (
             <>
-              {tab === "fills" && (
-                <VirtualDataTable
-                  data={items as FillRecord[]}
-                  columns={fillColumns}
-                  className="h-full"
-                  heightClassName=""
-                  getRowKey={(r) => r.id}
-                  emptyText={listQuery.isLoading ? "加载成交明细中…" : "暂无成交记录"}
-                />
-              )}
-              {tab === "closed_pnl" && (
+              {apiTab === "closed_pnl" ? (
                 <VirtualDataTable
                   data={items as ClosedPnlRecord[]}
                   columns={closedColumns}
-                  className="h-full"
+                  className="h-full rounded-none border-0"
                   heightClassName=""
                   getRowKey={(r) => r.id}
                   emptyText={listQuery.isLoading ? "加载已实现盈亏中…" : "暂无平仓盈亏记录"}
                 />
-              )}
-              {tab === "funding" && (
+              ) : null}
+              {apiTab === "fills" ? (
+                <VirtualDataTable
+                  data={items as FillRecord[]}
+                  columns={fillColumns}
+                  className="h-full rounded-none border-0"
+                  heightClassName=""
+                  getRowKey={(r) => r.id}
+                  emptyText={listQuery.isLoading ? "加载成交明细中…" : "暂无成交记录"}
+                />
+              ) : null}
+              {apiTab === "funding" ? (
                 <VirtualDataTable
                   data={items as FundingFeeRecord[]}
                   columns={fundingColumns}
-                  className="h-full"
+                  className="h-full rounded-none border-0"
                   heightClassName=""
                   getRowKey={(r) => r.id}
                   emptyText={listQuery.isLoading ? "加载资金费率流水中…" : "暂无资金费率结算记录"}
                 />
-              )}
-              {tab === "transfers" && (
+              ) : null}
+              {apiTab === "transfers" ? (
                 <VirtualDataTable
                   data={items as TransferRecord[]}
                   columns={transferColumns}
-                  className="h-full"
+                  className="h-full rounded-none border-0"
                   heightClassName=""
                   getRowKey={(r) => r.id}
                   emptyText={listQuery.isLoading ? "加载划转记录中…" : "暂无资金划转记录"}
                 />
-              )}
+              ) : null}
             </>
           )}
         </div>
 
-        {totalPages > 1 && (
-          <div className="flex shrink-0 items-center justify-end gap-2 pt-0.5 text-xs text-muted">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line bg-panel px-3 py-2 text-xs text-muted">
+          <span>
+            当前展示 <strong className="num text-ink">{items.length}</strong> 条
+          </span>
+          <div className="flex items-center gap-2">
             <Button
               size="xs"
               variant="outline"
@@ -792,7 +960,7 @@ export function RecordsPage() {
               下一页
             </Button>
           </div>
-        )}
+        </div>
       </div>
     </div>
   );
