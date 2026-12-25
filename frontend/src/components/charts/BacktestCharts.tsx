@@ -1,7 +1,28 @@
 import { useEffect, useRef } from "react";
-import * as echarts from "echarts";
+import * as echarts from "echarts/core";
+import { BarChart, HeatmapChart, ScatterChart } from "echarts/charts";
+import {
+  GridComponent,
+  TitleComponent,
+  TooltipComponent,
+  VisualMapComponent,
+} from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
 import type { HoldingPoint, MonthlyReturn, PnlBucket } from "@/types/backtest";
+import { getChartTheme } from "@/utils/chartTheme";
 import { cn } from "@/utils/cn";
+import { escapeHtml, formatOrderSide, formatSignedUsdt } from "@/utils/format";
+
+echarts.use([
+  BarChart,
+  HeatmapChart,
+  ScatterChart,
+  GridComponent,
+  TitleComponent,
+  TooltipComponent,
+  VisualMapComponent,
+  CanvasRenderer,
+]);
 
 export type BacktestDiagnosticTab = "pnl" | "holding" | "monthly";
 
@@ -45,10 +66,11 @@ export function BacktestCharts({
   useEffect(() => {
     const chart = instanceRef.current;
     if (!chart) return;
+    const theme = getChartTheme();
 
     const baseText = {
-      color: "#848E9C",
-      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Consolas", monospace',
+      color: theme.textSecondary,
+      fontFamily: theme.fontMono,
       fontSize: 12,
     };
 
@@ -60,7 +82,7 @@ export function BacktestCharts({
             text: "回测周期不足，暂无月度收益统计",
             left: "center",
             top: "middle",
-            textStyle: { color: "#848E9C", fontSize: 13, fontWeight: "normal" },
+            textStyle: { color: theme.textSecondary, fontSize: 13, fontWeight: "normal" },
           },
         });
         return;
@@ -89,14 +111,14 @@ export function BacktestCharts({
           backgroundColor: "transparent",
           tooltip: {
             position: "top",
-            backgroundColor: "#1C222B",
-            borderColor: "#242B35",
-            textStyle: { color: "#EAECEF", fontSize: 12 },
+            backgroundColor: theme.bgElevated,
+            borderColor: theme.borderBase,
+            textStyle: { color: theme.textPrimary, fontSize: 12 },
             formatter: (params: { value?: [number, number, number] }) => {
               const v = params.value;
               if (!v) return "";
-              const label = `${years[v[1]]}-${months[v[0]]}`;
-              return `${label}<br/>月收益率: <b>${v[2] >= 0 ? "+" : ""}${v[2].toFixed(2)}%</b>`;
+              const label = escapeHtml(`${years[v[1]] ?? ""}-${months[v[0]] ?? ""}`);
+              return `${label}<br/>月收益率: <b>${escapeHtml(`${v[2] >= 0 ? "+" : ""}${v[2].toFixed(2)}%`)}</b>`;
             },
           },
           grid: { left: 56, right: 20, top: 38, bottom: 68 },
@@ -104,7 +126,7 @@ export function BacktestCharts({
             type: "category",
             data: months.map((m) => `${m}月`),
             axisLabel: baseText,
-            axisLine: { lineStyle: { color: "#242B35" } },
+            axisLine: { lineStyle: { color: theme.borderBase } },
             splitArea: { show: false },
           },
           yAxis: {
@@ -114,7 +136,7 @@ export function BacktestCharts({
             nameTextStyle: baseText,
             data: years,
             axisLabel: baseText,
-            axisLine: { lineStyle: { color: "#242B35" } },
+            axisLine: { lineStyle: { color: theme.borderBase } },
           },
           visualMap: {
             min: -Math.ceil(absMax),
@@ -126,9 +148,9 @@ export function BacktestCharts({
             text: [`+${Math.ceil(absMax)}%`, `-${Math.ceil(absMax)}%`],
             itemWidth: 10,
             itemHeight: 140,
-            textStyle: { color: "#848E9C", fontSize: 11 },
+            textStyle: { color: theme.textSecondary, fontSize: 11 },
             inRange: {
-              color: ["#F6465D", "#3B1D24", "#1C222B", "#0E3325", "#0ECB81"],
+              color: [theme.down, "#3b1d24", theme.bgElevated, "#0e3325", theme.up],
             },
           },
           series: [
@@ -138,7 +160,7 @@ export function BacktestCharts({
               data: cells,
               label: {
                 show: true,
-                color: "#EAECEF",
+                color: theme.textPrimary,
                 fontSize: 11,
                 formatter: (p: { value?: [number, number, number] }) => {
                   const v = p.value?.[2];
@@ -146,7 +168,7 @@ export function BacktestCharts({
                   return `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`;
                 },
               },
-              itemStyle: { borderColor: "#0B0E11", borderWidth: 2 },
+              itemStyle: { borderColor: theme.bgCanvas, borderWidth: 2 },
             },
           ],
         },
@@ -163,7 +185,7 @@ export function BacktestCharts({
             text: "暂无单笔盈亏分布数据",
             left: "center",
             top: "middle",
-            textStyle: { color: "#848E9C", fontSize: 13, fontWeight: "normal" },
+            textStyle: { color: theme.textSecondary, fontSize: 13, fontWeight: "normal" },
           },
         });
         return;
@@ -175,13 +197,13 @@ export function BacktestCharts({
           tooltip: {
             trigger: "axis",
             axisPointer: { type: "shadow" },
-            backgroundColor: "#1C222B",
-            borderColor: "#242B35",
-            textStyle: { color: "#EAECEF", fontSize: 12 },
+            backgroundColor: theme.bgElevated,
+            borderColor: theme.borderBase,
+            textStyle: { color: theme.textPrimary, fontSize: 12 },
             formatter: (params: Array<{ name?: string; value?: number }>) => {
               const first = params[0];
               if (!first) return "";
-              return `盈亏区间: ${first.name} USDT<br/>交易笔数: <b>${first.value ?? 0}</b>`;
+              return `盈亏区间: ${escapeHtml(String(first.name ?? ""))} USDT<br/>交易笔数: <b>${escapeHtml(String(first.value ?? 0))}</b>`;
             },
           },
           grid: { left: 54, right: 20, top: 38, bottom: 52 },
@@ -193,7 +215,7 @@ export function BacktestCharts({
             nameTextStyle: baseText,
             data: pnlDistribution.map((b) => b.range),
             axisLabel: { ...baseText, rotate: pnlDistribution.length > 6 ? 20 : 0 },
-            axisLine: { lineStyle: { color: "#242B35" } },
+            axisLine: { lineStyle: { color: theme.borderBase } },
           },
           yAxis: {
             type: "value",
@@ -201,7 +223,7 @@ export function BacktestCharts({
             nameGap: 12,
             nameTextStyle: baseText,
             axisLabel: baseText,
-            splitLine: { lineStyle: { color: "#1A2029" } },
+            splitLine: { lineStyle: { color: theme.borderSubtle } },
           },
           series: [
             {
@@ -232,7 +254,7 @@ export function BacktestCharts({
           text: "暂无持仓时长散点数据",
           left: "center",
           top: "middle",
-          textStyle: { color: "#848E9C", fontSize: 13, fontWeight: "normal" },
+          textStyle: { color: theme.textSecondary, fontSize: 13, fontWeight: "normal" },
         },
       });
       return;
@@ -243,13 +265,15 @@ export function BacktestCharts({
         backgroundColor: "transparent",
         tooltip: {
           trigger: "item",
-          backgroundColor: "#1C222B",
-          borderColor: "#242B35",
-          textStyle: { color: "#EAECEF", fontSize: 12 },
+          backgroundColor: theme.bgElevated,
+          borderColor: theme.borderBase,
+          textStyle: { color: theme.textPrimary, fontSize: 12 },
           formatter: (p: { value?: [number, number, string] }) => {
             const v = p.value;
             if (!v) return "";
-            return `方向: ${v[2]}<br/>持仓时长: ${v[0].toFixed(2)} 小时<br/>净盈亏: <b>${v[1] >= 0 ? "+" : ""}${v[1].toFixed(2)} USDT</b>`;
+            const sideLabel = escapeHtml(formatOrderSide(v[2]).label);
+            const pnlLabel = escapeHtml(formatSignedUsdt(v[1]));
+            return `方向: ${sideLabel}<br/>持仓时长: ${v[0].toFixed(2)} 小时<br/>净盈亏: <b>${pnlLabel} USDT</b>`;
           },
         },
         grid: { left: 64, right: 24, top: 38, bottom: 50 },
@@ -260,7 +284,7 @@ export function BacktestCharts({
           nameGap: 28,
           nameTextStyle: baseText,
           axisLabel: baseText,
-          splitLine: { lineStyle: { color: "#1A2029" } },
+          splitLine: { lineStyle: { color: theme.borderSubtle } },
         },
         yAxis: {
           type: "value",
@@ -268,7 +292,7 @@ export function BacktestCharts({
           nameGap: 12,
           nameTextStyle: baseText,
           axisLabel: baseText,
-          splitLine: { lineStyle: { color: "#1A2029" } },
+          splitLine: { lineStyle: { color: theme.borderSubtle } },
         },
         series: [
           {

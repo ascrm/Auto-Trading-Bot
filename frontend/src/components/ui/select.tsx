@@ -43,7 +43,7 @@ export const SelectContent = React.forwardRef<
       position={position}
       sideOffset={sideOffset}
       className={cn(
-        "ui-pop-in relative z-50 max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-[#2F3948] bg-panel text-ink shadow-[0_14px_36px_rgba(0,0,0,0.6)]",
+        "ui-pop-in relative z-50 max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-line-strong bg-panel text-ink shadow-[0_14px_36px_rgba(0,0,0,0.6)]",
         className
       )}
       {...props}

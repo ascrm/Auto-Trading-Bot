@@ -2,7 +2,10 @@ import { useMemo, useRef, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { RefreshCw, Search, X } from "lucide-react";
-import { getBacktestStrategyName } from "@/components/backtest/strategyMeta";
+import {
+  getBacktestStrategyName,
+  normalizeBacktestStrategyId,
+} from "@/components/backtest/strategyMeta";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/segmented-control";
@@ -81,7 +84,12 @@ function HistoryDrawerContent({
   const filtered = useMemo(() => {
     const kw = query.trim().toLowerCase();
     return items.filter((item) => {
-      if (strategyFilter !== "ALL" && item.strategy !== strategyFilter) return false;
+      if (
+        strategyFilter !== "ALL" &&
+        normalizeBacktestStrategyId(item.strategy) !== strategyFilter
+      ) {
+        return false;
+      }
       if (!kw) return true;
       return item.symbol.toLowerCase().includes(kw);
     });
@@ -207,7 +215,7 @@ function HistoryDrawerContent({
                             className={cn(
                               "shrink-0 rounded px-1 py-0 text-[10px]",
                               item.market === "futures"
-                                ? "bg-accent/15 text-[#7fa4ff]"
+                                ? "bg-accent/15 text-accent-soft"
                                 : "bg-elevated text-muted"
                             )}
                           >
@@ -235,7 +243,7 @@ function HistoryDrawerContent({
                             -{Math.abs(item.metrics.maxDrawdownPct).toFixed(2)}%
                           </span>
                         </span>
-                        <span className="num shrink-0 group-hover:hidden">
+                        <span className="num shrink-0 group-hover:hidden group-focus-within:hidden">
                           {formatTime(item.createdAtTs)}
                         </span>
                         <button
@@ -244,7 +252,7 @@ function HistoryDrawerContent({
                             e.stopPropagation();
                             onPrefillConfig(item);
                           }}
-                          className="hidden shrink-0 rounded border border-accent/40 bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-[#7fa4ff] hover:bg-accent/25 group-hover:inline-flex"
+                          className="hidden shrink-0 rounded border border-accent/40 bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent-soft hover:bg-accent/25 group-hover:inline-flex group-focus-within:inline-flex"
                         >
                           回填参数
                         </button>

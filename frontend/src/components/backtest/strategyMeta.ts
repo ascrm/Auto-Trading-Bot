@@ -21,8 +21,51 @@ export const BACKTEST_STRATEGY_META: Record<BacktestStrategyId, BacktestStrategy
   },
 };
 
+export function normalizeBacktestStrategyId(
+  raw: string | null | undefined
+): BacktestStrategyId {
+  switch (raw) {
+    case "s2_oi_funding":
+    case "s2_both":
+    case "s2a_squeeze_long":
+    case "s2b_exhaustion_short":
+      return "s2_oi_funding";
+    default:
+      return "s1_donchian";
+  }
+}
+
+export function resolveS2SubFlags(
+  raw: string | null | undefined,
+  cfg?: { enable2a?: boolean; enable2b?: boolean }
+): { enable2a: boolean; enable2b: boolean } {
+  switch (raw) {
+    case "s2a_squeeze_long":
+      return { enable2a: true, enable2b: false };
+    case "s2b_exhaustion_short":
+      return { enable2a: false, enable2b: true };
+    case "s2_both":
+      return { enable2a: true, enable2b: true };
+    default:
+      return {
+        enable2a: cfg?.enable2a ?? true,
+        enable2b: cfg?.enable2b ?? true,
+      };
+  }
+}
+
 export function getBacktestStrategyName(id: string): string {
-  if (id === "s1_donchian") return BACKTEST_STRATEGY_META.s1_donchian.name;
-  if (id === "s2_oi_funding") return BACKTEST_STRATEGY_META.s2_oi_funding.name;
-  return id || "未知策略";
+  switch (id) {
+    case "s1_donchian":
+      return BACKTEST_STRATEGY_META.s1_donchian.name;
+    case "s2_oi_funding":
+    case "s2_both":
+      return BACKTEST_STRATEGY_META.s2_oi_funding.name;
+    case "s2a_squeeze_long":
+      return "主力资金异动 · 轧空做多";
+    case "s2b_exhaustion_short":
+      return "主力资金异动 · 撤退做空";
+    default:
+      return id || "未知策略";
+  }
 }

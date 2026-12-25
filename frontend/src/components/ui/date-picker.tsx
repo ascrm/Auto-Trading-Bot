@@ -129,42 +129,40 @@ export function DatePicker({
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          disabled={disabled}
-          aria-expanded={open}
-          className={cn(
-            "flex w-full items-center justify-between gap-2 rounded-md border bg-control text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50",
-            size === "sm" ? "h-8 px-2.5" : "h-9 px-3",
-            invalid
-              ? "border-down focus-visible:border-down focus-visible:ring-down/25"
-              : "border-line hover:border-line-strong focus-visible:border-accent focus-visible:ring-accent/25 data-[state=open]:border-accent",
-            className
-          )}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <Calendar className="h-3.5 w-3.5 shrink-0 text-muted" />
-            <span className={cn("num truncate", selected ? "text-ink" : "font-sans text-muted/75")}>
-              {selected ? formatDateStr(selected) : placeholder}
+      <div className={cn("relative flex w-full items-center", className)}>
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            disabled={disabled}
+            aria-expanded={open}
+            className={cn(
+              "flex w-full items-center gap-2 rounded-md border bg-control text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50",
+              size === "sm" ? "h-8 px-2.5" : "h-9 px-3",
+              selected && !disabled && "pr-7",
+              invalid
+                ? "border-down focus-visible:border-down focus-visible:ring-down/25"
+                : "border-line hover:border-line-strong focus-visible:border-accent focus-visible:ring-accent/25 data-[state=open]:border-accent"
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Calendar className="h-3.5 w-3.5 shrink-0 text-muted" />
+              <span className={cn("num truncate", selected ? "text-ink" : "font-sans text-muted/75")}>
+                {selected ? formatDateStr(selected) : placeholder}
+              </span>
             </span>
-          </span>
-          {selected && !disabled ? (
-            <span
-              role="button"
-              tabIndex={-1}
-              aria-label="清空日期"
-              onClick={(e) => {
-                e.stopPropagation();
-                onChange("");
-              }}
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted hover:bg-hover hover:text-ink"
-            >
-              <X className="h-3 w-3" />
-            </span>
-          ) : null}
-        </button>
-      </PopoverTrigger>
+          </button>
+        </PopoverTrigger>
+        {selected && !disabled ? (
+          <button
+            type="button"
+            aria-label="清空日期"
+            onClick={() => onChange("")}
+            className="absolute right-2 flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted hover:bg-hover hover:text-ink"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        ) : null}
+      </div>
       <PopoverContent className="w-auto p-0" align="start">
         <DayPicker
           mode="single"
@@ -231,42 +229,40 @@ export function DateRangePicker({
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          disabled={disabled}
-          aria-expanded={open}
-          className={cn(
-            "flex w-full items-center justify-between gap-2 rounded-md border bg-control text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50",
-            size === "sm" ? "h-8 px-2.5 text-xs" : "h-9 px-3 text-[13px]",
-            invalid
-              ? "border-down focus-visible:border-down focus-visible:ring-down/25"
-              : "border-line hover:border-line-strong focus-visible:border-accent focus-visible:ring-accent/25 data-[state=open]:border-accent",
-            className
-          )}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <Calendar className="h-3.5 w-3.5 shrink-0 text-muted" />
-            <span className={cn("truncate", hasValue ? "num text-ink" : "text-muted/75")}>
-              {displayText}
+      <div className={cn("relative flex w-full items-center", className)}>
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            disabled={disabled}
+            aria-expanded={open}
+            className={cn(
+              "flex w-full items-center gap-2 rounded-md border bg-control text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50",
+              size === "sm" ? "h-8 px-2.5 text-xs" : "h-9 px-3 text-[13px]",
+              hasValue && !disabled && "pr-7",
+              invalid
+                ? "border-down focus-visible:border-down focus-visible:ring-down/25"
+                : "border-line hover:border-line-strong focus-visible:border-accent focus-visible:ring-accent/25 data-[state=open]:border-accent"
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Calendar className="h-3.5 w-3.5 shrink-0 text-muted" />
+              <span className={cn("truncate", hasValue ? "num text-ink" : "text-muted/75")}>
+                {displayText}
+              </span>
             </span>
-          </span>
-          {hasValue && !disabled ? (
-            <span
-              role="button"
-              tabIndex={-1}
-              aria-label="清空日期区间"
-              onClick={(e) => {
-                e.stopPropagation();
-                onChange({ start: "", end: "" });
-              }}
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted hover:bg-hover hover:text-ink"
-            >
-              <X className="h-3 w-3" />
-            </span>
-          ) : null}
-        </button>
-      </PopoverTrigger>
+          </button>
+        </PopoverTrigger>
+        {hasValue && !disabled ? (
+          <button
+            type="button"
+            aria-label="清空日期区间"
+            onClick={() => onChange({ start: "", end: "" })}
+            className="absolute right-2 flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted hover:bg-hover hover:text-ink"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        ) : null}
+      </div>
       <PopoverContent className="w-auto p-0" align="start">
         <div className="flex flex-col sm:flex-row">
           {showPresets ? (

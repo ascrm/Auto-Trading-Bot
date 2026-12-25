@@ -34,7 +34,7 @@ export const Slider = React.forwardRef<
       className={cn("group relative flex w-full touch-none select-none items-center py-1.5", className)}
       {...props}
     >
-      <SliderPrimitive.Track className="relative h-1 w-full grow rounded-full bg-[#242C38]">
+      <SliderPrimitive.Track className="relative h-1 w-full grow rounded-full bg-track">
         <SliderPrimitive.Range className="absolute h-full rounded-full bg-accent" />
         {showStops
           ? SLIDER_STOPS.map((stop) => {

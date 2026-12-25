@@ -18,7 +18,7 @@ export const PopoverContent = React.forwardRef<
       align={align}
       sideOffset={sideOffset}
       className={cn(
-        "ui-pop-in z-50 rounded-lg border border-[#2F3948] bg-panel text-ink shadow-[0_14px_36px_rgba(0,0,0,0.6)] outline-none",
+        "ui-pop-in z-50 rounded-lg border border-line-strong bg-panel text-ink shadow-[0_14px_36px_rgba(0,0,0,0.6)] outline-none",
         className
       )}
       {...props}
@@ -138,7 +138,7 @@ export function FloatingPopover({
       ref={panelRef}
       style={{ top: pos.top, left: pos.left, width }}
       className={cn(
-        "ui-pop-in fixed z-50 rounded-lg border border-[#2F3948] bg-panel text-ink shadow-[0_14px_36px_rgba(0,0,0,0.6)] outline-none",
+        "ui-pop-in fixed z-50 rounded-lg border border-line-strong bg-panel text-ink shadow-[0_14px_36px_rgba(0,0,0,0.6)] outline-none",
         !ready && "opacity-0",
         className
       )}

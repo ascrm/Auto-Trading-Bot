@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Command } from "cmdk";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
@@ -32,10 +32,12 @@ export function CommandMenu() {
   const setOpen = useSystemStore((s) => s.setCommandMenuOpen);
   const mockMode = useSystemStore((s) => s.mockMode);
   const setKillOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
+  const setSymbolPickerOpen = useSystemStore((s) => s.setSymbolPickerOpen);
   const groups = useWatchlistStore((s) => s.groups);
   const watchlist = useWatchlistStore((s) => s.items);
   const setActiveInstrument = useMarketStore((s) => s.setActiveInstrument);
   const navigate = useNavigate();
+  const [search, setSearch] = useState("");
 
   const symbolsQuery = useQuery({
     queryKey: ["market-symbols", mockMode],
@@ -63,18 +65,33 @@ export function CommandMenu() {
   );
 
   const marketCatalog = useMemo(() => {
+    const kw = search.trim().toLowerCase();
     return (symbolsQuery.data ?? [])
-      .filter((m) => !favoriteKeys.has(pairKey(m.market, m.symbol)))
+      .filter((m) => {
+        if (favoriteKeys.has(pairKey(m.market, m.symbol))) return false;
+        if (!kw) return true;
+        const mktText = m.market === "futures" ? "永续 futures" : "现货 spot";
+        return (
+          m.symbol.toLowerCase().includes(kw) ||
+          m.baseAsset.toLowerCase().includes(kw) ||
+          mktText.includes(kw)
+        );
+      })
       .slice(0, 80);
-  }, [symbolsQuery.data, favoriteKeys]);
+  }, [symbolsQuery.data, favoriteKeys, search]);
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next) setSearch("");
+    setOpen(next);
+  };
 
   const run = (fn: () => void) => {
     fn();
-    setOpen(false);
+    handleOpenChange(false);
   };
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="p-0 overflow-hidden w-[min(92vw,560px)]">
         <DialogTitle className="sr-only">全局命令面板</DialogTitle>
         <DialogDescription className="sr-only">
@@ -84,6 +101,8 @@ export function CommandMenu() {
           <div className="flex items-center gap-2 border-b border-line px-3 pr-10">
             <Search className="h-3.5 w-3.5 text-muted" />
             <Command.Input
+              value={search}
+              onValueChange={setSearch}
               placeholder="搜索交易对、分组、跳转页面或执行指令…"
               className="flex h-11 w-full bg-transparent text-sm text-ink outline-none placeholder:text-muted"
             />
@@ -108,7 +127,7 @@ export function CommandMenu() {
                     className="flex cursor-pointer items-center justify-between gap-2 rounded px-2.5 py-2 text-sm text-ink aria-selected:bg-hover"
                   >
                     <span className="flex items-center gap-1.5 min-w-0">
-                      <Star className="h-3.5 w-3.5 shrink-0 fill-[#F0B90B] text-[#F0B90B]" />
+                      <Star className="h-3.5 w-3.5 shrink-0 fill-warn text-warn" />
                       <span className="font-mono font-medium">{item.symbol}</span>
                       <span className="text-xs text-muted">
                         {item.market === "futures" ? "永续" : "现货"}
@@ -187,6 +206,18 @@ export function CommandMenu() {
             </Command.Group>
 
             <Command.Group heading="快捷指令" className="text-xs text-muted px-2 py-1">
+              <Command.Item
+                value="选币 自选 分组 管理 symbol picker"
+                onSelect={() =>
+                  run(() => {
+                    navigate("/terminal");
+                    setSymbolPickerOpen(true);
+                  })
+                }
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-2 aria-selected:bg-hover"
+              >
+                <Star className="h-3.5 w-3.5 text-warn" /> 打开选币与自选分组管理
+              </Command.Item>
               <Command.Item
                 value="mock 演示 切换 数据源"
                 onSelect={() =>

@@ -18,6 +18,7 @@ import { z } from "zod";
 import {
   fetchHealth,
   fetchSettings,
+  fetchTradingSnapshot,
   testConnection,
   updateSettings,
 } from "@/api/endpoints";
@@ -45,10 +46,12 @@ import { switchMockMode } from "@/services/switchMockMode";
 import { wsClient } from "@/services/wsClient";
 import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore, type MockDisconnectMode } from "@/stores/useSystemStore";
+import { useTradingStore } from "@/stores/useTradingStore";
 import type { SettingsResponse, TestConnectionResponse } from "@/types/ledger";
 import type { TradingMode } from "@/types/trading";
 import { cn } from "@/utils/cn";
 import { formatFullTime } from "@/utils/format";
+import { toDec } from "@/utils/math";
 
 type SectionId = "account" | "strategy_risk" | "notify";
 
@@ -96,14 +99,14 @@ const settingsSchema = z.object({
   fat_finger_confirm_usdt: z.coerce
     .number({ invalid_type_error: "请输入数字" })
     .min(0, "胖手指阈值不能为负数"),
-  fee_rate: z.coerce
+  fee_rate_pct: z.coerce
     .number({ invalid_type_error: "请输入数字" })
-    .min(0, "手续费率范围 0–0.02")
-    .max(0.02, "手续费率范围 0–0.02"),
-  slippage_rate: z.coerce
+    .min(0, "手续费率范围 0–2%")
+    .max(2, "手续费率范围 0–2%"),
+  slippage_rate_pct: z.coerce
     .number({ invalid_type_error: "请输入数字" })
-    .min(0, "滑点率范围 0–0.02")
-    .max(0.02, "滑点率范围 0–0.02"),
+    .min(0, "滑点率范围 0–2%")
+    .max(2, "滑点率范围 0–2%"),
   enable_s1_donchian: z.boolean(),
   s1_enable_short: z.boolean(),
   s1_min_quote_volume_m: z.coerce
@@ -145,8 +148,8 @@ const ADVANCED_STRATEGY_FIELDS: Array<keyof SettingsFormValues> = [
   "paper_initial_usdt",
   "max_notional_equity_ratio",
   "max_single_order_usdt",
-  "fee_rate",
-  "slippage_rate",
+  "fee_rate_pct",
+  "slippage_rate_pct",
   "s1_min_quote_volume_m",
   "s2_min_quote_volume_m",
   "poll_interval_sec",
@@ -205,8 +208,8 @@ function buildFormValues(data: SettingsResponse): SettingsFormValues {
     max_drawdown_pct: c.max_drawdown_pct,
     max_single_order_usdt: c.max_single_order_usdt,
     fat_finger_confirm_usdt: c.fat_finger_confirm_usdt,
-    fee_rate: c.fee_rate,
-    slippage_rate: c.slippage_rate,
+    fee_rate_pct: Number(toDec(c.fee_rate).mul(100).toFixed(4)),
+    slippage_rate_pct: Number(toDec(c.slippage_rate).mul(100).toFixed(4)),
     enable_s1_donchian: c.enable_s1_donchian,
     s1_enable_short: c.s1_enable_short,
     s1_min_quote_volume_m: Number((c.s1_min_quote_volume / 1_000_000).toFixed(2)),
@@ -280,8 +283,8 @@ export function SettingsPage() {
       max_drawdown_pct: 20,
       max_single_order_usdt: 500,
       fat_finger_confirm_usdt: 200,
-      fee_rate: 0.0005,
-      slippage_rate: 0.0008,
+      fee_rate_pct: 0.05,
+      slippage_rate_pct: 0.08,
       enable_s1_donchian: true,
       s1_enable_short: true,
       s1_min_quote_volume_m: 100,
@@ -330,11 +333,21 @@ export function SettingsPage() {
   const watchEnableS1 = form.watch("enable_s1_donchian");
   const watchPaperInit = form.watch("paper_initial_usdt");
   const watchPollSec = form.watch("poll_interval_sec");
-  const watchFeeRate = form.watch("fee_rate");
+  const watchFeeRatePct = form.watch("fee_rate_pct");
 
   const originalMode = settingsQuery.data?.mode ?? "PAPER";
   const needsLiveConfirm = watchMode === "LIVE" && originalMode !== "LIVE";
   const isDirty = form.formState.isDirty;
+  const dirtyFields = form.formState.dirtyFields;
+  const connDirty = Boolean(
+    dirtyFields.mode ||
+      dirtyFields.proxy ||
+      dirtyFields.apiKey ||
+      dirtyFields.apiSecret ||
+      dirtyFields.testnetApiKey ||
+      dirtyFields.testnetApiSecret ||
+      dirtyFields.notifyWebhookUrl
+  );
   const errors = form.formState.errors;
 
   const handleSelectSection = (nextId: SectionId) => {
@@ -409,8 +422,8 @@ export function SettingsPage() {
           max_drawdown_pct: values.max_drawdown_pct,
           max_single_order_usdt: values.max_single_order_usdt,
           fat_finger_confirm_usdt: values.fat_finger_confirm_usdt,
-          fee_rate: values.fee_rate,
-          slippage_rate: values.slippage_rate,
+          fee_rate: toDec(values.fee_rate_pct).div(100).toNumber(),
+          slippage_rate: toDec(values.slippage_rate_pct).div(100).toNumber(),
           enable_s1_donchian: values.enable_s1_donchian,
           s1_enable_short: values.s1_enable_short,
           s1_min_quote_volume: Math.round(values.s1_min_quote_volume_m * 1_000_000),
@@ -431,6 +444,12 @@ export function SettingsPage() {
       setFatFingerUsd(values.fat_finger_confirm_usdt);
       queryClient.setQueryData(["settings"], saved);
       form.reset(buildFormValues(saved));
+      if (useTradingStore.getState().mode !== saved.mode) {
+        useTradingStore.setState({ mode: saved.mode });
+      }
+      void fetchTradingSnapshot()
+        .then((snap) => useTradingStore.getState().applySnapshot(snap))
+        .catch(() => undefined);
       if (saved.engineSynced === false) {
         toast.warning(saved.syncWarning || "配置已保存，但交易引擎未能实时同步，请检查引擎状态");
       } else {
@@ -480,6 +499,7 @@ export function SettingsPage() {
 
     setEndpoints(rest, ws);
     wsClient.reconnectNow();
+    void queryClient.invalidateQueries();
     toast.success("本地网关地址已更新并触发重连");
   };
 
@@ -558,8 +578,8 @@ export function SettingsPage() {
       | "max_drawdown_pct"
       | "max_single_order_usdt"
       | "fat_finger_confirm_usdt"
-      | "fee_rate"
-      | "slippage_rate"
+      | "fee_rate_pct"
+      | "slippage_rate_pct"
       | "s1_min_quote_volume_m"
       | "s2_min_quote_volume_m"
       | "poll_interval_sec",
@@ -629,44 +649,46 @@ export function SettingsPage() {
         ))}
       </nav>
 
-      {/* 右侧表单容器：吸顶保存栏 + 左对齐舒适留白正文 */}
+      {/* 右侧表单容器：吸顶保存栏 + 居中宽版正文 */}
       <form onSubmit={handleSave} noValidate className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-line bg-panel px-6">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-sm font-semibold text-ink">{activeNav?.label}</h2>
-              {isDirty ? (
-                <span className="inline-flex items-center gap-1.5 text-xs text-warn">
-                  <span className="h-1.5 w-1.5 rounded-full bg-warn" />
-                  未保存更改
-                </span>
-              ) : null}
+        <header className="shrink-0 border-b border-line bg-panel px-6">
+          <div className="mx-auto flex h-14 w-full max-w-5xl items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-sm font-semibold text-ink">{activeNav?.label}</h2>
+                {isDirty ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs text-warn">
+                    <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+                    未保存更改
+                  </span>
+                ) : null}
+              </div>
+              <p className="truncate text-[11px] text-muted">{activeNav?.subtitle}</p>
             </div>
-            <p className="truncate text-[11px] text-muted">{activeNav?.subtitle}</p>
-          </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {isDirty ? (
-              <Button type="button" variant="outline" size="sm" onClick={handleResetForm}>
-                <RotateCcw className="h-3.5 w-3.5" />
-                还原
+            <div className="flex shrink-0 items-center gap-2">
+              {isDirty ? (
+                <Button type="button" variant="outline" size="sm" onClick={handleResetForm}>
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  还原
+                </Button>
+              ) : null}
+              <Button
+                type="submit"
+                size="sm"
+                variant={isDirty ? "default" : "secondary"}
+                disabled={!isDirty || settingsQuery.isLoading}
+                loading={saving}
+              >
+                {!saving ? <Save className="h-3.5 w-3.5" /> : null}
+                {saving ? "保存中…" : "保存设置"}
               </Button>
-            ) : null}
-            <Button
-              type="submit"
-              size="sm"
-              variant={isDirty ? "default" : "secondary"}
-              disabled={!isDirty || settingsQuery.isLoading}
-              loading={saving}
-            >
-              {!saving ? <Save className="h-3.5 w-3.5" /> : null}
-              {saving ? "保存中…" : "保存设置"}
-            </Button>
+            </div>
           </div>
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-          <div className="max-w-5xl space-y-6">
+          <div className="mx-auto w-full max-w-5xl space-y-6">
             {section === "account" ? (
               <>
                 {/* 常用区：运行环境 + 测试连接 + 按模式显露密钥 */}
@@ -683,9 +705,9 @@ export function SettingsPage() {
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="PAPER">PAPER（本地模拟盘）</SelectItem>
-                              <SelectItem value="TESTNET">TESTNET（币安测试网）</SelectItem>
-                              <SelectItem value="LIVE">LIVE（实盘交易 · 谨慎）</SelectItem>
+                              <SelectItem value="PAPER">模拟盘 (PAPER)</SelectItem>
+                              <SelectItem value="TESTNET">测试网 (TESTNET)</SelectItem>
+                              <SelectItem value="LIVE">实盘 (LIVE · 谨慎)</SelectItem>
                             </SelectContent>
                           </Select>
                         )}
@@ -701,6 +723,11 @@ export function SettingsPage() {
                       {!testing ? <Wifi className="h-3.5 w-3.5" /> : null}
                       {testing ? "检测中…" : "测试连接"}
                     </Button>
+                    {connDirty ? (
+                      <span className="pb-2 text-xs text-warn">
+                        测试使用已保存配置，请先保存修改
+                      </span>
+                    ) : null}
                   </div>
 
                   {testResult ? (
@@ -766,7 +793,7 @@ export function SettingsPage() {
                         <button
                           type="button"
                           onClick={() => setShowPaperKeys((v) => !v)}
-                          className="text-[#7fa4ff] hover:underline"
+                          className="text-accent-soft hover:underline"
                         >
                           {showPaperKeys ? "收起密钥输入" : "展开预填 API 密钥"}
                         </button>
@@ -1150,8 +1177,8 @@ export function SettingsPage() {
 
                   {!advancedStrategyOpen ? (
                     <p className="num mt-1 pl-5 text-xs text-muted">
-                      模拟本金 {Number(watchPaperInit) || 500} U · 轮询 {Number(watchPollSec) || 30}s ·
-                      费率 {((Number(watchFeeRate) || 0) * 100).toFixed(2)}%
+                      模拟本金 {Number(watchPaperInit) || 500} USDT · 轮询 {Number(watchPollSec) || 30}s ·
+                      费率 {Number(watchFeeRatePct || 0).toFixed(2)}%
                     </p>
                   ) : (
                     <div className="mt-4 space-y-5">
@@ -1177,17 +1204,19 @@ export function SettingsPage() {
                             step: 50,
                             hint: "≥ 10",
                           })}
-                          {numField("fee_rate", "模拟手续费率", {
+                          {numField("fee_rate_pct", "模拟手续费率", {
+                            unit: "%",
                             min: 0,
-                            max: 0.02,
-                            step: 0.0001,
-                            hint: "0–0.02",
+                            max: 2,
+                            step: 0.01,
+                            hint: "0–2%",
                           })}
-                          {numField("slippage_rate", "模拟滑点率", {
+                          {numField("slippage_rate_pct", "模拟滑点率", {
+                            unit: "%",
                             min: 0,
-                            max: 0.02,
-                            step: 0.0001,
-                            hint: "0–0.02",
+                            max: 2,
+                            step: 0.01,
+                            hint: "0–2%",
                           })}
                         </div>
                       </div>
@@ -1199,13 +1228,13 @@ export function SettingsPage() {
                             unit: "M USDT",
                             min: 0,
                             step: 5,
-                            hint: "百万 USDT",
+                            hint: "≥ 0",
                           })}
                           {numField("s2_min_quote_volume_m", "资金异动最小成交额", {
                             unit: "M USDT",
                             min: 0,
                             step: 5,
-                            hint: "百万 USDT",
+                            hint: "≥ 0",
                           })}
                           {numField("poll_interval_sec", "扫描轮询间隔", {
                             unit: "秒",

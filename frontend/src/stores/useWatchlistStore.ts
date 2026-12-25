@@ -1,13 +1,12 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { DEFAULT_WATCHLIST_GROUP_ID, MOCK_WATCHLIST_GROUPS } from "@/api/mock/mockData";
 import { useSystemStore } from "@/stores/useSystemStore";
 import type { MarketType, WatchlistGroup, WatchlistItem, WatchlistSymbolRef } from "@/types/market";
+import { DEFAULT_WATCHLIST_GROUP_ID, DEFAULT_WATCHLIST_GROUP_NAME } from "@/utils/constants";
 import { normalizeBinanceSymbol } from "@/utils/format";
 
-export { DEFAULT_WATCHLIST_GROUP_ID };
+export { DEFAULT_WATCHLIST_GROUP_ID, DEFAULT_WATCHLIST_GROUP_NAME };
 
-const DEFAULT_GROUP_NAME = "合约";
 const MAX_GROUPS = 20;
 const MAX_GROUP_ITEMS = 100;
 
@@ -29,14 +28,23 @@ function cloneGroups(groups: WatchlistGroup[]): WatchlistGroup[] {
   }));
 }
 
-function enqueueSync(groups: WatchlistGroup[]): void {
+function enqueueSync(
+  groups: WatchlistGroup[],
+  onStatus: (error: string | null) => void
+): void {
   if (useSystemStore.getState().mockMode || !syncHandler) return;
   const payload = cloneGroups(groups);
   const handler = syncHandler;
   syncQueue = syncQueue
     .catch(() => undefined)
-    .then(() => handler(payload))
-    .catch(() => undefined);
+    .then(async () => {
+      try {
+        await handler(payload);
+        onStatus(null);
+      } catch (err) {
+        onStatus(err instanceof Error ? err.message : "同步自选分组失败");
+      }
+    });
 }
 
 function normalizeGroups(rawGroups: WatchlistGroup[]): WatchlistGroup[] {
@@ -53,7 +61,7 @@ function normalizeGroups(rawGroups: WatchlistGroup[]): WatchlistGroup[] {
     if (isDefault) {
       defaultFound = true;
       id = DEFAULT_WATCHLIST_GROUP_ID;
-      name = DEFAULT_GROUP_NAME;
+      name = DEFAULT_WATCHLIST_GROUP_NAME;
     } else {
       if (!name || name.length > 12) continue;
       if (!id || id === DEFAULT_WATCHLIST_GROUP_ID || seenIds.has(id)) {
@@ -82,7 +90,7 @@ function normalizeGroups(rawGroups: WatchlistGroup[]): WatchlistGroup[] {
   if (!defaultFound) {
     out.unshift({
       id: DEFAULT_WATCHLIST_GROUP_ID,
-      name: DEFAULT_GROUP_NAME,
+      name: DEFAULT_WATCHLIST_GROUP_NAME,
       isDefault: true,
       items: [],
     });
@@ -137,9 +145,11 @@ interface WatchlistState {
   activeGroupId: string;
   mockGroups: WatchlistGroup[];
   hydrated: boolean;
+  syncError: string | null;
   setActiveGroupId: (id: string) => void;
   hydrateGroups: (rawGroups: WatchlistGroup[]) => void;
-  loadMockCache: () => void;
+  loadMockCache: (fallbackMockGroups?: WatchlistGroup[]) => void;
+  retrySync: () => void;
   addSymbolToGroup: (groupId: string, symbol: string, market: MarketType) => boolean;
   removeSymbolFromGroup: (
     groupId: string,
@@ -166,11 +176,22 @@ interface WatchlistState {
   deleteGroup: (groupId: string) => GroupMutationResult;
 }
 
-const initialGroups = normalizeGroups(cloneGroups(MOCK_WATCHLIST_GROUPS));
+const emptyDefaultGroups: WatchlistGroup[] = [
+  {
+    id: DEFAULT_WATCHLIST_GROUP_ID,
+    name: DEFAULT_WATCHLIST_GROUP_NAME,
+    isDefault: true,
+    items: [],
+  },
+];
 
 export const useWatchlistStore = create<WatchlistState>()(
   persist(
     (set, get) => {
+      const reportSyncError = (error: string | null) => {
+        set({ syncError: error });
+      };
+
       const commit = (nextGroups: WatchlistGroup[], nextActiveGroupId?: string) => {
         const cleanGroups = normalizeGroups(nextGroups);
         const cleanItems = deriveItems(cleanGroups);
@@ -186,6 +207,7 @@ export const useWatchlistStore = create<WatchlistState>()(
             activeGroupId: resolvedActive,
             mockGroups: cloneGroups(cleanGroups),
             hydrated: true,
+            syncError: null,
           });
         } else {
           set({
@@ -194,16 +216,34 @@ export const useWatchlistStore = create<WatchlistState>()(
             activeGroupId: resolvedActive,
             hydrated: true,
           });
-          enqueueSync(cleanGroups);
+          enqueueSync(cleanGroups, reportSyncError);
         }
       };
 
+      const applyMockGroups = (raw: WatchlistGroup[]) => {
+        const cleanGroups = normalizeGroups(cloneGroups(raw));
+        const cleanItems = deriveItems(cleanGroups);
+        const curActive = get().activeGroupId;
+        const resolvedActive = cleanGroups.some((g) => g.id === curActive)
+          ? curActive
+          : DEFAULT_WATCHLIST_GROUP_ID;
+        set({
+          groups: cleanGroups,
+          items: cleanItems,
+          activeGroupId: resolvedActive,
+          mockGroups: cloneGroups(cleanGroups),
+          hydrated: true,
+          syncError: null,
+        });
+      };
+
       return {
-        groups: initialGroups,
-        items: deriveItems(initialGroups),
+        groups: emptyDefaultGroups,
+        items: [],
         activeGroupId: DEFAULT_WATCHLIST_GROUP_ID,
-        mockGroups: cloneGroups(initialGroups),
+        mockGroups: [],
         hydrated: false,
+        syncError: null,
 
         setActiveGroupId: (id) => {
           const { groups } = get();
@@ -224,22 +264,30 @@ export const useWatchlistStore = create<WatchlistState>()(
             items: cleanItems,
             activeGroupId: resolvedActive,
             hydrated: true,
+            syncError: null,
           });
         },
 
-        loadMockCache: () => {
-          const cleanGroups = normalizeGroups(get().mockGroups);
-          const cleanItems = deriveItems(cleanGroups);
-          const curActive = get().activeGroupId;
-          const resolvedActive = cleanGroups.some((g) => g.id === curActive)
-            ? curActive
-            : DEFAULT_WATCHLIST_GROUP_ID;
-          set({
-            groups: cleanGroups,
-            items: cleanItems,
-            activeGroupId: resolvedActive,
-            hydrated: true,
+        loadMockCache: (fallbackMockGroups) => {
+          const existing = get().mockGroups;
+          if (existing.length > 0) {
+            applyMockGroups(existing);
+            return;
+          }
+          if (fallbackMockGroups && fallbackMockGroups.length > 0) {
+            applyMockGroups(fallbackMockGroups);
+            return;
+          }
+          void import("@/api/mock/mockData").then(({ MOCK_WATCHLIST_GROUPS }) => {
+            if (!useSystemStore.getState().mockMode) return;
+            const current = get().mockGroups;
+            applyMockGroups(current.length > 0 ? current : MOCK_WATCHLIST_GROUPS);
           });
+        },
+
+        retrySync: () => {
+          if (useSystemStore.getState().mockMode) return;
+          enqueueSync(get().groups, reportSyncError);
         },
 
         addSymbolToGroup: (groupId, symbol, market) => {
@@ -378,7 +426,7 @@ export const useWatchlistStore = create<WatchlistState>()(
           const target = groups.find((g) => g.id === groupId);
           if (!target) return { ok: false, error: "未找到该分组" };
           if (target.isDefault || target.id === DEFAULT_WATCHLIST_GROUP_ID) {
-            return { ok: false, error: "默认「合约」分组不支持重命名" };
+            return { ok: false, error: `「${DEFAULT_WATCHLIST_GROUP_NAME}」分组不支持重命名` };
           }
           if (groups.some((g) => g.id !== groupId && g.name.toLowerCase() === name.toLowerCase())) {
             return { ok: false, error: "分组名称已存在" };
@@ -416,7 +464,7 @@ export const useWatchlistStore = create<WatchlistState>()(
           const target = groups.find((g) => g.id === groupId);
           if (!target) return { ok: false, error: "未找到该分组" };
           if (target.isDefault || target.id === DEFAULT_WATCHLIST_GROUP_ID) {
-            return { ok: false, error: "默认「合约」分组不可删除" };
+            return { ok: false, error: `「${DEFAULT_WATCHLIST_GROUP_NAME}」分组不可删除` };
           }
           const next = groups.filter((g) => g.id !== groupId);
           const nextActive =

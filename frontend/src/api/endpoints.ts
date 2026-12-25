@@ -1,15 +1,6 @@
+import Decimal from "decimal.js";
 import { apiFetch } from "./http";
-import {
-  createMockBacktestHistory,
-  createMockSettings,
-  createMockSnapshot,
-  generateMockBacktestResult,
-  generateMockKLines,
-  getMockRecordsList,
-  getMockRecordsSummary,
-  MOCK_MARKET_SYMBOLS,
-  MOCK_STRATEGIES,
-} from "./mock/mockData";
+import { tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
@@ -38,14 +29,53 @@ import type {
 } from "@/types/market";
 import type {
   ClosePositionRequest,
+  Order,
   OrderRequest,
+  Position,
   StrategyControlRequest,
   TradingSnapshot,
   UpdateProtectionRequest,
 } from "@/types/trading";
+import {
+  calcMargin,
+  calcNotional,
+  calcRoePct,
+  calcUnrealizedPnl,
+  sumDecimals,
+  toDec,
+} from "@/utils/math";
+
+type MockDataModule = typeof import("./mock/mockData");
+
+let mockModulePromise: Promise<MockDataModule> | null = null;
+
+function loadMockData(): Promise<MockDataModule> {
+  if (!mockModulePromise) {
+    mockModulePromise = import("./mock/mockData");
+  }
+  return mockModulePromise;
+}
 
 function isMock(): boolean {
   return useSystemStore.getState().mockMode;
+}
+
+function pickSnapshotFromStore(overrides: Partial<TradingSnapshot> = {}): TradingSnapshot {
+  const tr = useTradingStore.getState();
+  const market = useMarketStore.getState();
+  return {
+    mode: tr.mode,
+    balance: tr.balance,
+    positions: tr.positions,
+    openOrders: tr.openOrders,
+    strategies: tr.strategies,
+    killSwitchState: tr.killSwitchState,
+    watchlist: useWatchlistStore.getState().items,
+    activeSymbol: market.activeSymbol,
+    activeMarket: market.activeMarket,
+    serverTs: Date.now(),
+    ...overrides,
+  };
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
@@ -73,7 +103,8 @@ export async function fetchKlines(
   market: MarketType = "futures"
 ): Promise<KLineBar[]> {
   if (isMock()) {
-    return generateMockKLines(symbol, interval, limit);
+    const mock = await loadMockData();
+    return mock.generateMockKLines(symbol, interval, limit);
   }
   const qs = new URLSearchParams({
     symbol: symbol.replace("/", "").toUpperCase(),
@@ -88,9 +119,10 @@ export async function fetchMarketSymbols(
   market: "all" | MarketType = "all"
 ): Promise<MarketSymbolItem[]> {
   if (isMock()) {
+    const mock = await loadMockData();
     return market === "all"
-      ? MOCK_MARKET_SYMBOLS
-      : MOCK_MARKET_SYMBOLS.filter((item) => item.market === market);
+      ? mock.MOCK_MARKET_SYMBOLS
+      : mock.MOCK_MARKET_SYMBOLS.filter((item) => item.market === market);
   }
   const qs = new URLSearchParams({ market });
   return apiFetch<MarketSymbolItem[]>(`/api/v1/market/symbols?${qs.toString()}`);
@@ -131,7 +163,8 @@ export async function saveWatchlistGroups(
 
 export async function fetchTradingSnapshot(): Promise<TradingSnapshot> {
   if (isMock()) {
-    return createMockSnapshot();
+    const mock = await loadMockData();
+    return mock.createMockSnapshot();
   }
   return apiFetch<TradingSnapshot>("/api/v1/trading/snapshot");
 }
@@ -139,14 +172,129 @@ export async function fetchTradingSnapshot(): Promise<TradingSnapshot> {
 export async function placeOrder(req: OrderRequest): Promise<Record<string, unknown>> {
   if (isMock()) {
     const tr = useTradingStore.getState();
+    const market = useMarketStore.getState();
+    const mock = await loadMockData();
+    const now = Date.now();
+    const normSym = req.symbol.replace("/", "").toUpperCase();
+    const mkt: MarketType = req.market ?? market.activeMarket;
+    const posSide: "LONG" | "SHORT" =
+      req.side === "BUY" || req.side === "LONG" ? "LONG" : "SHORT";
+    const fillPrice =
+      market.tickers[tickerKey(mkt, normSym)]?.last ??
+      mock.MOCK_MARKET_SYMBOLS.find((m) => m.symbol === normSym)?.lastPrice ??
+      100;
+
+    if (req.type === "LIMIT") {
+      const orderId = `MOCK-ORD-${now}`;
+      const newOrder: Order = {
+        orderId,
+        clientOrderId: req.clientOrderId,
+        symbol: normSym,
+        side: posSide,
+        type: "LIMIT",
+        price: req.price ?? fillPrice,
+        quantity: req.quantity,
+        filledQty: 0,
+        status: "OPEN",
+        reduceOnly: Boolean(req.reduceOnly),
+        strategy: "manual",
+        createdAtTs: now,
+        updatedAtTs: now,
+      };
+      tr.applySnapshot(
+        pickSnapshotFromStore({
+          openOrders: [newOrder, ...tr.openOrders],
+        })
+      );
+      tr.appendLog({
+        id: `mock-ord-${now}`,
+        ts: now,
+        level: "ORDER",
+        symbol: normSym,
+        message: `[Mock] 限价挂单已创建: ${normSym} ${posSide} ${req.quantity} @ ${newOrder.price}`,
+      });
+      return { orderId, status: "OPEN" };
+    }
+
+    const leverage = Math.max(1, mock.getMockSettings().config.leverage || 3);
+    const qtyDec = toDec(req.quantity);
+    const pxDec = toDec(fillPrice);
+    const existingIdx = tr.positions.findIndex(
+      (p) => p.symbol === normSym && p.side === posSide
+    );
+    const nextPositions: Position[] = [...tr.positions];
+
+    if (existingIdx >= 0) {
+      const prev = nextPositions[existingIdx];
+      const totalQty = toDec(prev.quantity).plus(qtyDec);
+      const avgEntry = toDec(prev.entryPrice)
+        .mul(prev.quantity)
+        .plus(pxDec.mul(qtyDec))
+        .div(totalQty);
+      const notional = calcNotional(pxDec, totalQty);
+      const margin = calcMargin(notional, prev.leverage);
+      const upnl = calcUnrealizedPnl(posSide, avgEntry, pxDec, totalQty);
+      nextPositions[existingIdx] = {
+        ...prev,
+        quantity: Number(totalQty.toFixed(6)),
+        entryPrice: Number(avgEntry.toFixed(6)),
+        markPrice: fillPrice,
+        notional: Number(notional.toFixed(2)),
+        margin: Number(margin.toFixed(2)),
+        unrealizedPnl: Number(upnl.toFixed(2)),
+        roePct: Number(calcRoePct(upnl, margin).toFixed(2)),
+        stopLoss: req.slPrice !== undefined ? req.slPrice : prev.stopLoss,
+        takeProfit: req.tpPrice !== undefined ? req.tpPrice : prev.takeProfit,
+      };
+    } else {
+      const notional = calcNotional(pxDec, qtyDec);
+      const margin = calcMargin(notional, leverage);
+      const liqFactor = posSide === "LONG" ? 1 - 0.9 / leverage : 1 + 0.9 / leverage;
+      nextPositions.push({
+        symbol: normSym,
+        side: posSide,
+        leverage,
+        quantity: Number(qtyDec.toFixed(6)),
+        entryPrice: fillPrice,
+        markPrice: fillPrice,
+        liquidationPrice: Number(Decimal.max(0, pxDec.mul(liqFactor)).toFixed(6)),
+        margin: Number(margin.toFixed(2)),
+        notional: Number(notional.toFixed(2)),
+        unrealizedPnl: 0,
+        roePct: 0,
+        stopLoss: req.slPrice ?? null,
+        takeProfit: req.tpPrice ?? null,
+        strategy: "manual",
+        openedAtTs: now,
+      });
+    }
+
+    const usedMargin = sumDecimals(nextPositions.map((p) => p.margin));
+    const totalUpnl = sumDecimals(nextPositions.map((p) => p.unrealizedPnl));
+    const wallet = toDec(tr.balance.walletBalance);
+    const available = Decimal.max(0, wallet.minus(usedMargin));
+    const totalEquity = wallet.plus(totalUpnl);
+
+    tr.applySnapshot(
+      pickSnapshotFromStore({
+        positions: nextPositions,
+        balance: {
+          ...tr.balance,
+          usedMargin: Number(usedMargin.toFixed(2)),
+          availableBalance: Number(available.toFixed(2)),
+          unrealizedPnl: Number(totalUpnl.toFixed(2)),
+          totalEquity: Number(totalEquity.toFixed(2)),
+        },
+      })
+    );
     tr.appendLog({
-      id: `mock-ord-${Date.now()}`,
-      ts: Date.now(),
+      id: `mock-ord-${now}`,
+      ts: now,
       level: "ORDER",
-      symbol: req.symbol,
-      message: `[Mock] 下单已提交: ${req.symbol} ${req.side} ${req.type} 数量 ${req.quantity}`,
+      symbol: normSym,
+      message: `[Mock] 市价单已成交: ${normSym} ${posSide} 数量 ${req.quantity} @ ${fillPrice}`,
     });
-    return { orderId: `MOCK-${Date.now()}`, status: "FILLED" };
+    return { orderId: `MOCK-${now}`, status: "FILLED" };
   }
   return apiFetch<Record<string, unknown>>("/api/v1/trading/orders", {
     method: "POST",
@@ -157,14 +305,11 @@ export async function placeOrder(req: OrderRequest): Promise<Record<string, unkn
 export async function cancelOrder(orderId: string, symbol: string): Promise<Record<string, unknown>> {
   if (isMock()) {
     const tr = useTradingStore.getState();
-    tr.applySnapshot({
-      ...tr,
-      watchlist: [],
-      activeSymbol: symbol,
-      activeMarket: "futures",
-      serverTs: Date.now(),
-      openOrders: tr.openOrders.filter((o) => o.orderId !== orderId),
-    });
+    tr.applySnapshot(
+      pickSnapshotFromStore({
+        openOrders: tr.openOrders.filter((o) => o.orderId !== orderId),
+      })
+    );
     return { ok: true };
   }
   const qs = new URLSearchParams({ symbol });
@@ -177,15 +322,17 @@ export async function cancelOrder(orderId: string, symbol: string): Promise<Reco
 export async function cancelAllOrders(symbol?: string): Promise<Record<string, unknown>> {
   if (isMock()) {
     const tr = useTradingStore.getState();
-    tr.applySnapshot({
-      ...tr,
-      watchlist: [],
-      activeSymbol: symbol ?? "ETHUSDT",
-      activeMarket: "futures",
-      serverTs: Date.now(),
-      openOrders: symbol ? tr.openOrders.filter((o) => o.symbol !== symbol) : [],
-    });
-    return { canceled: 1 };
+    const normSym = symbol ? symbol.replace("/", "").toUpperCase() : undefined;
+    const nextOrders = normSym
+      ? tr.openOrders.filter((o) => o.symbol !== normSym)
+      : [];
+    const canceled = tr.openOrders.length - nextOrders.length;
+    tr.applySnapshot(
+      pickSnapshotFromStore({
+        openOrders: nextOrders,
+      })
+    );
+    return { canceled };
   }
   const qs = symbol ? `?symbol=${encodeURIComponent(symbol)}` : "";
   return apiFetch<Record<string, unknown>>(`/api/v1/trading/orders${qs}`, { method: "DELETE" });
@@ -194,17 +341,32 @@ export async function cancelAllOrders(symbol?: string): Promise<Record<string, u
 export async function closePosition(req: ClosePositionRequest): Promise<Record<string, unknown>> {
   if (isMock()) {
     const tr = useTradingStore.getState();
+    const normSym = req.symbol ? req.symbol.replace("/", "").toUpperCase() : undefined;
     const nextPositions = req.closeAll
       ? []
-      : tr.positions.filter((p) => p.symbol !== req.symbol);
-    tr.applySnapshot({
-      ...tr,
-      watchlist: [],
-      activeSymbol: req.symbol ?? "ETHUSDT",
-      activeMarket: "futures",
-      serverTs: Date.now(),
-      positions: nextPositions,
-    });
+      : tr.positions.filter((p) => {
+          if (normSym && p.symbol !== normSym) return true;
+          if (req.side && p.side !== req.side) return true;
+          return false;
+        });
+    const usedMargin = sumDecimals(nextPositions.map((p) => p.margin));
+    const totalUpnl = sumDecimals(nextPositions.map((p) => p.unrealizedPnl));
+    const wallet = toDec(tr.balance.walletBalance);
+    const available = Decimal.max(0, wallet.minus(usedMargin));
+    const totalEquity = wallet.plus(totalUpnl);
+
+    tr.applySnapshot(
+      pickSnapshotFromStore({
+        positions: nextPositions,
+        balance: {
+          ...tr.balance,
+          usedMargin: Number(usedMargin.toFixed(2)),
+          availableBalance: Number(available.toFixed(2)),
+          unrealizedPnl: Number(totalUpnl.toFixed(2)),
+          totalEquity: Number(totalEquity.toFixed(2)),
+        },
+      })
+    );
     return { ok: true };
   }
   return apiFetch<Record<string, unknown>>("/api/v1/trading/positions/close", {
@@ -223,19 +385,25 @@ export async function updatePositionProtection(
       if (p.symbol !== normSym || p.side !== req.side) return p;
       return {
         ...p,
-        stopLoss: req.stopLoss !== undefined ? (req.stopLoss && req.stopLoss > 0 ? req.stopLoss : null) : p.stopLoss,
+        stopLoss:
+          req.stopLoss !== undefined
+            ? req.stopLoss && req.stopLoss > 0
+              ? req.stopLoss
+              : null
+            : p.stopLoss,
         takeProfit:
-          req.takeProfit !== undefined ? (req.takeProfit && req.takeProfit > 0 ? req.takeProfit : null) : p.takeProfit,
+          req.takeProfit !== undefined
+            ? req.takeProfit && req.takeProfit > 0
+              ? req.takeProfit
+              : null
+            : p.takeProfit,
       };
     });
-    tr.applySnapshot({
-      ...tr,
-      watchlist: [],
-      activeSymbol: normSym,
-      activeMarket: "futures",
-      serverTs: Date.now(),
-      positions: nextPositions,
-    });
+    tr.applySnapshot(
+      pickSnapshotFromStore({
+        positions: nextPositions,
+      })
+    );
     tr.appendLog({
       id: `mock-tpsl-${Date.now()}`,
       ts: Date.now(),
@@ -257,12 +425,12 @@ export async function controlStrategy(req: StrategyControlRequest): Promise<Trad
     const nextStrats = tr.strategies.map((s) => {
       if (req.strategyId && s.id !== req.strategyId) return s;
       if (req.action === "START") return { ...s, enabled: true, running: true };
-      if (req.action === "PAUSE" || req.action === "KILL_ALL") return { ...s, enabled: false, running: false };
+      if (req.action === "PAUSE" || req.action === "KILL_ALL") {
+        return { ...s, enabled: false, running: false };
+      }
       return s;
     });
-    const nextSnap: TradingSnapshot = {
-      mode: tr.mode,
-      balance: tr.balance,
+    const nextSnap = pickSnapshotFromStore({
       positions: req.action === "KILL_ALL" ? [] : tr.positions,
       openOrders: req.action === "KILL_ALL" ? [] : tr.openOrders,
       strategies: nextStrats,
@@ -272,11 +440,7 @@ export async function controlStrategy(req: StrategyControlRequest): Promise<Trad
           : req.action === "RESUME_HALT"
             ? { ...tr.killSwitchState, systemHalted: false, haltReason: "" }
             : tr.killSwitchState,
-      watchlist: [],
-      activeSymbol: "ETHUSDT",
-      activeMarket: "futures",
-      serverTs: Date.now(),
-    };
+    });
     tr.applySnapshot(nextSnap);
     return nextSnap;
   }
@@ -287,7 +451,10 @@ export async function controlStrategy(req: StrategyControlRequest): Promise<Trad
 }
 
 export async function fetchBacktestStrategies(): Promise<BacktestStrategyMeta[]> {
-  if (isMock()) return MOCK_STRATEGIES;
+  if (isMock()) {
+    const mock = await loadMockData();
+    return mock.MOCK_STRATEGIES;
+  }
   return apiFetch<BacktestStrategyMeta[]>("/api/v1/backtest/strategies");
 }
 
@@ -306,8 +473,11 @@ export async function runBacktest(req: Partial<BacktestConfig>): Promise<Backtes
       const mktLabel = effectiveMarket === "futures" ? "永续" : "现货";
       throw new Error(`${normSym} (${mktLabel}) 不在自选列表中，请先将其加入自选`);
     }
+    const mock = await loadMockData();
     await new Promise((r) => window.setTimeout(r, 350));
-    return generateMockBacktestResult(req);
+    const res = mock.generateMockBacktestResult(req);
+    mock.saveMockBacktestResult(res);
+    return res;
   }
   return apiFetch<BacktestResult>(
     "/api/v1/backtest/run",
@@ -324,17 +494,26 @@ export async function cancelBacktest(jobId: string): Promise<{ canceled: boolean
 }
 
 export async function fetchBacktestHistory(): Promise<BacktestHistoryItem[]> {
-  if (isMock()) return createMockBacktestHistory();
+  if (isMock()) {
+    const mock = await loadMockData();
+    return mock.getMockBacktestHistory();
+  }
   return apiFetch<BacktestHistoryItem[]>("/api/v1/backtest/history");
 }
 
 export async function fetchBacktestDetail(runId: string): Promise<BacktestResult> {
-  if (isMock()) return generateMockBacktestResult({ symbol: runId.includes("2") ? "ANTUSDT" : "ETHUSDT" });
+  if (isMock()) {
+    const mock = await loadMockData();
+    return mock.getMockBacktestDetail(runId);
+  }
   return apiFetch<BacktestResult>(`/api/v1/backtest/history/${encodeURIComponent(runId)}`);
 }
 
 export async function fetchRecordsSummary(): Promise<RecordsSummary> {
-  if (isMock()) return getMockRecordsSummary();
+  if (isMock()) {
+    const mock = await loadMockData();
+    return mock.getMockRecordsSummary();
+  }
   return apiFetch<RecordsSummary>("/api/v1/records/summary");
 }
 
@@ -349,7 +528,10 @@ export async function fetchRecordsList(params: {
   page?: number;
   pageSize?: number;
 }): Promise<RecordsListResponse> {
-  if (isMock()) return getMockRecordsList(params);
+  if (isMock()) {
+    const mock = await loadMockData();
+    return mock.getMockRecordsList(params);
+  }
   const qs = new URLSearchParams({ tab: params.tab });
   if (params.symbol) qs.set("symbol", params.symbol);
   if (params.side) qs.set("side", params.side);
@@ -363,19 +545,17 @@ export async function fetchRecordsList(params: {
 }
 
 export async function fetchSettings(): Promise<SettingsResponse> {
-  if (isMock()) return createMockSettings();
+  if (isMock()) {
+    const mock = await loadMockData();
+    return mock.getMockSettings();
+  }
   return apiFetch<SettingsResponse>("/api/v1/settings");
 }
 
 export async function updateSettings(req: SettingsUpdateRequest): Promise<SettingsResponse> {
   if (isMock()) {
-    const base = createMockSettings();
-    return {
-      ...base,
-      mode: req.mode ?? base.mode,
-      proxy: req.proxy ?? base.proxy,
-      config: { ...base.config, ...(req.config ?? {}) },
-    };
+    const mock = await loadMockData();
+    return mock.updateMockSettings(req);
   }
   return apiFetch<SettingsResponse>("/api/v1/settings", {
     method: "PUT",
@@ -385,9 +565,11 @@ export async function updateSettings(req: SettingsUpdateRequest): Promise<Settin
 
 export async function testConnection(): Promise<TestConnectionResponse> {
   if (isMock()) {
+    const mock = await loadMockData();
+    const proxy = mock.getMockSettings().proxy;
     return {
       ok: true,
-      proxy: "http://127.0.0.1:7890",
+      proxy,
       binanceRttMs: 24,
       clockDriftMs: 6,
       apiAuthOk: true,

@@ -15,6 +15,7 @@ import {
   Clock,
   Maximize2,
   Play,
+  RotateCcw,
   Square,
   X,
 } from "lucide-react";
@@ -27,11 +28,12 @@ import {
   fetchBacktestStrategies,
   runBacktest,
 } from "@/api/endpoints";
-import { INTERVAL_MS_MAP } from "@/api/mock/mockData";
 import { BacktestHistoryDrawer } from "@/components/backtest/BacktestHistoryDrawer";
 import {
   BACKTEST_STRATEGY_META,
   getBacktestStrategyName,
+  normalizeBacktestStrategyId,
+  resolveS2SubFlags,
   type BacktestStrategyId,
   type S1RangeMode,
 } from "@/components/backtest/strategyMeta";
@@ -47,6 +49,7 @@ import {
 import {
   SyncedEquityChart,
   type SyncedEquityChartHandle,
+  type SyncedEquityReplayState,
 } from "@/components/charts/SyncedEquityChart";
 import { WatchlistSymbolSelect } from "@/components/market/WatchlistSymbolSelect";
 import { VirtualDataTable } from "@/components/tables/VirtualDataTable";
@@ -75,6 +78,7 @@ import type {
 } from "@/types/backtest";
 import type { KLineInterval, MarketType } from "@/types/market";
 import { cn } from "@/utils/cn";
+import { INTERVAL_MS_MAP } from "@/utils/constants";
 import {
   formatFullTime,
   formatOrderSide,
@@ -87,9 +91,10 @@ import {
   normalizeBinanceSymbol,
   pnlColorClass,
 } from "@/utils/format";
-import { toUtcSec } from "@/utils/indicators";
+import { toDec } from "@/utils/math";
 
 type BottomTab = "trades" | BacktestDiagnosticTab;
+type S1Timeframe = "15m" | "1h" | "4h" | "1d";
 
 const DEFAULT_BT_INDICATORS: KLineIndicatorsState = {
   ma: false,
@@ -136,8 +141,8 @@ const S1_RANGE_DAYS: Record<"7d" | "30d" | "90d", number> = {
 
 const ADVANCED_FIELD_KEYS: Array<keyof BacktestFormValues> = [
   "initialUsdt",
-  "feeRate",
-  "slippageRate",
+  "feeRatePct",
+  "slippageRatePct",
   "enable2a",
   "enable2b",
 ];
@@ -161,14 +166,14 @@ const backtestFormSchema = z
     initialUsdt: z.coerce
       .number({ invalid_type_error: "请输入有效金额" })
       .min(10, "初始资金至少 10 USDT"),
-    feeRate: z.coerce
+    feeRatePct: z.coerce
       .number({ invalid_type_error: "请输入有效数字" })
-      .min(0, "手续费率须在 0–0.02 之间")
-      .max(0.02, "手续费率须在 0–0.02 之间"),
-    slippageRate: z.coerce
+      .min(0, "手续费率须在 0–2% 之间")
+      .max(2, "手续费率须在 0–2% 之间"),
+    slippageRatePct: z.coerce
       .number({ invalid_type_error: "请输入有效数字" })
-      .min(0, "滑点率须在 0–0.02 之间")
-      .max(0.02, "滑点率须在 0–0.02 之间"),
+      .min(0, "滑点率须在 0–2% 之间")
+      .max(2, "滑点率须在 0–2% 之间"),
     enableShort: z.boolean(),
     enable2a: z.boolean(),
     enable2b: z.boolean(),
@@ -206,13 +211,8 @@ const backtestFormSchema = z
 
 type BacktestFormValues = z.infer<typeof backtestFormSchema>;
 
-function tradeRowKey(row: BacktestTradeRecord): string {
-  return `${row.ts}-${row.side}-${row.price}-${row.amount}`;
-}
-
-function formatRatePct(rate: number): string {
-  const num = Number.isFinite(rate) ? rate * 100 : 0;
-  return `${num.toFixed(2)}%`;
+function tradeRowKey(row: BacktestTradeRecord, index: number): string {
+  return `${row.ts}-${row.side}-${row.price}-${row.amount}-${index}`;
 }
 
 function KpiCard({
@@ -251,6 +251,7 @@ export function BacktestPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const watchlist = useWatchlistStore((s) => s.items);
+  const watchlistHydrated = useWatchlistStore((s) => s.hydrated);
 
   const result = useBacktestStore((s) => s.result);
   const selectedTradeKey = useBacktestStore((s) => s.selectedTradeKey);
@@ -278,11 +279,17 @@ export function BacktestPage() {
 
   const [klineHandle, setKlineHandle] = useState<KLineChartHandle | null>(null);
   const [equityHandle, setEquityHandle] = useState<SyncedEquityChartHandle | null>(null);
+  const [replayState, setReplayState] = useState<SyncedEquityReplayState>({
+    replaying: false,
+    pct: 0,
+    canReplay: false,
+  });
   const syncingRangeRef = useRef(false);
   const syncingCrosshairRef = useRef(false);
   const isReplayingRef = useRef(false);
-  const handleReplayingChange = useCallback((replaying: boolean) => {
-    isReplayingRef.current = replaying;
+  const handleReplayStateChange = useCallback((next: SyncedEquityReplayState) => {
+    isReplayingRef.current = next.replaying;
+    setReplayState(next);
   }, []);
 
   const strategiesQuery = useQuery({
@@ -312,8 +319,8 @@ export function BacktestPage() {
       limit: lastConfig?.limit ?? 720,
       days: lastConfig?.days ?? 7,
       initialUsdt: lastConfig?.initialUsdt ?? 500,
-      feeRate: lastConfig?.feeRate ?? 0.0005,
-      slippageRate: lastConfig?.slippageRate ?? 0.0003,
+      feeRatePct: Number(toDec(lastConfig?.feeRate ?? 0.0005).mul(100).toFixed(4)),
+      slippageRatePct: Number(toDec(lastConfig?.slippageRate ?? 0.0003).mul(100).toFixed(4)),
       enableShort: lastConfig?.enableShort ?? true,
       enable2a: lastConfig?.enable2a ?? true,
       enable2b: lastConfig?.enable2b ?? true,
@@ -326,8 +333,8 @@ export function BacktestPage() {
   const watchSymbol = form.watch("symbol");
   const watchMarket = form.watch("market");
   const watchInitialUsdt = form.watch("initialUsdt");
-  const watchFeeRate = form.watch("feeRate");
-  const watchSlippageRate = form.watch("slippageRate");
+  const watchFeeRatePct = form.watch("feeRatePct");
+  const watchSlippageRatePct = form.watch("slippageRatePct");
   const watchEnableShort = form.watch("enableShort");
   const watchEnable2a = form.watch("enable2a");
   const watchEnable2b = form.watch("enable2b");
@@ -336,14 +343,14 @@ export function BacktestPage() {
 
   const isS2 = watchStrategy === "s2_oi_funding";
 
-  const s1TimeframeOptions = useMemo<KLineInterval[]>(() => {
-    const allowed: KLineInterval[] = ["15m", "1h", "4h", "1d"];
+  const s1TimeframeOptions = useMemo<S1Timeframe[]>(() => {
+    const allowed: S1Timeframe[] = ["15m", "1h", "4h", "1d"];
     const schema = strategiesQuery.data?.find((s) => s.id === "s1_donchian")?.paramsSchema;
     const tfParam = schema?.find((p) => p.key === "timeframe");
     const parsed = Array.isArray(tfParam?.options)
       ? tfParam.options
-          .map((opt) => String(opt) as KLineInterval)
-          .filter((opt) => allowed.includes(opt))
+          .map((opt) => String(opt))
+          .filter((opt): opt is S1Timeframe => allowed.includes(opt as S1Timeframe))
       : [];
     return parsed.length > 0 ? parsed : ["15m", "1h", "4h"];
   }, [strategiesQuery.data]);
@@ -354,8 +361,9 @@ export function BacktestPage() {
   );
   const hasEligibleSymbol = eligibleWatchlist.length > 0;
 
-  // 自选删减或切换策略时自动回退至合规自选币
+  // 自选水合完成后再做合规回退，避免首屏误切币种
   useEffect(() => {
+    if (!watchlistHydrated) return;
     const normSym = normalizeBinanceSymbol(watchSymbol);
     const currentValid = eligibleWatchlist.some(
       (i) => normalizeBinanceSymbol(i.symbol) === normSym && i.market === watchMarket
@@ -376,7 +384,7 @@ export function BacktestPage() {
     } else if (normSym) {
       form.setValue("symbol", "", { shouldValidate: false });
     }
-  }, [eligibleWatchlist, isS2, watchSymbol, watchMarket, form]);
+  }, [watchlistHydrated, eligibleWatchlist, isS2, watchSymbol, watchMarket, form]);
 
   useEffect(() => {
     if (isS2) {
@@ -493,14 +501,14 @@ export function BacktestPage() {
   const hasCustomAdvanced = useMemo(() => {
     const baseChanged =
       Number(watchInitialUsdt) !== 500 ||
-      Number(watchFeeRate) !== 0.0005 ||
-      Number(watchSlippageRate) !== 0.0003;
+      Number(watchFeeRatePct) !== 0.05 ||
+      Number(watchSlippageRatePct) !== 0.03;
     const dirChanged = isS2 ? !watchEnable2a || !watchEnable2b : !watchEnableShort;
     return baseChanged || dirChanged;
   }, [
     watchInitialUsdt,
-    watchFeeRate,
-    watchSlippageRate,
+    watchFeeRatePct,
+    watchSlippageRatePct,
     isS2,
     watchEnableShort,
     watchEnable2a,
@@ -508,7 +516,9 @@ export function BacktestPage() {
   ]);
 
   const advancedSummary = useMemo(() => {
-    const capital = `${Number(watchInitialUsdt) || 500} U`;
+    const capital = `${Number(watchInitialUsdt) || 500} USDT`;
+    const feeStr = `${Number(watchFeeRatePct || 0).toFixed(2)}%`;
+    const slipStr = `${Number(watchSlippageRatePct || 0).toFixed(2)}%`;
     if (isS2) {
       const dirLabel =
         watchEnable2a && watchEnable2b
@@ -518,13 +528,13 @@ export function BacktestPage() {
             : watchEnable2b
               ? "仅撤退做空"
               : "未开启方向";
-      return `${capital} · ${dirLabel} · 费率 ${formatRatePct(Number(watchFeeRate))}`;
+      return `${capital} · ${dirLabel} · 费率 ${feeStr}`;
     }
-    return `${capital} · ${watchEnableShort ? "允许做空" : "仅做多"} · 费率 ${formatRatePct(Number(watchFeeRate))} · 滑点 ${formatRatePct(Number(watchSlippageRate))}`;
+    return `${capital} · ${watchEnableShort ? "允许做空" : "仅做多"} · 费率 ${feeStr} · 滑点 ${slipStr}`;
   }, [
     watchInitialUsdt,
-    watchFeeRate,
-    watchSlippageRate,
+    watchFeeRatePct,
+    watchSlippageRatePct,
     isS2,
     watchEnableShort,
     watchEnable2a,
@@ -591,8 +601,8 @@ export function BacktestPage() {
           toast.error("请选择完整的自定义起止日期");
           return;
         }
-        startTs = new Date(`${values.startDate}T00:00:00Z`).getTime();
-        endTs = new Date(`${values.endDate}T23:59:59.999Z`).getTime();
+        startTs = new Date(`${values.startDate}T00:00:00`).getTime();
+        endTs = new Date(`${values.endDate}T23:59:59.999`).getTime();
         if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || startTs >= endTs) {
           toast.error("开始日期必须早于结束日期");
           return;
@@ -612,8 +622,8 @@ export function BacktestPage() {
       limit,
       days: values.days,
       initialUsdt: values.initialUsdt,
-      feeRate: values.feeRate,
-      slippageRate: values.slippageRate,
+      feeRate: toDec(values.feeRatePct).div(100).toNumber(),
+      slippageRate: toDec(values.slippageRatePct).div(100).toNumber(),
       enableShort: values.enableShort,
       enable2a: values.enable2a,
       enable2b: values.enable2b,
@@ -673,9 +683,9 @@ export function BacktestPage() {
 
   const handlePrefillConfig = useCallback(
     (item: BacktestHistoryItem) => {
-      const strat: BacktestStrategyId =
-        item.strategy === "s2_oi_funding" ? "s2_oi_funding" : "s1_donchian";
+      const strat: BacktestStrategyId = normalizeBacktestStrategyId(item.strategy);
       const cfg = item.config ?? {};
+      const subFlags = resolveS2SubFlags(item.strategy, cfg);
       const targetMarket: MarketType =
         strat === "s2_oi_funding" ? "futures" : (cfg.market ?? item.market ?? "futures");
       const targetSym = normalizeBinanceSymbol(cfg.symbol ?? item.symbol);
@@ -688,12 +698,15 @@ export function BacktestPage() {
       const chosen = exists ? { symbol: targetSym, market: targetMarket } : eligible[0];
 
       const tfRaw = cfg.timeframe ?? item.timeframe;
-      const tf: "15m" | "1h" | "4h" | "1d" =
+      const tf: S1Timeframe =
         strat === "s2_oi_funding"
           ? "15m"
           : tfRaw === "15m" || tfRaw === "1h" || tfRaw === "4h" || tfRaw === "1d"
             ? tfRaw
             : "1h";
+
+      const feeRateDec = toDec(cfg.feeRate ?? 0.0005);
+      const slippageRateDec = toDec(cfg.slippageRate ?? 0.0003);
 
       form.reset({
         strategy: strat,
@@ -703,11 +716,11 @@ export function BacktestPage() {
         limit: cfg.limit ?? 720,
         days: cfg.days ?? 7,
         initialUsdt: cfg.initialUsdt ?? 500,
-        feeRate: cfg.feeRate ?? 0.0005,
-        slippageRate: cfg.slippageRate ?? 0.0003,
+        feeRatePct: Number(feeRateDec.mul(100).toFixed(4)),
+        slippageRatePct: Number(slippageRateDec.mul(100).toFixed(4)),
         enableShort: cfg.enableShort ?? true,
-        enable2a: cfg.enable2a ?? true,
-        enable2b: cfg.enable2b ?? true,
+        enable2a: subFlags.enable2a,
+        enable2b: subFlags.enable2b,
         startDate: "",
         endDate: "",
       });
@@ -722,11 +735,11 @@ export function BacktestPage() {
         limit: cfg.limit ?? 720,
         days: cfg.days ?? 7,
         initialUsdt: cfg.initialUsdt ?? 500,
-        feeRate: cfg.feeRate ?? 0.0005,
-        slippageRate: cfg.slippageRate ?? 0.0003,
+        feeRate: feeRateDec.toNumber(),
+        slippageRate: slippageRateDec.toNumber(),
         enableShort: cfg.enableShort ?? true,
-        enable2a: cfg.enable2a ?? true,
-        enable2b: cfg.enable2b ?? true,
+        enable2a: subFlags.enable2a,
+        enable2b: subFlags.enable2b,
       });
       setHistoryOpen(false);
       if (exists || !chosen) {
@@ -1032,7 +1045,7 @@ export function BacktestPage() {
                     <DateRangePicker
                       size="sm"
                       disabled={isRunning}
-                      placeholder="选择起止日期 (UTC)"
+                      placeholder="选择起止日期"
                       value={{ start: watchStartDate, end: watchEndDate }}
                       onChange={(next) => {
                         form.setValue("startDate", next.start);
@@ -1094,7 +1107,7 @@ export function BacktestPage() {
                 </button>
 
                 {!advancedOpen ? (
-                  <p className="num truncate pl-5 text-[11px] text-muted">{advancedSummary}</p>
+                  <p className="num pl-5 text-[11px] leading-relaxed text-muted">{advancedSummary}</p>
                 ) : (
                   <div className="space-y-3 pt-1">
                     {isS2 ? (
@@ -1178,24 +1191,25 @@ export function BacktestPage() {
                         <label className="text-xs font-medium text-muted">手续费率</label>
                         <Controller
                           control={form.control}
-                          name="feeRate"
+                          name="feeRatePct"
                           render={({ field }) => (
                             <NumberInput
                               size="sm"
+                              unit="%"
                               min={0}
-                              max={0.02}
-                              step={0.0001}
+                              max={2}
+                              step={0.01}
                               disabled={isRunning}
                               value={field.value}
                               onValueChange={field.onChange}
                               onBlur={field.onBlur}
                               name={field.name}
-                              invalid={Boolean(errors.feeRate)}
+                              invalid={Boolean(errors.feeRatePct)}
                             />
                           )}
                         />
-                        {errors.feeRate?.message ? (
-                          <p className="text-[11px] text-down">{errors.feeRate.message}</p>
+                        {errors.feeRatePct?.message ? (
+                          <p className="text-[11px] text-down">{errors.feeRatePct.message}</p>
                         ) : null}
                       </div>
 
@@ -1203,24 +1217,25 @@ export function BacktestPage() {
                         <label className="text-xs font-medium text-muted">滑点率</label>
                         <Controller
                           control={form.control}
-                          name="slippageRate"
+                          name="slippageRatePct"
                           render={({ field }) => (
                             <NumberInput
                               size="sm"
+                              unit="%"
                               min={0}
-                              max={0.02}
-                              step={0.0001}
+                              max={2}
+                              step={0.01}
                               disabled={isRunning}
                               value={field.value}
                               onValueChange={field.onChange}
                               onBlur={field.onBlur}
                               name={field.name}
-                              invalid={Boolean(errors.slippageRate)}
+                              invalid={Boolean(errors.slippageRatePct)}
                             />
                           )}
                         />
-                        {errors.slippageRate?.message ? (
-                          <p className="text-[11px] text-down">{errors.slippageRate.message}</p>
+                        {errors.slippageRatePct?.message ? (
+                          <p className="text-[11px] text-down">{errors.slippageRatePct.message}</p>
                         ) : null}
                       </div>
                     </div>
@@ -1298,7 +1313,7 @@ export function BacktestPage() {
                 className={cn(
                   "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium",
                   resultMarket === "futures"
-                    ? "bg-accent/15 text-[#7fa4ff]"
+                    ? "bg-accent/15 text-accent-soft"
                     : "bg-elevated text-muted"
                 )}
               >
@@ -1406,7 +1421,7 @@ export function BacktestPage() {
                   <KpiCard
                     label="总收益率"
                     value={formatPct(metrics.totalReturnPct)}
-                    sub={`期末 ${formatUsdt(metrics.finalEquity)} U · 基准 ${formatPct(metrics.buyAndHoldPct)}`}
+                    sub={`期末 ${formatUsdt(metrics.finalEquity)} USDT · 基准 ${formatPct(metrics.buyAndHoldPct)}`}
                     valueClassName={pnlColorClass(metrics.totalReturnPct)}
                   />
                   <KpiCard
@@ -1428,8 +1443,8 @@ export function BacktestPage() {
                   <KpiCard
                     label="交易笔数"
                     value={`${metrics.tradeCount} 笔`}
-                    sub={`总磨损 ${formatUsdt(totalFriction)} U`}
-                    title={`手续费 ${formatUsdt(metrics.totalFees, 4)} U · 滑点 ${formatUsdt(metrics.slippageLoss, 4)} U · 资金费 ${formatSignedUsdt(metrics.fundingPnl, 4)} U · 年化收益 ${formatPct(metrics.annualizedReturnPct)}`}
+                    sub={`总磨损 ${formatUsdt(totalFriction)} USDT`}
+                    title={`手续费 ${formatUsdt(metrics.totalFees, 4)} USDT · 滑点 ${formatUsdt(metrics.slippageLoss, 4)} USDT · 资金费 ${formatSignedUsdt(metrics.fundingPnl, 4)} USDT · 年化收益 ${formatPct(metrics.annualizedReturnPct)}`}
                   />
                 </div>
               ) : null}
@@ -1508,6 +1523,36 @@ export function BacktestPage() {
                       </PopoverContent>
                     </Popover>
 
+                    {replayState.replaying ? (
+                      <>
+                        <span className="num rounded bg-control px-2 py-0.5 text-[11px] text-accent-soft">
+                          回放中 {replayState.pct}%
+                        </span>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => equityHandle?.skipReplay()}
+                        >
+                          跳过
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        className="h-7 px-2 text-[11px]"
+                        disabled={!replayState.canReplay}
+                        onClick={() => equityHandle?.startReplay()}
+                        title="动态播放净值生成过程"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        重播
+                      </Button>
+                    )}
+
                     <button
                       type="button"
                       onClick={handleResetView}
@@ -1520,9 +1565,10 @@ export function BacktestPage() {
                   </div>
                 </div>
 
-                <div className="h-[310px] w-full border-b border-line">
+                <div className="h-[300px] w-full border-b border-line">
                   <KLineChart
                     symbol={chartSymbol}
+                    market={resultMarket}
                     interval={chartInterval}
                     bars={result.klines}
                     indicators={indicators}
@@ -1532,14 +1578,14 @@ export function BacktestPage() {
                   />
                 </div>
 
-                <div className="h-[190px] w-full">
+                <div className="h-[210px] w-full">
                   <SyncedEquityChart
                     equityCurve={result.equityCurve}
                     drawdownCurve={result.drawdownCurve}
                     initialUsdt={result.metrics.initialUsdt}
                     replayKey={result.runId}
                     onChartReady={setEquityHandle}
-                    onReplayingChange={handleReplayingChange}
+                    onReplayStateChange={handleReplayStateChange}
                   />
                 </div>
               </div>
@@ -1599,22 +1645,18 @@ export function BacktestPage() {
                     heightClassName="h-[300px]"
                     className="rounded-none border-0"
                     resetSortKey={result.runId}
-                    getRowKey={(row) => tradeRowKey(row)}
+                    resetScrollKey={result.runId}
+                    getRowKey={(row, idx) => tradeRowKey(row, idx)}
                     selectedRowKey={selectedTradeKey}
-                    onRowClick={(row) => {
-                      const key = tradeRowKey(row);
-                      const stepMs = INTERVAL_MS_MAP[chartInterval];
-                      const range = {
-                        from: toUtcSec(row.ts - stepMs * 20),
-                        to: toUtcSec(row.ts + stepMs * 20),
-                      };
-                      setSelectedTrade(key, row.ts);
-                      try {
-                        klineHandle?.chart.timeScale().setVisibleRange(range);
-                        equityHandle?.chart.timeScale().setVisibleRange(range);
-                      } catch {
-                        // 忽略超出图表边界时的瞬态范围错误
+                    onRowClick={(row, idx) => {
+                      if (isReplayingRef.current) {
+                        equityHandle?.skipReplay();
                       }
+                      const key = tradeRowKey(row, idx);
+                      const stepMs = INTERVAL_MS_MAP[chartInterval];
+                      setSelectedTrade(key, row.ts);
+                      klineHandle?.focusRange(row.ts, row.ts, stepMs);
+                      equityHandle?.focusRange(row.ts, row.ts, stepMs);
                     }}
                     emptyText="本次回测区间未触发交易信号"
                   />

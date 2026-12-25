@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import {
   AreaSeries,
   ColorType,
@@ -10,16 +10,27 @@ import {
   type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { RotateCcw } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import type { DrawdownPoint, EquityPoint } from "@/types/backtest";
+import {
+  formatChartCrosshairTime,
+  formatChartTickMark,
+  getChartTheme,
+} from "@/utils/chartTheme";
 import { formatPct, formatUsdt } from "@/utils/format";
 import { toUtcSec } from "@/utils/indicators";
+
+export interface SyncedEquityReplayState {
+  replaying: boolean;
+  pct: number;
+  canReplay: boolean;
+}
 
 export interface SyncedEquityChartHandle {
   chart: IChartApi;
   equitySeries: ISeriesApi<"Line">;
   focusRange: (fromTsMs: number, toTsMs: number, intervalMs?: number) => void;
+  startReplay: () => void;
+  skipReplay: () => void;
 }
 
 interface SyncedEquityChartProps {
@@ -28,7 +39,7 @@ interface SyncedEquityChartProps {
   initialUsdt: number;
   replayKey?: string;
   onChartReady?: (handle: SyncedEquityChartHandle | null) => void;
-  onReplayingChange?: (replaying: boolean) => void;
+  onReplayStateChange?: (state: SyncedEquityReplayState) => void;
 }
 
 interface CleanEquityPoint {
@@ -78,67 +89,70 @@ export function SyncedEquityChart({
   initialUsdt,
   replayKey,
   onChartReady,
-  onReplayingChange,
+  onReplayStateChange,
 }: SyncedEquityChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const replayPctRef = useRef<HTMLSpanElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const equitySeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const benchSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const ddSeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
   const rafRef = useRef<number | null>(null);
   const replayIdxRef = useRef<number>(0);
-  const onReplayingChangeRef = useRef(onReplayingChange);
-  onReplayingChangeRef.current = onReplayingChange;
-
-  const [isReplaying, setIsReplaying] = useState(false);
-
-  const setReplaying = (next: boolean) => {
-    setIsReplaying(next);
-    onReplayingChangeRef.current?.(next);
-  };
+  const cleanEqRef = useRef<CleanEquityPoint[]>([]);
+  const cleanDdRef = useRef<CleanDrawdownPoint[]>([]);
+  const onChartReadyRef = useRef(onChartReady);
+  const onReplayStateChangeRef = useRef(onReplayStateChange);
+  onChartReadyRef.current = onChartReady;
+  onReplayStateChangeRef.current = onReplayStateChange;
 
   const cleanEq = useMemo(() => dedupeEquity(equityCurve), [equityCurve]);
   const cleanDd = useMemo(() => dedupeDrawdown(drawdownCurve), [drawdownCurve]);
+  cleanEqRef.current = cleanEq;
+  cleanDdRef.current = cleanDd;
 
-  const stopRaf = () => {
+  const stopRaf = useCallback(() => {
     if (rafRef.current !== null) {
       window.cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
-  };
+  }, []);
 
-  const renderAllData = () => {
+  const renderAllData = useCallback(() => {
     stopRaf();
     const chart = chartRef.current;
     const eqS = equitySeriesRef.current;
     const bmS = benchSeriesRef.current;
     const ddS = ddSeriesRef.current;
+    const eq = cleanEqRef.current;
+    const dd = cleanDdRef.current;
     if (!chart || !eqS || !bmS || !ddS) return;
 
-    eqS.setData(cleanEq.map((p) => ({ time: p.time, value: p.equity })));
+    eqS.setData(eq.map((p) => ({ time: p.time, value: p.equity })));
     bmS.setData(
-      cleanEq
+      eq
         .filter((p): p is CleanEquityPoint & { benchmark: number } => p.benchmark !== null)
         .map((p) => ({ time: p.time, value: p.benchmark }))
     );
-    ddS.setData(cleanDd.map((p) => ({ time: p.time, value: p.drawdownPct })));
-    if (cleanEq.length > 0) {
+    ddS.setData(dd.map((p) => ({ time: p.time, value: p.drawdownPct })));
+    if (eq.length > 0) {
       chart.timeScale().fitContent();
     }
-    setReplaying(false);
-    if (replayPctRef.current) {
-      replayPctRef.current.textContent = "回放中 100%";
-    }
-  };
+    onReplayStateChangeRef.current?.({
+      replaying: false,
+      pct: 100,
+      canReplay: eq.length >= 3,
+    });
+  }, [stopRaf]);
 
-  const startReplay = () => {
+  const startReplay = useCallback(() => {
     stopRaf();
     const chart = chartRef.current;
     const eqS = equitySeriesRef.current;
     const bmS = benchSeriesRef.current;
     const ddS = ddSeriesRef.current;
-    if (!chart || !eqS || !bmS || !ddS || cleanEq.length < 3) {
+    const eq = cleanEqRef.current;
+    const dd = cleanDdRef.current;
+    if (!chart || !eqS || !bmS || !ddS || eq.length < 3) {
       renderAllData();
       return;
     }
@@ -152,26 +166,22 @@ export function SyncedEquityChart({
     }
 
     const ddMap = new Map<number, number>();
-    for (const d of cleanDd) ddMap.set(d.time, d.drawdownPct);
+    for (const d of dd) ddMap.set(d.time, d.drawdownPct);
 
     eqS.setData([]);
     bmS.setData([]);
     ddS.setData([]);
     replayIdxRef.current = 0;
-    setReplaying(true);
-    if (replayPctRef.current) {
-      replayPctRef.current.textContent = "回放中 0%";
-    }
+    onReplayStateChangeRef.current?.({ replaying: true, pct: 0, canReplay: true });
 
-    // 约 1.8 秒内完成整条净值曲线回放，根据点数自适应每帧步长
-    const step = Math.max(1, Math.ceil(cleanEq.length / 100));
+    const step = Math.max(1, Math.ceil(eq.length / 100));
     let frameCount = 0;
 
     const tick = () => {
       const start = replayIdxRef.current;
-      const end = Math.min(cleanEq.length, start + step);
+      const end = Math.min(eq.length, start + step);
       for (let i = start; i < end; i++) {
-        const pt = cleanEq[i];
+        const pt = eq[i];
         eqS.update({ time: pt.time, value: pt.equity });
         if (pt.benchmark !== null) {
           bmS.update({ time: pt.time, value: pt.benchmark });
@@ -183,11 +193,15 @@ export function SyncedEquityChart({
       }
       replayIdxRef.current = end;
       frameCount += 1;
-      if (replayPctRef.current) {
-        replayPctRef.current.textContent = `回放中 ${Math.round((end / cleanEq.length) * 100)}%`;
-      }
 
-      if (end < cleanEq.length) {
+      if (end < eq.length) {
+        if (frameCount % 8 === 0) {
+          onReplayStateChangeRef.current?.({
+            replaying: true,
+            pct: Math.round((end / eq.length) * 100),
+            canReplay: true,
+          });
+        }
         if (frameCount % 12 === 0) {
           chart.timeScale().fitContent();
         }
@@ -195,70 +209,81 @@ export function SyncedEquityChart({
       } else {
         chart.timeScale().fitContent();
         rafRef.current = null;
-        setReplaying(false);
+        onReplayStateChangeRef.current?.({ replaying: false, pct: 100, canReplay: true });
       }
     };
 
     rafRef.current = window.requestAnimationFrame(tick);
-  };
+  }, [renderAllData, stopRaf]);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    const theme = getChartTheme();
 
     const chart = createChart(el, {
       autoSize: true,
       layout: {
-        background: { type: ColorType.Solid, color: "#0B0E11" },
-        textColor: "#848E9C",
+        background: { type: ColorType.Solid, color: theme.bgCanvas },
+        textColor: theme.textSecondary,
         fontSize: 12,
-        fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Consolas", monospace',
+        fontFamily: theme.fontMono,
+        panes: {
+          enableResize: true,
+          separatorColor: theme.borderBase,
+          separatorHoverColor: "rgba(41, 98, 255, 0.35)",
+        },
+      },
+      localization: {
+        locale: "zh-CN",
+        timeFormatter: formatChartCrosshairTime,
       },
       grid: {
-        vertLines: { color: "#1A2029" },
-        horzLines: { color: "#1A2029" },
+        vertLines: { color: theme.borderSubtle },
+        horzLines: { color: theme.borderSubtle },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: {
-          color: "#3A4556",
+          color: theme.borderStrong,
           width: 1,
           style: LineStyle.Dashed,
-          labelBackgroundColor: "#242B35",
+          labelBackgroundColor: theme.bgElevated,
         },
         horzLine: {
-          color: "#3A4556",
+          color: theme.borderStrong,
           width: 1,
           style: LineStyle.Dashed,
-          labelBackgroundColor: "#242B35",
+          labelBackgroundColor: theme.bgElevated,
         },
       },
       rightPriceScale: {
-        borderColor: "#242B35",
-        scaleMargins: { top: 0.18, bottom: 0.32 },
+        borderColor: theme.borderBase,
+        scaleMargins: { top: 0.14, bottom: 0.08 },
       },
       timeScale: {
-        borderColor: "#242B35",
+        borderColor: theme.borderBase,
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: formatChartTickMark,
       },
       width: el.clientWidth || 600,
-      height: el.clientHeight || 220,
+      height: el.clientHeight || 210,
     });
 
     const equitySeries = chart.addSeries(LineSeries, {
-      color: "#2962FF",
+      color: theme.accent,
       lineWidth: 2,
+      lastValueVisible: true,
       priceFormat: {
         type: "custom",
         minMove: 0.01,
-        formatter: (price: number) => `${price.toFixed(1)} U`,
+        formatter: (price: number) => formatUsdt(price, 2),
       },
-      title: "策略净值",
     });
 
     const benchSeries = chart.addSeries(LineSeries, {
-      color: "#848E9C",
+      color: theme.textSecondary,
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       priceLineVisible: false,
@@ -266,128 +291,110 @@ export function SyncedEquityChart({
       priceFormat: {
         type: "custom",
         minMove: 0.01,
-        formatter: (price: number) => `${price.toFixed(1)} U`,
+        formatter: (price: number) => formatUsdt(price, 2),
       },
-      title: "买入持有",
     });
 
-    const ddSeries = chart.addSeries(AreaSeries, {
-      priceScaleId: "dd",
-      lineColor: "#F6465D",
-      topColor: "rgba(246, 70, 93, 0.04)",
-      bottomColor: "rgba(246, 70, 93, 0.32)",
-      lineWidth: 1,
-      invertFilledArea: true,
-      priceFormat: {
-        type: "custom",
-        minMove: 0.01,
-        formatter: (price: number) => `${price.toFixed(1)}%`,
+    // 回撤放在独立 Pane 1，避免与净值 Y 轴刻度及标签叠压
+    const ddSeries = chart.addSeries(
+      AreaSeries,
+      {
+        lineColor: theme.down,
+        topColor: "rgba(246, 70, 93, 0.04)",
+        bottomColor: "rgba(246, 70, 93, 0.32)",
+        lineWidth: 1,
+        invertFilledArea: true,
+        priceLineVisible: false,
+        lastValueVisible: true,
+        priceFormat: {
+          type: "custom",
+          minMove: 0.01,
+          formatter: (price: number) => `${price.toFixed(2)}%`,
+        },
       },
-      title: "回撤%",
-    });
+      1
+    );
 
-    chart.priceScale("dd").applyOptions({
-      scaleMargins: { top: 0.72, bottom: 0.02 },
-      borderColor: "#242B35",
-    });
+    const panes = chart.panes();
+    panes[0]?.setStretchFactor(0.68);
+    panes[1]?.setStretchFactor(0.32);
 
     chartRef.current = chart;
     equitySeriesRef.current = equitySeries;
     benchSeriesRef.current = benchSeries;
     ddSeriesRef.current = ddSeries;
 
-    onChartReady?.({
+    onChartReadyRef.current?.({
       chart,
       equitySeries,
       focusRange: (fromTsMs: number, toTsMs: number, intervalMs?: number) => {
+        const pts = cleanEqRef.current;
+        if (pts.length < 2) return;
+        const firstSec = pts[0].time;
+        const lastSec = pts[pts.length - 1].time;
         const pad = Math.max((intervalMs ?? 3_600_000) * 18, (toTsMs - fromTsMs) * 2);
-        chart.timeScale().setVisibleRange({
-          from: toUtcSec(fromTsMs - pad),
-          to: toUtcSec(toTsMs + pad),
-        });
+        const from = Math.max(firstSec, toUtcSec(fromTsMs - pad)) as UTCTimestamp;
+        const to = Math.min(lastSec, toUtcSec(toTsMs + pad)) as UTCTimestamp;
+        if (from >= to) return;
+        try {
+          chart.timeScale().setVisibleRange({ from, to });
+        } catch {
+          // 忽略瞬态时间轴边界异常
+        }
       },
+      startReplay,
+      skipReplay: renderAllData,
     });
 
     return () => {
       stopRaf();
-      onReplayingChangeRef.current?.(false);
-      onChartReady?.(null);
+      onReplayStateChangeRef.current?.({ replaying: false, pct: 0, canReplay: false });
+      onChartReadyRef.current?.(null);
       equitySeriesRef.current = null;
       benchSeriesRef.current = null;
       ddSeriesRef.current = null;
       chartRef.current = null;
       chart.remove();
     };
-    // 仅在挂载/卸载时初始化与销毁图表实例
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [renderAllData, startReplay, stopRaf]);
 
-  // 默认直接静态渲染全图，仅在用户手动点击「重播」时播放动画
+  // 默认静态渲染全量曲线，仅用户从头栏触发时播放回放
   useEffect(() => {
+    cleanEqRef.current = cleanEq;
+    cleanDdRef.current = cleanDd;
     if (cleanEq.length === 0) {
       stopRaf();
       equitySeriesRef.current?.setData([]);
       benchSeriesRef.current?.setData([]);
       ddSeriesRef.current?.setData([]);
-      setReplaying(false);
+      onReplayStateChangeRef.current?.({ replaying: false, pct: 0, canReplay: false });
       return;
     }
     renderAllData();
     return () => stopRaf();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cleanEq, cleanDd, replayKey]);
+  }, [cleanEq, cleanDd, replayKey, renderAllData, stopRaf]);
 
   const lastEq = cleanEq[cleanEq.length - 1];
   const minDd = cleanDd.reduce((acc, p) => Math.min(acc, p.drawdownPct), 0);
 
   return (
     <div className="relative h-full w-full overflow-hidden">
-      <div className="pointer-events-none absolute left-2.5 top-2 z-10 flex flex-wrap items-center gap-3 rounded bg-canvas/80 px-2 py-0.5 text-[11px]">
+      <div className="pointer-events-none absolute left-2.5 top-1.5 z-10 flex flex-wrap items-center gap-3 rounded bg-canvas/80 px-2 py-0.5 text-[11px]">
         <span className="inline-flex items-center gap-1.5 text-muted">
-          <span className="h-0.5 w-3 bg-[#2962FF]" />
+          <span className="h-0.5 w-3 bg-accent" />
           策略净值{" "}
           <strong className="num text-ink">
-            {lastEq ? `${formatUsdt(lastEq.equity)} U` : `${formatUsdt(initialUsdt)} U`}
+            {lastEq ? `${formatUsdt(lastEq.equity)} USDT` : `${formatUsdt(initialUsdt)} USDT`}
           </strong>
         </span>
         <span className="inline-flex items-center gap-1.5 text-muted">
-          <span className="h-0 w-3 border-t border-dashed border-[#848E9C]" />
+          <span className="h-0 w-3 border-t border-dashed border-muted" />
           买入持有
         </span>
         <span className="inline-flex items-center gap-1.5 text-muted">
           <span className="h-2 w-2 rounded-sm bg-down/60" />
           最大回撤 <strong className="num text-down">{formatPct(minDd, 2, false)}</strong>
         </span>
-      </div>
-
-      <div className="absolute right-2.5 top-1.5 z-10 flex items-center gap-1.5">
-        {isReplaying ? (
-          <>
-            <span ref={replayPctRef} className="num rounded bg-canvas/85 px-1.5 py-0.5 text-[11px] text-accent">
-              回放中 0%
-            </span>
-            <Button
-              size="xs"
-              variant="outline"
-              className="h-6 bg-canvas/85 px-2 text-[11px]"
-              onClick={renderAllData}
-            >
-              跳过
-            </Button>
-          </>
-        ) : (
-          <Button
-            size="xs"
-            variant="ghost"
-            className="h-6 bg-canvas/80 px-2 text-[11px] text-muted hover:bg-hover hover:text-ink"
-            disabled={cleanEq.length < 3}
-            onClick={startReplay}
-            title="动态播放净值生成过程"
-          >
-            <RotateCcw className="h-3 w-3" />
-            重播
-          </Button>
-        )}
       </div>
 
       <div ref={containerRef} className="h-full w-full overflow-hidden" />

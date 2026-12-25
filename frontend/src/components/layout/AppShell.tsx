@@ -29,6 +29,7 @@ import { useTradingStore } from "@/stores/useTradingStore";
 import { setWatchlistSyncHandler, useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { KLineInterval } from "@/types/market";
 import { cn } from "@/utils/cn";
+import { formatTradingMode } from "@/utils/format";
 
 const NAV_ITEMS = [
   { to: "/terminal", label: "盘面", icon: Activity },
@@ -98,7 +99,13 @@ export function AppShell() {
           toast.warning(res.syncWarning);
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "保存自选分组失败");
+        toast.error(err instanceof Error ? err.message : "保存自选分组失败", {
+          action: {
+            label: "重试",
+            onClick: () => useWatchlistStore.getState().retrySync(),
+          },
+        });
+        throw err;
       }
     });
     return () => setWatchlistSyncHandler(null);
@@ -153,6 +160,7 @@ export function AppShell() {
     });
 
     const healthTimer = window.setInterval(() => {
+      if (document.hidden || useSystemStore.getState().mockMode) return;
       void fetchHealth()
         .then((h) => setHealth(h))
         .catch(() => undefined);
@@ -162,19 +170,26 @@ export function AppShell() {
       offAlert();
       offReconnected();
       window.clearInterval(healthTimer);
+      wsClient.unsubscribe(["account", "logs", "backtest"]);
+      wsClient.stop();
     };
   }, [applySnapshot, queryClient, setHealth]);
 
-  // 全局快捷键：Ctrl/Cmd+K 在盘面页打开选币弹窗，其余页打开命令面板；盘面数字键 1-8 切周期
+  // 全局快捷键：Ctrl/Cmd+K 打开命令面板；盘面 Ctrl/Cmd+P 或 / 打开选币；1-8 切周期
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        if (location.pathname.startsWith("/terminal")) {
-          setSymbolPickerOpen(true);
-        } else {
-          setCommandOpen(true);
-        }
+        setCommandOpen(true);
+        return;
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "p" &&
+        location.pathname.startsWith("/terminal")
+      ) {
+        e.preventDefault();
+        setSymbolPickerOpen(true);
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -182,8 +197,16 @@ export function AppShell() {
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
         return;
       }
-      if (location.pathname.startsWith("/terminal") && INTERVAL_KEYS[e.key]) {
-        setIntervalTf(INTERVAL_KEYS[e.key]);
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (location.pathname.startsWith("/terminal")) {
+        if (e.key === "/") {
+          e.preventDefault();
+          setSymbolPickerOpen(true);
+          return;
+        }
+        if (INTERVAL_KEYS[e.key]) {
+          setIntervalTf(INTERVAL_KEYS[e.key]);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -200,19 +223,14 @@ export function AppShell() {
   const isDegraded = isUpstreamDegraded(wsStatus, health, mockMode);
   const engineOffline = !mockMode && health !== null && !health.engineAlive;
 
-  const envLabel = mockMode
-    ? "MOCK"
-    : mode === "LIVE"
-      ? "LIVE"
-      : mode === "TESTNET"
-        ? "TEST"
-        : "SIM";
+  const modeInfo = formatTradingMode(mode, mockMode);
+  const envLabel = modeInfo.badge;
 
   const envBadgeClass = mockMode
     ? "border-warn/45 bg-warn/15 text-warn"
     : mode === "LIVE"
       ? "border-down bg-down text-white"
-      : "border-accent/45 bg-accent/15 text-[#7fa4ff]";
+      : "border-accent/45 bg-accent/15 text-accent-soft";
 
   const wsTooltip = [
     wsStatus === "CONNECTED"
@@ -241,7 +259,7 @@ export function AppShell() {
         <div className="flex w-full flex-col items-center gap-3">
           <div
             title="QuantTerminal"
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-accent/45 bg-accent/15 font-mono text-sm font-bold text-[#7fa4ff]"
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-accent/45 bg-accent/15 font-mono text-sm font-bold text-accent-soft"
           >
             Q
           </div>
@@ -270,7 +288,7 @@ export function AppShell() {
 
         <div className="flex w-full flex-col items-center gap-2.5 px-1">
           <div
-            title={halted ? `${envLabel} · 已熔断停机` : `运行模式：${envLabel}`}
+            title={halted ? `${modeInfo.label} · 已熔断停机` : `运行模式：${modeInfo.label}`}
             className={cn(
               "relative rounded border px-1 py-0.5 font-mono text-[9px] font-semibold leading-none tracking-tight",
               envBadgeClass,
@@ -308,11 +326,15 @@ export function AppShell() {
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
-                {engineOffline
-                  ? "交易引擎心跳离线或未启动，已自动锁定开仓与策略启动。"
-                  : wsStatus === "STALE"
-                    ? "行情推送已超时，已自动锁定开仓与策略启动防止盲下。"
-                    : "与后端 WebSocket 网关断开连接，已锁定开仓并正在自动重连…"}
+                {mockMode
+                  ? wsStatus === "STALE"
+                    ? "Mock 模拟行情超时状态，已锁定开仓与策略启动（点击右侧可恢复）。"
+                    : "Mock 模拟断线状态，已锁定开仓（不会自动重连，点击右侧可恢复）。"
+                  : engineOffline
+                    ? "交易引擎心跳离线或未启动，已自动锁定开仓与策略启动。"
+                    : wsStatus === "STALE"
+                      ? "行情推送已超时，已自动锁定开仓与策略启动防止盲下。"
+                      : "与后端 WebSocket 网关断开连接，已锁定开仓并正在自动重连…"}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">

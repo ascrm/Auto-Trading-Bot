@@ -14,19 +14,29 @@ import { Input } from "@/components/ui/input";
 import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
+import { formatTradingMode } from "@/utils/format";
 
 export function KillSwitchModal() {
   const open = useSystemStore((s) => s.killSwitchModalOpen);
   const setOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
+  const mockMode = useSystemStore((s) => s.mockMode);
   const wsStatus = useMarketStore((s) => s.wsStatus);
+  const health = useMarketStore((s) => s.health);
   const mode = useTradingStore((s) => s.mode);
   const positions = useTradingStore((s) => s.positions);
   const openOrders = useTradingStore((s) => s.openOrders);
   const [confirmText, setConfirmText] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const isWsDegraded = wsStatus === "DISCONNECTED" || wsStatus === "STALE";
+  const engineOffline = !mockMode && health !== null && !health.engineAlive;
+  const isDegraded = engineOffline || wsStatus === "DISCONNECTED" || wsStatus === "STALE";
+  const degradedNotice = engineOffline
+    ? "注意：交易引擎心跳离线，指令可能无法及时执行，请确认引擎进程状态。"
+    : wsStatus === "STALE"
+      ? "注意：当前行情推送已超时（STALE），指令将通过 REST 应急提交，可能存在成交滑点与状态回报延迟。"
+      : "注意：当前 WebSocket 已断开，指令将通过 REST 应急提交，可能存在成交滑点与状态回报延迟。";
 
+  const modeInfo = formatTradingMode(mode, mockMode);
   const isLive = mode === "LIVE";
   const canConfirm = !isLive || confirmText.trim().toUpperCase() === "KILL";
 
@@ -46,8 +56,15 @@ export function KillSwitchModal() {
   };
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (!next) setConfirmText(""); }}>
-      <DialogContent className="border-down/50">
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (submitting) return;
+        setOpen(next);
+        if (!next) setConfirmText("");
+      }}
+    >
+      <DialogContent preventClose={submitting} className="border-down/50">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-down">
             <ShieldAlert className="h-4 w-4" />
@@ -64,15 +81,15 @@ export function KillSwitchModal() {
             即将影响的账户对象
           </div>
           <div className="num text-muted">
-            当前环境：<span className="text-ink font-medium">{mode}</span>
+            当前环境：<span className="text-ink font-medium">{modeInfo.label}</span>
             {"  ·  "}持仓：<span className="text-ink font-medium">{positions.length} 个</span>
             {"  ·  "}挂单：<span className="text-ink font-medium">{openOrders.length} 笔</span>
           </div>
         </div>
 
-        {isWsDegraded ? (
+        {isDegraded ? (
           <div className="mb-3 rounded border border-warn/40 bg-warn/10 p-2.5 text-xs text-warn">
-            注意：当前 WebSocket 已断开，指令将通过 REST 应急提交，可能存在成交滑点与状态回报延迟。
+            {degradedNotice}
           </div>
         ) : null}
 
@@ -89,7 +106,7 @@ export function KillSwitchModal() {
         ) : null}
 
         <div className="flex justify-end gap-2">
-          <Button variant="outline" onClick={() => setOpen(false)}>取消</Button>
+          <Button variant="outline" disabled={submitting} onClick={() => setOpen(false)}>取消</Button>
           <Button variant="sell" disabled={!canConfirm} loading={submitting} onClick={handleKillAll}>
             {submitting ? "执行中…" : "立即全平并停机"}
           </Button>

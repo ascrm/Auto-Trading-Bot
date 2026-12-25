@@ -1,10 +1,14 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { AlertTriangle, Download, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
-import { fetchRecordsList, fetchRecordsSummary } from "@/api/endpoints";
+import {
+  fetchMarketSymbols,
+  fetchRecordsList,
+  fetchRecordsSummary,
+} from "@/api/endpoints";
 import { VirtualDataTable } from "@/components/tables/VirtualDataTable";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,6 +24,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useSystemStore } from "@/stores/useSystemStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type {
   ClosedPnlRecord,
@@ -39,6 +44,9 @@ import {
   formatQty,
   formatSignedUsdt,
   formatStrategyName,
+  formatTradeRole,
+  formatTransferStatus,
+  formatTransferType,
   formatUsdt,
   normalizeBinanceSymbol,
   pnlColorClass,
@@ -56,7 +64,7 @@ function calcDateRange(
   const now = new Date();
   if (preset === "today") {
     return {
-      startTs: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+      startTs: new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(),
     };
   }
   if (preset === "7d") return { startTs: Date.now() - 7 * 86_400_000 };
@@ -75,8 +83,10 @@ function calcDateRange(
 const VALID_API_TABS: RecordTab[] = ["closed_pnl", "fills", "funding", "transfers"];
 const VALID_RANGES: RangePreset[] = ["today", "7d", "30d", "all", "custom"];
 const PAGE_SIZE = 500;
+const MAX_EXPORT_PAGES = 20;
 
 export function RecordsPage() {
+  const mockMode = useSystemStore((s) => s.mockMode);
   const watchlist = useWatchlistStore((s) => s.items);
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -96,7 +106,34 @@ export function RecordsPage() {
   const keyword = searchParams.get("q") || "";
   const customStart = searchParams.get("start") || "";
   const customEnd = searchParams.get("end") || "";
+  const [keywordInput, setKeywordInput] = useState(keyword);
   const [page, setPage] = useState(1);
+  const [exporting, setExporting] = useState(false);
+
+  useEffect(() => {
+    setKeywordInput(keyword);
+  }, [keyword]);
+
+  useEffect(() => {
+    const trimmed = keywordInput.trim();
+    if (trimmed === keyword.trim()) return;
+    const timer = window.setTimeout(() => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (!trimmed) {
+            next.delete("q");
+          } else {
+            next.set("q", trimmed);
+          }
+          return next;
+        },
+        { replace: true }
+      );
+      setPage(1);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [keywordInput, keyword, setSearchParams]);
 
   const patchParams = (updates: Record<string, string | null>) => {
     const next = new URLSearchParams(searchParams);
@@ -159,17 +196,31 @@ export function RecordsPage() {
     activeMoreCount > 0 ||
     (showSearchFilter && keyword.trim() !== "");
 
+  const marketSymbolsQuery = useQuery({
+    queryKey: ["market-symbols", mockMode],
+    queryFn: () => fetchMarketSymbols("all"),
+    staleTime: 5 * 60_000,
+  });
+
   const dedupedSymbols = useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const w of watchlist) {
       const sym = normalizeBinanceSymbol(w.symbol);
-      if (seen.has(sym)) continue;
+      if (!sym || seen.has(sym)) continue;
       seen.add(sym);
       out.push(sym);
     }
-    return out;
-  }, [watchlist]);
+    const extra: string[] = [];
+    for (const m of marketSymbolsQuery.data ?? []) {
+      const sym = normalizeBinanceSymbol(m.symbol);
+      if (!sym || seen.has(sym)) continue;
+      seen.add(sym);
+      extra.push(sym);
+    }
+    extra.sort((a, b) => a.localeCompare(b));
+    return [...out, ...extra];
+  }, [watchlist, marketSymbolsQuery.data]);
 
   const { startTs, endTs } = useMemo(
     () => calcDateRange(range, customStart, customEnd),
@@ -184,7 +235,8 @@ export function RecordsPage() {
   const summaryQuery = useQuery({
     queryKey: ["records-summary"],
     queryFn: fetchRecordsSummary,
-    refetchInterval: 15_000,
+    refetchInterval: mockMode ? false : 15_000,
+    refetchIntervalInBackground: false,
   });
 
   const listQuery = useQuery({
@@ -216,10 +268,12 @@ export function RecordsPage() {
   const summary = summaryQuery.data;
   const total = listQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const prevEquity = summary ? summary.totalEquity - summary.todayPnl : 0;
-  const todayChangePct =
-    summary && prevEquity > 0 ? (summary.todayPnl / prevEquity) * 100 : null;
+  const todayEquityPct =
+    summary && summary.totalEquity > 0
+      ? (summary.todayPnl / summary.totalEquity) * 100
+      : null;
   const totalCost = summary ? summary.totalFees - summary.totalFundingFees : 0;
+  const scrollResetKey = `${apiTab}-${effectiveSymbol ?? ""}-${effectiveSide ?? ""}-${effectiveStrategy ?? ""}-${startTs ?? ""}-${endTs ?? ""}-${effectiveQuery ?? ""}-${page}`;
 
   const closedColumns = useMemo<ColumnDef<ClosedPnlRecord, unknown>[]>(
     () => [
@@ -289,7 +343,7 @@ export function RecordsPage() {
         header: "总手续费",
         meta: { align: "right" },
         cell: ({ row }) => (
-          <span className="num text-muted">{formatUsdt(row.original.fee_total, 2)}</span>
+          <span className="num text-muted">{formatUsdt(row.original.fee_total, 4)}</span>
         ),
       },
       {
@@ -373,7 +427,7 @@ export function RecordsPage() {
         accessorKey: "role",
         header: "角色",
         size: 76,
-        cell: ({ row }) => <span className="text-muted">{row.original.role || "--"}</span>,
+        cell: ({ row }) => <span className="text-muted">{formatTradeRole(row.original.role)}</span>,
       },
       {
         accessorKey: "fee",
@@ -490,7 +544,7 @@ export function RecordsPage() {
       {
         accessorKey: "transfer_type",
         header: "类型",
-        cell: ({ row }) => <Badge>{row.original.transfer_type}</Badge>,
+        cell: ({ row }) => <Badge>{formatTransferType(row.original.transfer_type)}</Badge>,
       },
       {
         accessorKey: "asset",
@@ -518,7 +572,10 @@ export function RecordsPage() {
       {
         accessorKey: "status",
         header: "状态",
-        cell: ({ row }) => <Badge variant="up">{row.original.status}</Badge>,
+        cell: ({ row }) => {
+          const st = formatTransferStatus(row.original.status);
+          return <Badge variant={st.variant}>{st.label}</Badge>;
+        },
       },
       {
         accessorKey: "note",
@@ -529,84 +586,121 @@ export function RecordsPage() {
     []
   );
 
-  const handleExportCsv = () => {
-    const items = listQuery.data?.items ?? [];
-    if (!items.length) {
+  const handleExportCsv = async () => {
+    const currentItems = listQuery.data?.items ?? [];
+    if (!currentItems.length) {
       toast.info("当前无可导出记录");
       return;
     }
-    const stamp = new Date().toISOString().slice(0, 10);
-    if (apiTab === "fills") {
-      const rows = (items as FillRecord[]).map((r) => [
-        formatFullTime(r.ts_ms),
-        r.symbol,
-        r.side,
-        r.price,
-        r.quantity,
-        r.quote_amount,
-        r.role,
-        r.fee,
-        r.fee_asset,
-        formatStrategyName(r.strategy),
-        r.client_order_id,
-      ]);
-      exportToCsv(
-        `fills_${stamp}.csv`,
-        ["时间", "交易对", "方向", "成交价", "数量", "成交额(USDT)", "角色", "手续费", "手续费币种", "策略", "客户单号"],
-        rows
-      );
-    } else if (apiTab === "closed_pnl") {
-      const rows = (items as ClosedPnlRecord[]).map((r) => [
-        formatFullTime(r.close_ts_ms),
-        r.symbol,
-        r.side,
-        formatStrategyName(r.strategy),
-        r.entry_price,
-        r.exit_price,
-        r.quantity,
-        r.hold_sec,
-        r.gross_pnl,
-        r.fee_total,
-        r.net_pnl,
-        r.return_pct,
-        r.close_reason,
-      ]);
-      exportToCsv(
-        `closed_pnl_${stamp}.csv`,
-        ["平仓时间", "交易对", "方向", "策略", "开仓价", "平仓价", "数量", "持仓秒", "毛盈亏", "手续费", "净盈亏", "收益率%", "原因"],
-        rows
-      );
-    } else if (apiTab === "funding") {
-      const rows = (items as FundingFeeRecord[]).map((r) => [
-        formatFullTime(r.ts_ms),
-        r.symbol,
-        r.side,
-        r.notional,
-        r.funding_rate,
-        r.amount,
-      ]);
-      exportToCsv(
-        `funding_${stamp}.csv`,
-        ["结算时间", "交易对", "方向", "名义仓位(USDT)", "资金费率", "金额(USDT)"],
-        rows
-      );
-    } else {
-      const rows = (items as TransferRecord[]).map((r) => [
-        formatFullTime(r.ts_ms),
-        r.transfer_type,
-        r.asset,
-        r.amount,
-        r.balance_after,
-        r.status,
-        r.note,
-      ]);
-      exportToCsv(
-        `transfers_${stamp}.csv`,
-        ["时间", "类型", "资产", "变动金额", "变动后余额", "状态", "备注"],
-        rows
-      );
+
+    setExporting(true);
+    try {
+      let exportItems = currentItems;
+      let truncated = false;
+      if (total > currentItems.length) {
+        const pageCount = Math.min(MAX_EXPORT_PAGES, Math.ceil(total / PAGE_SIZE));
+        truncated = total > pageCount * PAGE_SIZE;
+        const collected: typeof currentItems = [];
+        for (let p = 1; p <= pageCount; p++) {
+          const res = await fetchRecordsList({
+            tab: apiTab,
+            symbol: effectiveSymbol,
+            side: effectiveSide,
+            strategy: effectiveStrategy,
+            startTs,
+            endTs,
+            q: effectiveQuery,
+            page: p,
+            pageSize: PAGE_SIZE,
+          });
+          collected.push(...res.items);
+          if (res.items.length < PAGE_SIZE) break;
+        }
+        exportItems = collected;
+      }
+
+      const stamp = new Date().toISOString().slice(0, 10);
+      if (apiTab === "fills") {
+        const rows = (exportItems as FillRecord[]).map((r) => [
+          formatFullTime(r.ts_ms),
+          r.symbol,
+          formatOrderSide(r.side).label,
+          r.price,
+          r.quantity,
+          r.quote_amount,
+          formatTradeRole(r.role),
+          r.fee,
+          r.fee_asset,
+          formatStrategyName(r.strategy),
+          r.client_order_id,
+        ]);
+        exportToCsv(
+          `fills_${stamp}.csv`,
+          ["时间", "交易对", "方向", "成交价", "数量", "成交额(USDT)", "角色", "手续费", "手续费币种", "策略", "客户单号"],
+          rows
+        );
+      } else if (apiTab === "closed_pnl") {
+        const rows = (exportItems as ClosedPnlRecord[]).map((r) => [
+          formatFullTime(r.close_ts_ms),
+          r.symbol,
+          formatOrderSide(r.side).label,
+          formatStrategyName(r.strategy),
+          r.entry_price,
+          r.exit_price,
+          r.quantity,
+          r.hold_sec,
+          r.gross_pnl,
+          r.fee_total,
+          r.net_pnl,
+          r.return_pct,
+          r.close_reason,
+        ]);
+        exportToCsv(
+          `closed_pnl_${stamp}.csv`,
+          ["平仓时间", "交易对", "方向", "策略", "开仓价", "平仓价", "数量", "持仓秒", "毛盈亏", "手续费", "净盈亏", "收益率%", "原因"],
+          rows
+        );
+      } else if (apiTab === "funding") {
+        const rows = (exportItems as FundingFeeRecord[]).map((r) => [
+          formatFullTime(r.ts_ms),
+          r.symbol,
+          formatOrderSide(r.side).label,
+          r.notional,
+          r.funding_rate,
+          r.amount,
+        ]);
+        exportToCsv(
+          `funding_${stamp}.csv`,
+          ["结算时间", "交易对", "方向", "名义仓位(USDT)", "资金费率", "金额(USDT)"],
+          rows
+        );
+      } else {
+        const rows = (exportItems as TransferRecord[]).map((r) => [
+          formatFullTime(r.ts_ms),
+          formatTransferType(r.transfer_type),
+          r.asset,
+          r.amount,
+          r.balance_after,
+          formatTransferStatus(r.status).label,
+          r.note,
+        ]);
+        exportToCsv(
+          `transfers_${stamp}.csv`,
+          ["时间", "类型", "资产", "变动金额", "变动后余额", "状态", "备注"],
+          rows
+        );
+      }
+
+      if (truncated) {
+        toast.warning(`已导出前 ${exportItems.length} 条记录（共 ${total} 条，建议缩小时间范围分批导出）`);
+      } else {
+        toast.success(`已导出 ${exportItems.length} 条记录（UTF-8 BOM CSV）`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "导出 CSV 失败");
+    } finally {
+      setExporting(false);
     }
-    toast.success(`已导出 ${items.length} 条记录（UTF-8 BOM CSV）`);
   };
 
   const items = listQuery.data?.items ?? [];
@@ -626,7 +720,7 @@ export function RecordsPage() {
         </div>
 
         <div className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-3 py-2.5">
-          <span className="text-[11px] text-muted">今日盈亏</span>
+          <span className="text-[11px] text-muted">今日已实现盈亏</span>
           <span
             className={cn(
               "num mt-1 text-[18px] font-semibold leading-tight",
@@ -636,15 +730,15 @@ export function RecordsPage() {
             {summary ? `${formatSignedUsdt(summary.todayPnl)} USDT` : "--"}
           </span>
           <span className="num mt-1 text-[11px] text-muted">
-            {todayChangePct !== null ? (
+            {todayEquityPct !== null ? (
               <>
-                较昨日{" "}
+                UTC 当日已平仓 · 占净值{" "}
                 <span className={pnlColorClass(summary?.todayPnl)}>
-                  {formatPct(todayChangePct)}
+                  {formatPct(todayEquityPct)}
                 </span>
               </>
             ) : (
-              "当日已实现+浮动"
+              "UTC 当日已平仓净盈亏"
             )}
           </span>
         </div>
@@ -673,9 +767,9 @@ export function RecordsPage() {
             {summary ? `${formatUsdt(totalCost)} USDT` : "--"}
           </span>
           <span className="num mt-1 text-[11px] text-muted">
-            手续费 {summary ? formatUsdt(summary.totalFees, 2) : "--"} · 资金费{" "}
+            手续费 {summary ? `${formatUsdt(summary.totalFees, 2)} USDT` : "--"} · 资金费{" "}
             <span className={pnlColorClass(summary?.totalFundingFees)}>
-              {summary ? formatSignedUsdt(summary.totalFundingFees, 2) : "--"}
+              {summary ? `${formatSignedUsdt(summary.totalFundingFees, 2)} USDT` : "--"}
             </span>
           </span>
         </div>
@@ -778,10 +872,19 @@ export function RecordsPage() {
                 size="sm"
                 prefix={<Search className="h-3.5 w-3.5" />}
                 clearable
-                onClear={() => patchParams({ q: null })}
-                value={keyword}
-                onChange={(e) => patchParams({ q: e.target.value || null })}
-                placeholder={apiTab === "transfers" ? "搜索备注" : "搜索单号 / 原因"}
+                onClear={() => {
+                  setKeywordInput("");
+                  patchParams({ q: null });
+                }}
+                value={keywordInput}
+                onChange={(e) => setKeywordInput(e.target.value)}
+                placeholder={
+                  apiTab === "transfers"
+                    ? "搜索类型 / 备注"
+                    : apiTab === "closed_pnl"
+                      ? "搜索币种 / 平仓原因 / 策略"
+                      : "搜索币种 / 客户单号 / 策略"
+                }
                 className="w-[240px]"
               />
             ) : null}
@@ -827,6 +930,10 @@ export function RecordsPage() {
                             <SelectItem value="OPEN_SHORT">开空</SelectItem>
                             <SelectItem value="CLOSE_LONG">平多</SelectItem>
                             <SelectItem value="CLOSE_SHORT">平空</SelectItem>
+                            <SelectItem value="PARTIAL_LONG">分批平多</SelectItem>
+                            <SelectItem value="PARTIAL_SHORT">分批平空</SelectItem>
+                            <SelectItem value="BUY">买入</SelectItem>
+                            <SelectItem value="SELL">卖出</SelectItem>
                           </>
                         )}
                       </SelectContent>
@@ -863,8 +970,14 @@ export function RecordsPage() {
             ) : null}
           </div>
 
-          <Button variant="secondary" size="sm" onClick={handleExportCsv} className="shrink-0">
-            <Download className="h-3.5 w-3.5" />
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={exporting}
+            onClick={() => void handleExportCsv()}
+            className="shrink-0"
+          >
+            {!exporting ? <Download className="h-3.5 w-3.5" /> : null}
             导出 CSV
           </Button>
         </div>
@@ -897,6 +1010,7 @@ export function RecordsPage() {
                   columns={closedColumns}
                   className="h-full rounded-none border-0"
                   heightClassName=""
+                  resetScrollKey={scrollResetKey}
                   getRowKey={(r) => r.id}
                   emptyText={listQuery.isLoading ? "加载已实现盈亏中…" : "暂无平仓盈亏记录"}
                 />
@@ -907,6 +1021,7 @@ export function RecordsPage() {
                   columns={fillColumns}
                   className="h-full rounded-none border-0"
                   heightClassName=""
+                  resetScrollKey={scrollResetKey}
                   getRowKey={(r) => r.id}
                   emptyText={listQuery.isLoading ? "加载成交明细中…" : "暂无成交记录"}
                 />
@@ -917,6 +1032,7 @@ export function RecordsPage() {
                   columns={fundingColumns}
                   className="h-full rounded-none border-0"
                   heightClassName=""
+                  resetScrollKey={scrollResetKey}
                   getRowKey={(r) => r.id}
                   emptyText={listQuery.isLoading ? "加载资金费率流水中…" : "暂无资金费率结算记录"}
                 />
@@ -927,6 +1043,7 @@ export function RecordsPage() {
                   columns={transferColumns}
                   className="h-full rounded-none border-0"
                   heightClassName=""
+                  resetScrollKey={scrollResetKey}
                   getRowKey={(r) => r.id}
                   emptyText={listQuery.isLoading ? "加载划转记录中…" : "暂无资金划转记录"}
                 />

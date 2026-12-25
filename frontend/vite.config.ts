@@ -26,15 +26,36 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          "react-vendor": ["react", "react-dom", "react-router-dom"],
-          "charts-lwc": ["lightweight-charts"],
-          "charts-echarts": ["echarts"],
-          "table-vendor": [
-            "@tanstack/react-query",
-            "@tanstack/react-table",
-            "@tanstack/react-virtual",
-          ],
+        manualChunks(id) {
+          const norm = id.replace(/\\/g, "/");
+          if (!norm.includes("/node_modules/")) return undefined;
+          if (norm.includes("/echarts/") || norm.includes("/zrender/")) {
+            return "charts-echarts";
+          }
+          if (norm.includes("/lightweight-charts/")) {
+            return "charts-lwc";
+          }
+          if (norm.includes("/react-day-picker/") || norm.includes("/date-fns/")) {
+            return "date-picker";
+          }
+          if (
+            norm.includes("/@radix-ui/") ||
+            norm.includes("/cmdk/") ||
+            norm.includes("/lucide-react/")
+          ) {
+            return "ui-vendor";
+          }
+          if (
+            norm.includes("/react/") ||
+            norm.includes("/react-dom/") ||
+            norm.includes("/react-router/") ||
+            norm.includes("/react-router-dom/") ||
+            norm.includes("/scheduler/") ||
+            norm.includes("/@tanstack/")
+          ) {
+            return "react-vendor";
+          }
+          return undefined;
         },
       },
     },

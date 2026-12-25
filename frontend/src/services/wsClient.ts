@@ -1,5 +1,4 @@
 import { eventBus } from "./eventBus";
-import { MockWsEngine } from "@/api/mock/mockWsEngine";
 import { tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
@@ -7,9 +6,14 @@ import type { TickerData } from "@/types/market";
 import type { TradingSnapshot } from "@/types/trading";
 import type { WsClientMessage, WsServerMessage } from "@/types/ws";
 
+interface MockWsEngineLike {
+  start: () => void;
+  stop: () => void;
+}
+
 class TradingWsClient {
   private ws: WebSocket | null = null;
-  private mockEngine = new MockWsEngine();
+  private mockEngine: MockWsEngineLike | null = null;
   private channelRefs = new Map<string, number>();
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
@@ -21,11 +25,27 @@ class TradingWsClient {
   private pendingSnapshotSync = false;
   private isMock = false;
   private lastMessageTs = 0;
+  private startToken = 0;
+  private visibilityAttached = false;
   private onReconnectCallback: (() => void) | null = null;
 
   // 高频数据内存缓冲，100ms 批量提交 Zustand
   private pendingTickers: Record<string, TickerData> = {};
   private pendingSnapshot: TradingSnapshot | null = null;
+
+  private handleVisibilityChange = (): void => {
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible" &&
+      !this.isMock &&
+      !this.intentionallyClosed &&
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN
+    ) {
+      this.lastMessageTs = Date.now();
+      this.send({ type: "PING", ts: Date.now() });
+    }
+  };
 
   setOnReconnect(cb: () => void): void {
     this.onReconnectCallback = cb;
@@ -35,30 +55,45 @@ class TradingWsClient {
     const sys = useSystemStore.getState();
     this.isMock = sys.mockMode;
     this.intentionallyClosed = false;
+    const token = ++this.startToken;
 
     if (this.isMock) {
       this.stopRealSocket();
+      this.detachVisibilityListener();
       this.clearStaleWatcher();
       this.startFlushLoop();
-      this.mockEngine.start();
+      void import("@/api/mock/mockWsEngine").then(({ MockWsEngine }) => {
+        if (this.startToken !== token || this.intentionallyClosed || !this.isMock) return;
+        if (!this.mockEngine) {
+          this.mockEngine = new MockWsEngine();
+        }
+        this.mockEngine.start();
+      });
       return;
     }
 
-    this.mockEngine.stop();
+    this.mockEngine?.stop();
+    this.attachVisibilityListener();
     this.startFlushLoop();
     this.startStaleWatcher();
     this.connectRealSocket(sys.wsUrl);
   }
 
   stop(): void {
+    this.startToken += 1;
     this.intentionallyClosed = true;
-    this.mockEngine.stop();
+    this.mockEngine?.stop();
     this.stopRealSocket();
     if (this.flushTimer !== null) {
       window.clearInterval(this.flushTimer);
       this.flushTimer = null;
     }
     this.clearStaleWatcher();
+    this.detachVisibilityListener();
+    // 切换模式或停止连接时清空残留缓冲，避免旧行情/快照回写
+    this.pendingTickers = {};
+    this.pendingSnapshot = null;
+    this.lastMessageTs = 0;
   }
 
   reconnectNow(): void {
@@ -98,6 +133,18 @@ class TradingWsClient {
     if (removed.length > 0 && !this.isMock) {
       this.send({ type: "UNSUBSCRIBE", channels: removed });
     }
+  }
+
+  private attachVisibilityListener(): void {
+    if (typeof document === "undefined" || this.visibilityAttached) return;
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    this.visibilityAttached = true;
+  }
+
+  private detachVisibilityListener(): void {
+    if (typeof document === "undefined" || !this.visibilityAttached) return;
+    document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    this.visibilityAttached = false;
   }
 
   private triggerReconnectSync(): void {
@@ -226,7 +273,8 @@ class TradingWsClient {
       if (this.isMock || this.intentionallyClosed) return;
       const market = useMarketStore.getState();
       if (market.wsStatus === "CONNECTED" && this.lastMessageTs > 0) {
-        if (Date.now() - this.lastMessageTs > 3500) {
+        // 放宽至约 3 个心跳周期，避免后台节流或短抖动误锁仓
+        if (Date.now() - this.lastMessageTs > 6500) {
           market.setWsStatus("STALE");
         }
       }
@@ -252,7 +300,8 @@ class TradingWsClient {
   private handleMessage(msg: WsServerMessage): void {
     switch (msg.type) {
       case "PONG": {
-        const rtt = Math.max(0, Date.now() - Number(msg.ts || Date.now()));
+        const hasValidTs = typeof msg.ts === "number" && Number.isFinite(msg.ts) && msg.ts > 0;
+        const rtt = hasValidTs ? Math.max(0, Date.now() - msg.ts) : undefined;
         const market = useMarketStore.getState();
         const prevStatus = market.wsStatus;
         let nextStatus: "CONNECTED" | "STALE" | "DISCONNECTED" = "CONNECTED";
@@ -261,7 +310,7 @@ class TradingWsClient {
         } else if (msg.healthStatus === "DISCONNECTED" || msg.engineAlive === false) {
           nextStatus = "DISCONNECTED";
         }
-        market.setWsStatus(nextStatus, rtt);
+        market.setWsStatus(nextStatus, nextStatus === "DISCONNECTED" ? null : rtt);
         if (market.health && msg.engineAlive !== undefined) {
           market.setHealth({
             ...market.health,

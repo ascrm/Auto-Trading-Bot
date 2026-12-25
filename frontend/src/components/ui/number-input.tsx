@@ -74,6 +74,7 @@ export const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
       onChange,
       onBlur,
       onKeyDown,
+      onPaste,
       ...props
     },
     ref
@@ -134,6 +135,22 @@ export const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
       onBlur?.(e);
     };
 
+    const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+      const raw = e.clipboardData.getData("text");
+      const cleaned = raw.replace(/[,\s]/g, "");
+      if (cleaned !== raw) {
+        const target = e.currentTarget;
+        const start = target.selectionStart ?? strValue.length;
+        const end = target.selectionEnd ?? strValue.length;
+        const candidate = `${strValue.slice(0, start)}${cleaned}${strValue.slice(end)}`;
+        if (candidate === "" || pattern.test(candidate)) {
+          e.preventDefault();
+          emitString(candidate);
+        }
+      }
+      onPaste?.(e);
+    };
+
     return (
       <div
         className={cn(
@@ -171,6 +188,7 @@ export const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
           onChange={handleChange}
           onBlur={handleBlur}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           aria-invalid={isInvalid || undefined}
           className={cn(
             "num min-w-0 flex-1 bg-transparent py-0 text-inherit outline-none placeholder:text-muted/65 disabled:cursor-not-allowed",

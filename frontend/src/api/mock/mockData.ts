@@ -23,9 +23,15 @@ import type {
   RecordsListResponse,
   RecordsSummary,
   SettingsResponse,
+  SettingsUpdateRequest,
   TransferRecord,
 } from "@/types/ledger";
 import type { TradingSnapshot } from "@/types/trading";
+import {
+  DEFAULT_WATCHLIST_GROUP_ID,
+  DEFAULT_WATCHLIST_GROUP_NAME,
+  INTERVAL_MS_MAP,
+} from "@/utils/constants";
 import { toDec } from "@/utils/math";
 
 const BASE_PRICES: Record<string, number> = {
@@ -38,12 +44,10 @@ const BASE_PRICES: Record<string, number> = {
   BNBUSDT: 692,
 };
 
-export const DEFAULT_WATCHLIST_GROUP_ID = "default_futures";
-
 export const MOCK_WATCHLIST_GROUPS: WatchlistGroup[] = [
   {
     id: DEFAULT_WATCHLIST_GROUP_ID,
-    name: "合约",
+    name: DEFAULT_WATCHLIST_GROUP_NAME,
     isDefault: true,
     items: [
       { symbol: "ETHUSDT", market: "futures" },
@@ -176,17 +180,6 @@ export const MOCK_MARKET_SYMBOLS: MarketSymbolItem[] = RAW_MARKET_SEEDS.flatMap(
     return out;
   }
 ).sort((a, b) => (b.quoteVolume24h ?? 0) - (a.quoteVolume24h ?? 0));
-
-export const INTERVAL_MS_MAP: Record<KLineInterval, number> = {
-  "1m": 60_000,
-  "5m": 300_000,
-  "15m": 900_000,
-  "1h": 3_600_000,
-  "4h": 14_400_000,
-  "1d": 86_400_000,
-  "1w": 7 * 86_400_000,
-  "1M": 30 * 86_400_000,
-};
 
 function seededRandom(seed: number): () => number {
   let s = seed % 2147483647;
@@ -586,30 +579,89 @@ export function generateMockBacktestResult(cfg: Partial<BacktestConfig>): Backte
   };
 }
 
-export function createMockBacktestHistory(): BacktestHistoryItem[] {
-  const sample = generateMockBacktestResult({ strategy: "s1_donchian", symbol: "ETHUSDT", timeframe: "1h", initialUsdt: 500 });
-  return [
+let mockBacktestHistoryCache: BacktestHistoryItem[] | null = null;
+const mockBacktestDetailCache = new Map<string, BacktestResult>();
+
+function ensureMockBacktestHistory(): BacktestHistoryItem[] {
+  if (mockBacktestHistoryCache) return mockBacktestHistoryCache;
+  const s1 = generateMockBacktestResult({
+    strategy: "s1_donchian",
+    symbol: "ETHUSDT",
+    market: "futures",
+    timeframe: "1h",
+    initialUsdt: 500,
+  });
+  const s1Run: BacktestResult = { ...s1, runId: "mock_hist_1", jobId: "mock_hist_1" };
+
+  const s2 = generateMockBacktestResult({
+    strategy: "s2_oi_funding",
+    symbol: "ANTUSDT",
+    market: "futures",
+    timeframe: "15m",
+    days: 7,
+    initialUsdt: 500,
+    enable2a: true,
+    enable2b: true,
+  });
+  const s2Run: BacktestResult = {
+    ...s2,
+    runId: "mock_hist_2",
+    jobId: "mock_hist_2",
+    metrics: { ...s2.metrics, totalReturnPct: 11.42, maxDrawdownPct: 4.85, tradeCount: 16 },
+  };
+
+  mockBacktestDetailCache.set(s1Run.runId, s1Run);
+  mockBacktestDetailCache.set(s2Run.runId, s2Run);
+  mockBacktestHistoryCache = [
     {
-      runId: "mock_hist_1",
+      runId: s1Run.runId,
       strategy: "s1_donchian",
       symbol: "ETHUSDT",
       market: "futures",
       timeframe: "1h",
-      config: sample.config,
-      metrics: sample.metrics,
+      config: s1Run.config,
+      metrics: s1Run.metrics,
       createdAtTs: Date.now() - 3600_000,
     },
     {
-      runId: "mock_hist_2",
+      runId: s2Run.runId,
       strategy: "s2_oi_funding",
       symbol: "ANTUSDT",
       market: "futures",
       timeframe: "15m",
-      config: { strategy: "s2_oi_funding", symbol: "ANTUSDT", days: 7, initialUsdt: 500 },
-      metrics: { ...sample.metrics, totalReturnPct: 11.42, maxDrawdownPct: 4.85, tradeCount: 16 },
+      config: s2Run.config,
+      metrics: s2Run.metrics,
       createdAtTs: Date.now() - 7200_000,
     },
   ];
+  return mockBacktestHistoryCache;
+}
+
+export function getMockBacktestHistory(): BacktestHistoryItem[] {
+  return [...ensureMockBacktestHistory()];
+}
+
+export function saveMockBacktestResult(res: BacktestResult): void {
+  const history = ensureMockBacktestHistory();
+  mockBacktestDetailCache.set(res.runId, res);
+  const item: BacktestHistoryItem = {
+    runId: res.runId,
+    strategy: String(res.config.strategy ?? "s1_donchian"),
+    symbol: String(res.config.symbol ?? "ETHUSDT"),
+    market: res.config.market === "spot" ? "spot" : "futures",
+    timeframe: (res.config.timeframe ?? "1h") as KLineInterval,
+    config: res.config,
+    metrics: res.metrics,
+    createdAtTs: res.createdAtTs,
+  };
+  mockBacktestHistoryCache = [item, ...history.filter((h) => h.runId !== res.runId)];
+}
+
+export function getMockBacktestDetail(runId: string): BacktestResult {
+  ensureMockBacktestHistory();
+  const cached = mockBacktestDetailCache.get(runId);
+  if (cached) return cached;
+  return generateMockBacktestResult({ symbol: runId.includes("2") ? "ANTUSDT" : "ETHUSDT" });
 }
 
 // 5,000+ 行缓存账本数据，供虚拟滚动大表格压测
@@ -765,9 +817,57 @@ export function getMockRecordsList(params: {
     if (params.startTs !== undefined && rowTs < params.startTs) return false;
     if (params.endTs !== undefined && rowTs > params.endTs) return false;
     if ("symbol" in row && sym && row.symbol !== sym) return false;
-    if ("side" in row && side && !row.side.toUpperCase().includes(side)) return false;
+    if (side && "side" in row) {
+      const rowSide = row.side.toUpperCase();
+      if (params.tab === "fills") {
+        if (side === "LONG") {
+          if (!["LONG", "OPEN_LONG", "BUY"].includes(rowSide)) return false;
+        } else if (side === "SHORT") {
+          if (!["SHORT", "OPEN_SHORT", "SELL"].includes(rowSide)) return false;
+        } else if (side === "BUY") {
+          if (!["BUY", "OPEN_LONG"].includes(rowSide)) return false;
+        } else if (side === "SELL") {
+          if (!["SELL", "OPEN_SHORT"].includes(rowSide)) return false;
+        } else if (rowSide !== side) {
+          return false;
+        }
+      } else if (rowSide !== side) {
+        return false;
+      }
+    }
     if ("strategy" in row && strat && row.strategy !== strat) return false;
-    if (q && !JSON.stringify(row).toLowerCase().includes(q)) return false;
+    if (q) {
+      if (params.tab === "fills") {
+        const r = row as FillRecord;
+        if (
+          !r.symbol.toLowerCase().includes(q) &&
+          !r.client_order_id.toLowerCase().includes(q) &&
+          !r.strategy.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      } else if (params.tab === "closed_pnl") {
+        const r = row as ClosedPnlRecord;
+        if (
+          !r.symbol.toLowerCase().includes(q) &&
+          !r.close_reason.toLowerCase().includes(q) &&
+          !r.strategy.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      } else if (params.tab === "funding") {
+        const r = row as FundingFeeRecord;
+        if (!r.symbol.toLowerCase().includes(q)) return false;
+      } else {
+        const r = row as TransferRecord;
+        if (
+          !r.transfer_type.toLowerCase().includes(q) &&
+          !r.note.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      }
+    }
     return true;
   });
 
@@ -779,6 +879,61 @@ export function getMockRecordsList(params: {
     pageSize,
     items: filtered.slice(start, start + pageSize),
   };
+}
+
+let mockSettingsCache: SettingsResponse | null = null;
+
+function maskMockSecret(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  if (s.length <= 7) return "****";
+  return `${s.slice(0, 3)}****${s.slice(-4)}`;
+}
+
+export function getMockSettings(): SettingsResponse {
+  if (!mockSettingsCache) {
+    mockSettingsCache = createMockSettings();
+  }
+  return {
+    ...mockSettingsCache,
+    config: {
+      ...mockSettingsCache.config,
+      s1_pool: [...(mockSettingsCache.config.s1_pool ?? [])],
+    },
+  };
+}
+
+export function updateMockSettings(req: SettingsUpdateRequest): SettingsResponse {
+  const cur = getMockSettings();
+  mockSettingsCache = {
+    ...cur,
+    mode: req.mode ?? cur.mode,
+    proxy: req.proxy !== undefined ? req.proxy : cur.proxy,
+    apiKeyMasked:
+      req.apiKey && !req.apiKey.includes("****") ? maskMockSecret(req.apiKey) : cur.apiKeyMasked,
+    apiSecretMasked:
+      req.apiSecret && !req.apiSecret.includes("****")
+        ? maskMockSecret(req.apiSecret)
+        : cur.apiSecretMasked,
+    testnetApiKeyMasked:
+      req.testnetApiKey && !req.testnetApiKey.includes("****")
+        ? maskMockSecret(req.testnetApiKey)
+        : cur.testnetApiKeyMasked,
+    testnetApiSecretMasked:
+      req.testnetApiSecret && !req.testnetApiSecret.includes("****")
+        ? maskMockSecret(req.testnetApiSecret)
+        : cur.testnetApiSecretMasked,
+    notifyWebhookUrlMasked:
+      req.notifyWebhookUrl && !req.notifyWebhookUrl.includes("****")
+        ? maskMockSecret(req.notifyWebhookUrl)
+        : cur.notifyWebhookUrlMasked,
+    config: {
+      ...cur.config,
+      ...(req.config ?? {}),
+      mode: req.mode ?? req.config?.mode ?? cur.config.mode,
+    },
+  };
+  return getMockSettings();
 }
 
 export function createMockSettings(): SettingsResponse {

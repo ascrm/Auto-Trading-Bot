@@ -23,6 +23,7 @@ export interface VirtualDataTableProps<TData> {
   emptyText?: string;
   selectedRowKey?: string | number | null;
   resetSortKey?: string | number;
+  resetScrollKey?: string | number;
   getRowKey?: (row: TData, index: number) => string | number;
   onRowClick?: (row: TData, index: number) => void;
   className?: string;
@@ -36,6 +37,7 @@ export function VirtualDataTable<TData>({
   emptyText = "暂无数据",
   selectedRowKey = null,
   resetSortKey,
+  resetScrollKey,
   getRowKey,
   onRowClick,
   className,
@@ -48,6 +50,12 @@ export function VirtualDataTable<TData>({
       setSorting([]);
     }
   }, [resetSortKey]);
+
+  useEffect(() => {
+    if (resetScrollKey !== undefined && scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [resetScrollKey]);
 
   const table = useReactTable({
     data,
@@ -94,7 +102,7 @@ export function VirtualDataTable<TData>({
         className={cn("min-h-0 w-full flex-1 overflow-auto", heightClassName)}
       >
         <table className="w-full min-w-max border-collapse text-left text-[13px]">
-          <thead className="sticky top-0 z-10 bg-elevated text-xs text-muted shadow-[0_1px_0_0_#242B35]">
+          <thead className="sticky top-0 z-10 bg-elevated text-xs text-muted shadow-[0_1px_0_0_var(--border-base)]">
             {headerGroups.map((headerGroup) => (
               <tr key={headerGroup.id}>
                 {headerGroup.headers.map((header) => {
@@ -105,7 +113,7 @@ export function VirtualDataTable<TData>({
                     <th
                       key={header.id}
                       style={{
-                        width: header.getSize() !== 150 ? header.getSize() : undefined,
+                        width: header.column.columnDef.size !== undefined ? header.getSize() : undefined,
                       }}
                       className={cn(
                         "select-none whitespace-nowrap px-3 py-2.5 font-medium",

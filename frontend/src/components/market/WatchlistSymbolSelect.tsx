@@ -104,7 +104,7 @@ export function WatchlistSymbolSelect({
           )}
         >
           <span className="flex items-center gap-1.5 min-w-0">
-            <Star className="h-3.5 w-3.5 shrink-0 fill-[#F0B90B] text-[#F0B90B]" />
+            <Star className="h-3.5 w-3.5 shrink-0 fill-warn text-warn" />
             <span className="font-mono font-medium text-ink truncate">
               {selectedExists ? normValue : "请选择自选币种"}
             </span>
@@ -113,7 +113,7 @@ export function WatchlistSymbolSelect({
                 className={cn(
                   "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium",
                   market === "futures"
-                    ? "bg-accent/15 text-[#7fa4ff]"
+                    ? "bg-accent/15 text-accent-soft"
                     : "bg-elevated text-muted"
                 )}
               >
@@ -207,7 +207,7 @@ export function WatchlistSymbolSelect({
                         className={cn(
                           "shrink-0 rounded px-1 py-0 text-[10px]",
                           ref.market === "futures"
-                            ? "bg-accent/15 text-[#7fa4ff]"
+                            ? "bg-accent/15 text-accent-soft"
                             : "bg-elevated text-muted"
                         )}
                       >

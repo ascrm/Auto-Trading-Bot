@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
   CandlestickSeries,
   ColorType,
@@ -19,6 +19,13 @@ import {
 import { eventBus } from "@/services/eventBus";
 import type { KLineBar, KLineInterval, MarketType, SignalMarker } from "@/types/market";
 import {
+  formatChartCrosshairTime,
+  formatChartTickMark,
+  getChartTheme,
+  type ChartTheme,
+} from "@/utils/chartTheme";
+import { formatPrice, formatVolume } from "@/utils/format";
+import {
   calcBollingerBands,
   calcDonchian,
   calcEMA,
@@ -26,7 +33,6 @@ import {
   calcSMA,
   toUtcSec,
 } from "@/utils/indicators";
-import { formatPrice, formatVolume } from "@/utils/format";
 
 export interface ChartPriceLine {
   price: number;
@@ -52,6 +58,24 @@ export interface KLineChartHandle {
   focusRange: (fromTsMs: number, toTsMs: number, intervalMs?: number) => void;
 }
 
+interface OverlaySeriesMap {
+  ma7?: ISeriesApi<"Line">;
+  ma25?: ISeriesApi<"Line">;
+  ma99?: ISeriesApi<"Line">;
+  ema200?: ISeriesApi<"Line">;
+  bbUpper?: ISeriesApi<"Line">;
+  bbMiddle?: ISeriesApi<"Line">;
+  bbLower?: ISeriesApi<"Line">;
+  dcHigh?: ISeriesApi<"Line">;
+  dcLow?: ISeriesApi<"Line">;
+}
+
+interface MacdSeriesGroup {
+  hist: ISeriesApi<"Histogram">;
+  dif: ISeriesApi<"Line">;
+  dea: ISeriesApi<"Line">;
+}
+
 interface KLineChartProps {
   symbol: string;
   market?: MarketType;
@@ -62,6 +86,29 @@ interface KLineChartProps {
   markers?: SignalMarker[];
   live?: boolean;
   onChartReady?: (handle: KLineChartHandle | null) => void;
+}
+
+function formatMarkerText(side: string): string {
+  switch (side.toUpperCase()) {
+    case "OPEN_LONG":
+      return "开多";
+    case "OPEN_SHORT":
+      return "开空";
+    case "CLOSE_LONG":
+      return "平多";
+    case "CLOSE_SHORT":
+      return "平空";
+    case "PARTIAL_LONG":
+      return "分批平多";
+    case "PARTIAL_SHORT":
+      return "分批平空";
+    case "BUY":
+      return "买入";
+    case "SELL":
+      return "卖出";
+    default:
+      return side;
+  }
 }
 
 export function KLineChart({
@@ -76,83 +123,115 @@ export function KLineChart({
   onChartReady,
 }: KLineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const legendRef = useRef<HTMLDivElement | null>(null);
+  const legendSymbolRef = useRef<HTMLSpanElement | null>(null);
+  const legendOhlcRef = useRef<HTMLSpanElement | null>(null);
+  const legendVolRef = useRef<HTMLSpanElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const markerApiRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
-  const indicatorSeriesRef = useRef<Array<ISeriesApi<"Line"> | ISeriesApi<"Histogram">>>([]);
-  const macdSeriesRef = useRef<Array<ISeriesApi<"Line"> | ISeriesApi<"Histogram">>>([]);
+  const overlaySeriesRef = useRef<OverlaySeriesMap>({});
+  const macdSeriesRef = useRef<MacdSeriesGroup | null>(null);
   const activePriceLinesRef = useRef<IPriceLine[]>([]);
+  const barsRef = useRef<KLineBar[]>([]);
   const barsBySecRef = useRef<Map<number, KLineBar>>(new Map());
   const latestBarRef = useRef<KLineBar | null>(null);
   const latestBarSecRef = useRef<number>(0);
   const symbolRef = useRef<string>(symbol);
   const intervalRef = useRef<KLineInterval>(interval);
+  const indicatorsRef = useRef<KLineIndicatorsState>(indicators);
+  const onChartReadyRef = useRef(onChartReady);
+  const themeRef = useRef<ChartTheme>(getChartTheme());
   const lastFitTargetRef = useRef<string>("");
 
   symbolRef.current = symbol;
   intervalRef.current = interval;
+  indicatorsRef.current = indicators;
+  onChartReadyRef.current = onChartReady;
 
-  const renderLegend = (bar: KLineBar | null) => {
-    const node = legendRef.current;
-    if (!node) return;
+  const renderLegend = useCallback((bar: KLineBar | null) => {
+    const symNode = legendSymbolRef.current;
+    const ohlcNode = legendOhlcRef.current;
+    const volNode = legendVolRef.current;
+    if (!symNode || !ohlcNode || !volNode) return;
     const symLabel = symbolRef.current.replace("/", "").toUpperCase();
     const ivLabel = intervalRef.current;
+    symNode.textContent = `${symLabel} · ${ivLabel}`;
     if (!bar) {
-      node.textContent = `${symLabel} · ${ivLabel}  O --  H --  L --  C --  V --`;
+      ohlcNode.textContent = "O --  H --  L --  C --";
+      ohlcNode.style.color = themeRef.current.textSecondary;
+      volNode.textContent = "V --";
       return;
     }
-    node.textContent = `${symLabel} · ${ivLabel}  O ${formatPrice(bar.open)}  H ${formatPrice(bar.high)}  L ${formatPrice(bar.low)}  C ${formatPrice(bar.close)}  V ${formatVolume(bar.volume)}`;
-  };
+    ohlcNode.textContent = `O ${formatPrice(bar.open)}  H ${formatPrice(bar.high)}  L ${formatPrice(bar.low)}  C ${formatPrice(bar.close)}`;
+    ohlcNode.style.color = bar.close >= bar.open ? themeRef.current.up : themeRef.current.down;
+    volNode.textContent = `V ${formatVolume(bar.volume)}`;
+  }, []);
 
-  // 初始化图表实例与 ResizeObserver，卸载时彻底销毁防内存泄漏
+  // 初始化图表实例与卸载销毁
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    const theme = getChartTheme();
+    themeRef.current = theme;
 
     const chart = createChart(el, {
       autoSize: true,
       layout: {
-        background: { type: ColorType.Solid, color: "#0B0E11" },
-        textColor: "#848E9C",
+        background: { type: ColorType.Solid, color: theme.bgCanvas },
+        textColor: theme.textSecondary,
         fontSize: 12,
-        fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Consolas", monospace',
+        fontFamily: theme.fontMono,
         panes: {
           enableResize: true,
-          separatorColor: "#242B35",
+          separatorColor: theme.borderBase,
           separatorHoverColor: "rgba(41, 98, 255, 0.35)",
         },
       },
+      localization: {
+        locale: "zh-CN",
+        timeFormatter: formatChartCrosshairTime,
+      },
       grid: {
-        vertLines: { color: "#1A2029" },
-        horzLines: { color: "#1A2029" },
+        vertLines: { color: theme.borderSubtle },
+        horzLines: { color: theme.borderSubtle },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
-        vertLine: { color: "#3A4556", width: 1, style: LineStyle.Dashed, labelBackgroundColor: "#242B35" },
-        horzLine: { color: "#3A4556", width: 1, style: LineStyle.Dashed, labelBackgroundColor: "#242B35" },
+        vertLine: {
+          color: theme.borderStrong,
+          width: 1,
+          style: LineStyle.Dashed,
+          labelBackgroundColor: theme.bgElevated,
+        },
+        horzLine: {
+          color: theme.borderStrong,
+          width: 1,
+          style: LineStyle.Dashed,
+          labelBackgroundColor: theme.bgElevated,
+        },
       },
       rightPriceScale: {
-        borderColor: "#242B35",
+        borderColor: theme.borderBase,
         scaleMargins: { top: 0.08, bottom: 0.22 },
       },
       timeScale: {
-        borderColor: "#242B35",
+        borderColor: theme.borderBase,
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: formatChartTickMark,
       },
       width: el.clientWidth || 600,
       height: el.clientHeight || 360,
     });
 
     const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: "#0ECB81",
-      downColor: "#F6465D",
-      borderUpColor: "#0ECB81",
-      borderDownColor: "#F6465D",
-      wickUpColor: "#0ECB81",
-      wickDownColor: "#F6465D",
+      upColor: theme.up,
+      downColor: theme.down,
+      borderUpColor: theme.up,
+      borderDownColor: theme.down,
+      wickUpColor: theme.up,
+      wickDownColor: theme.down,
     });
 
     const volSeries = chart.addSeries(HistogramSeries, {
@@ -176,14 +255,22 @@ export function KLineChart({
       chart,
       candleSeries,
       focusRange: (fromTsMs: number, toTsMs: number, intervalMs?: number) => {
+        const currentBars = barsRef.current;
+        if (currentBars.length < 2) return;
+        const firstSec = toUtcSec(currentBars[0].ts);
+        const lastSec = toUtcSec(currentBars[currentBars.length - 1].ts);
         const pad = Math.max((intervalMs ?? 3_600_000) * 18, (toTsMs - fromTsMs) * 2);
-        chart.timeScale().setVisibleRange({
-          from: toUtcSec(fromTsMs - pad),
-          to: toUtcSec(toTsMs + pad),
-        });
+        const from = Math.max(firstSec, toUtcSec(fromTsMs - pad)) as UTCTimestamp;
+        const to = Math.min(lastSec, toUtcSec(toTsMs + pad)) as UTCTimestamp;
+        if (from >= to) return;
+        try {
+          chart.timeScale().setVisibleRange({ from, to });
+        } catch {
+          // 忽略瞬态时间轴边界异常
+        }
       },
     };
-    onChartReady?.(handle);
+    onChartReadyRef.current?.(handle);
 
     chart.subscribeCrosshairMove((param) => {
       if (!param.time) {
@@ -202,9 +289,9 @@ export function KLineChart({
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      onChartReady?.(null);
-      indicatorSeriesRef.current = [];
-      macdSeriesRef.current = [];
+      onChartReadyRef.current?.(null);
+      overlaySeriesRef.current = {};
+      macdSeriesRef.current = null;
       activePriceLinesRef.current = [];
       markerApiRef.current = null;
       candleSeriesRef.current = null;
@@ -212,17 +299,16 @@ export function KLineChart({
       chartRef.current = null;
       chart.remove();
     };
-    // 仅在挂载/卸载时重建图表实例，其余数据通过 series API 增量刷新
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [renderLegend]);
 
-  // 渲染完整历史 K 线与叠加指标
+  // 1) K 线与成交量主体数据
   useEffect(() => {
     const chart = chartRef.current;
     const candleSeries = candleSeriesRef.current;
     const volSeries = volSeriesRef.current;
     if (!chart || !candleSeries || !volSeries) return;
 
+    barsRef.current = bars.slice();
     const nextMap = new Map<number, KLineBar>();
     const candleData = bars.map((b) => {
       const t = toUtcSec(b.ts);
@@ -241,44 +327,55 @@ export function KLineChart({
     latestBarSecRef.current = tail ? toUtcSec(tail.ts) : 0;
     renderLegend(latestBarRef.current);
     candleSeries.setData(candleData);
+    volSeries.setData(
+      bars.map((b) => ({
+        time: toUtcSec(b.ts),
+        value: b.volume,
+        color: b.close >= b.open ? "rgba(14, 203, 129, 0.32)" : "rgba(246, 70, 93, 0.32)",
+      }))
+    );
 
-    if (indicators.volume) {
-      volSeries.setData(
-        bars.map((b) => ({
-          time: toUtcSec(b.ts),
-          value: b.volume,
-          color: b.close >= b.open ? "rgba(14, 203, 129, 0.32)" : "rgba(246, 70, 93, 0.32)",
-        }))
-      );
-      volSeries.applyOptions({ visible: true });
-      chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.08, bottom: 0.22 } });
-    } else {
-      volSeries.applyOptions({ visible: false });
-      chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.08, bottom: 0.08 } });
+    const fitKey = `${market ?? "any"}:${symbol.replace("/", "").toUpperCase()}:${interval}`;
+    if (bars.length > 0 && lastFitTargetRef.current !== fitKey) {
+      lastFitTargetRef.current = fitKey;
+      chart.timeScale().fitContent();
     }
+  }, [bars, symbol, market, interval, renderLegend]);
 
-    // 清理旧主图叠加指标序列
-    for (const old of indicatorSeriesRef.current) {
+  // 2) 成交量显隐切换（不重建 K 线与副图）
+  useEffect(() => {
+    const chart = chartRef.current;
+    const volSeries = volSeriesRef.current;
+    if (!chart || !volSeries) return;
+    volSeries.applyOptions({ visible: indicators.volume });
+    chart.priceScale("right").applyOptions({
+      scaleMargins: { top: 0.08, bottom: indicators.volume ? 0.22 : 0.08 },
+    });
+  }, [indicators.volume]);
+
+  // 3) 主图叠加指标序列（独立生命周期，避免重置 MACD 副图高度）
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const theme = themeRef.current;
+
+    for (const old of Object.values(overlaySeriesRef.current)) {
+      if (!old) continue;
       try {
         chart.removeSeries(old);
       } catch {
         // 忽略已移除序列
       }
     }
-    indicatorSeriesRef.current = [];
+    const nextOverlays: OverlaySeriesMap = {};
 
-    // 清理旧副图 MACD 序列
-    for (const old of macdSeriesRef.current) {
-      try {
-        chart.removeSeries(old);
-      } catch {
-        // 忽略已移除序列
-      }
-    }
-    macdSeriesRef.current = [];
-
-    const addLine = (data: Array<{ time: UTCTimestamp; value: number }>, color: string, lineWidth: 1 | 2 = 1, style: LineStyle = LineStyle.Solid) => {
-      if (!data.length) return;
+    const addLine = (
+      data: Array<{ time: UTCTimestamp; value: number }>,
+      color: string,
+      lineWidth: 1 | 2 = 1,
+      style: LineStyle = LineStyle.Solid
+    ): ISeriesApi<"Line"> | undefined => {
+      if (!data.length) return undefined;
       const s = chart.addSeries(LineSeries, {
         color,
         lineWidth,
@@ -288,70 +385,89 @@ export function KLineChart({
         crosshairMarkerVisible: false,
       });
       s.setData(data);
-      indicatorSeriesRef.current.push(s);
+      return s;
     };
 
     if (indicators.ma) {
-      addLine(calcSMA(bars, 7), "#F0B90B", 1);
-      addLine(calcSMA(bars, 25), "#A855F7", 1);
-      addLine(calcSMA(bars, 99), "#2962FF", 1);
+      nextOverlays.ma7 = addLine(calcSMA(bars, 7), theme.warn, 1);
+      nextOverlays.ma25 = addLine(calcSMA(bars, 25), "#a855f7", 1);
+      nextOverlays.ma99 = addLine(calcSMA(bars, 99), theme.accent, 1);
     }
     if (indicators.ema200) {
-      addLine(calcEMA(bars, 200), "#F0B90B", 2);
+      nextOverlays.ema200 = addLine(calcEMA(bars, 200), theme.warn, 2);
     }
     if (indicators.boll) {
       const bb = calcBollingerBands(bars, 20, 2);
-      addLine(bb.upper, "#3B82F6", 1, LineStyle.Dashed);
-      addLine(bb.middle, "#848E9C", 1);
-      addLine(bb.lower, "#3B82F6", 1, LineStyle.Dashed);
+      nextOverlays.bbUpper = addLine(bb.upper, theme.accentSoft, 1, LineStyle.Dashed);
+      nextOverlays.bbMiddle = addLine(bb.middle, theme.textSecondary, 1);
+      nextOverlays.bbLower = addLine(bb.lower, theme.accentSoft, 1, LineStyle.Dashed);
     }
     if (indicators.dc20) {
       const dc = calcDonchian(bars, 20);
-      addLine(dc.high, "#0ECB81", 1, LineStyle.Dotted);
-      addLine(dc.low, "#F6465D", 1, LineStyle.Dotted);
+      nextOverlays.dcHigh = addLine(dc.high, theme.up, 1, LineStyle.Dotted);
+      nextOverlays.dcLow = addLine(dc.low, theme.down, 1, LineStyle.Dotted);
     }
+    overlaySeriesRef.current = nextOverlays;
+  }, [bars, indicators.ma, indicators.ema200, indicators.boll, indicators.dc20]);
 
-    // MACD 使用 Lightweight Charts v5 独立副图 Pane，杜绝与成交量柱挤压
+  // 4) MACD 独立副图 Pane（数据更新时复用现有序列，保留用户拖拽后的高度）
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const theme = themeRef.current;
+
     if (indicators.macd) {
       const macd = calcMACD(bars);
-      const histS = chart.addSeries(
-        HistogramSeries,
-        { priceLineVisible: false, lastValueVisible: false },
-        1
-      );
-      histS.setData(macd.hist);
-      const difS = chart.addSeries(
-        LineSeries,
-        { color: "#F0B90B", lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
-        1
-      );
-      difS.setData(macd.dif);
-      const deaS = chart.addSeries(
-        LineSeries,
-        { color: "#2962FF", lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
-        1
-      );
-      deaS.setData(macd.dea);
-      macdSeriesRef.current.push(histS, difS, deaS);
-      const panes = chart.panes();
-      panes[0]?.setStretchFactor(0.74);
-      panes[1]?.setStretchFactor(0.26);
-    } else if (chart.panes().length > 1) {
+      if (macdSeriesRef.current) {
+        macdSeriesRef.current.hist.setData(macd.hist);
+        macdSeriesRef.current.dif.setData(macd.dif);
+        macdSeriesRef.current.dea.setData(macd.dea);
+      } else {
+        const histS = chart.addSeries(
+          HistogramSeries,
+          { priceLineVisible: false, lastValueVisible: false },
+          1
+        );
+        histS.setData(macd.hist);
+        const difS = chart.addSeries(
+          LineSeries,
+          { color: theme.warn, lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+          1
+        );
+        difS.setData(macd.dif);
+        const deaS = chart.addSeries(
+          LineSeries,
+          { color: theme.accent, lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+          1
+        );
+        deaS.setData(macd.dea);
+        macdSeriesRef.current = { hist: histS, dif: difS, dea: deaS };
+        const panes = chart.panes();
+        panes[0]?.setStretchFactor(0.74);
+        panes[1]?.setStretchFactor(0.26);
+      }
+      return;
+    }
+
+    if (macdSeriesRef.current) {
+      const { hist, dif, dea } = macdSeriesRef.current;
+      macdSeriesRef.current = null;
+      for (const s of [hist, dif, dea]) {
+        try {
+          chart.removeSeries(s);
+        } catch {
+          // 忽略已移除序列
+        }
+      }
+    }
+    if (chart.panes().length > 1) {
       try {
         chart.removePane(1);
       } catch {
         // 忽略空副图清理异常
       }
     }
-
-    // 仅在切换标的/周期或首次加载数据时重置缩放，开关指标保留当前视角
-    const fitKey = `${market ?? "any"}:${symbol.replace("/", "").toUpperCase()}:${interval}`;
-    if (bars.length > 0 && lastFitTargetRef.current !== fitKey) {
-      lastFitTargetRef.current = fitKey;
-      chart.timeScale().fitContent();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bars, symbol, market, interval, indicators.ma, indicators.ema200, indicators.boll, indicators.dc20, indicators.volume, indicators.macd]);
+  }, [bars, indicators.macd]);
 
   // 买卖信号打标
   useEffect(() => {
@@ -361,28 +477,23 @@ export function KLineChart({
       api.setMarkers([]);
       return;
     }
+    const theme = themeRef.current;
     const formatted: Array<SeriesMarker<Time>> = markers
       .slice()
       .sort((a, b) => a.ts - b.ts)
       .map((m) => {
+        const upperSide = m.side.toUpperCase();
         const isBull =
-          m.side === "OPEN_LONG" || m.side === "CLOSE_SHORT" || m.side === "PARTIAL_SHORT" || m.side === "BUY";
-        const text =
-          m.side === "OPEN_LONG"
-            ? "开多"
-            : m.side === "OPEN_SHORT"
-              ? "开空"
-              : m.side.startsWith("PARTIAL_")
-                ? "分批"
-                : m.side.startsWith("CLOSE_")
-                  ? "平仓"
-                  : m.side;
+          upperSide === "OPEN_LONG" ||
+          upperSide === "CLOSE_SHORT" ||
+          upperSide === "PARTIAL_SHORT" ||
+          upperSide === "BUY";
         return {
           time: toUtcSec(m.ts),
           position: isBull ? "belowBar" : "aboveBar",
-          color: isBull ? "#0ECB81" : "#F6465D",
+          color: isBull ? theme.up : theme.down,
           shape: isBull ? "arrowUp" : "arrowDown",
-          text,
+          text: formatMarkerText(m.side),
         };
       });
     api.setMarkers(formatted);
@@ -418,7 +529,7 @@ export function KLineChart({
     }
   }, [priceLines, indicators.showPriceLines]);
 
-  // 高频实时 Tick 经 eventBus 直通 series.update()，完全绕过 React 重渲染
+  // 高频实时 Tick 经 eventBus 直通 series.update()，同步刷新启用指标尾点
   useEffect(() => {
     if (!live) return;
     const normSym = symbol.replace("/", "").toUpperCase();
@@ -430,10 +541,20 @@ export function KLineChart({
       if (!candleSeries) return;
       const t = toUtcSec(evt.bar.ts);
       if (latestBarSecRef.current > 0 && t < latestBarSecRef.current) return;
+
+      const workingBars = barsRef.current;
+      const lastExisting = workingBars[workingBars.length - 1];
+      if (lastExisting && toUtcSec(lastExisting.ts) === t) {
+        workingBars[workingBars.length - 1] = evt.bar;
+      } else {
+        workingBars.push(evt.bar);
+      }
+
       barsBySecRef.current.set(t, evt.bar);
       latestBarRef.current = evt.bar;
       latestBarSecRef.current = t;
       renderLegend(evt.bar);
+
       try {
         candleSeries.update({
           time: t,
@@ -442,26 +563,63 @@ export function KLineChart({
           low: evt.bar.low,
           close: evt.bar.close,
         });
-        if (volSeries && indicators.volume) {
+        if (volSeries && indicatorsRef.current.volume) {
           volSeries.update({
             time: t,
             value: evt.bar.volume,
             color: evt.bar.close >= evt.bar.open ? "rgba(14, 203, 129, 0.32)" : "rgba(246, 70, 93, 0.32)",
           });
         }
+
+        const overlays = overlaySeriesRef.current;
+        if (overlays.ma7) {
+          const d = calcSMA(workingBars, 7);
+          if (d.length > 0) overlays.ma7.update(d[d.length - 1]);
+        }
+        if (overlays.ma25) {
+          const d = calcSMA(workingBars, 25);
+          if (d.length > 0) overlays.ma25.update(d[d.length - 1]);
+        }
+        if (overlays.ma99) {
+          const d = calcSMA(workingBars, 99);
+          if (d.length > 0) overlays.ma99.update(d[d.length - 1]);
+        }
+        if (overlays.ema200) {
+          const d = calcEMA(workingBars, 200);
+          if (d.length > 0) overlays.ema200.update(d[d.length - 1]);
+        }
+        if (overlays.bbUpper || overlays.bbMiddle || overlays.bbLower) {
+          const bb = calcBollingerBands(workingBars, 20, 2);
+          if (overlays.bbUpper && bb.upper.length > 0) overlays.bbUpper.update(bb.upper[bb.upper.length - 1]);
+          if (overlays.bbMiddle && bb.middle.length > 0) overlays.bbMiddle.update(bb.middle[bb.middle.length - 1]);
+          if (overlays.bbLower && bb.lower.length > 0) overlays.bbLower.update(bb.lower[bb.lower.length - 1]);
+        }
+        if (overlays.dcHigh || overlays.dcLow) {
+          const dc = calcDonchian(workingBars, 20);
+          if (overlays.dcHigh && dc.high.length > 0) overlays.dcHigh.update(dc.high[dc.high.length - 1]);
+          if (overlays.dcLow && dc.low.length > 0) overlays.dcLow.update(dc.low[dc.low.length - 1]);
+        }
+
+        const macdGroup = macdSeriesRef.current;
+        if (macdGroup && indicatorsRef.current.macd) {
+          const macd = calcMACD(workingBars);
+          if (macd.hist.length > 0) macdGroup.hist.update(macd.hist[macd.hist.length - 1]);
+          if (macd.dif.length > 0) macdGroup.dif.update(macd.dif[macd.dif.length - 1]);
+          if (macd.dea.length > 0) macdGroup.dea.update(macd.dea[macd.dea.length - 1]);
+        }
       } catch {
         // 忽略图表切换瞬间的乱序时间戳异常
       }
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [live, symbol, market, interval, indicators.volume]);
+  }, [live, symbol, market, interval, renderLegend]);
 
   return (
     <div className="relative h-full w-full min-h-[180px] overflow-hidden">
-      <div
-        ref={legendRef}
-        className="pointer-events-none absolute left-2.5 top-2 z-10 rounded bg-canvas/75 px-2 py-1 font-mono text-xs tabular-nums text-muted backdrop-blur-[2px]"
-      />
+      <div className="pointer-events-none absolute left-2.5 top-2 z-10 flex items-center gap-2 rounded bg-canvas/75 px-2 py-1 font-mono text-xs tabular-nums text-muted backdrop-blur-[2px]">
+        <span ref={legendSymbolRef} className="text-muted" />
+        <span ref={legendOhlcRef} />
+        <span ref={legendVolRef} className="text-muted" />
+      </div>
       <div ref={containerRef} className="h-full w-full" />
     </div>
   );

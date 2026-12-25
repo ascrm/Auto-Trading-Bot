@@ -40,7 +40,7 @@ export function SegmentedControl<T extends string>({
       role="tablist"
       aria-label={ariaLabel}
       className={cn(
-        "inline-flex items-center gap-0.5 rounded-md border border-line/80 bg-[#0D1116] p-0.5",
+        "inline-flex items-center gap-0.5 rounded-md border border-line/80 bg-control p-0.5",
         fullWidth && "flex w-full",
         className
       )}
@@ -49,7 +49,7 @@ export function SegmentedControl<T extends string>({
         const active = opt.value === value;
         const activeCls =
           opt.tone === "buy"
-            ? "bg-up text-[#061812] font-semibold shadow-sm"
+            ? "bg-up text-up-ink font-semibold shadow-sm"
             : opt.tone === "sell"
               ? "bg-down text-white font-semibold shadow-sm"
               : "bg-elevated text-ink font-medium shadow-sm ring-1 ring-white/[0.06]";

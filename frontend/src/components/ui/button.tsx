@@ -16,10 +16,10 @@ const buttonVariants = cva(
         outline:
           "border border-line bg-transparent text-ink hover:bg-hover hover:border-line-strong",
         ghost: "bg-transparent text-muted hover:text-ink hover:bg-hover",
-        buy: "bg-up text-[#061812] font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_2px_rgba(0,0,0,0.35)] hover:bg-up/90",
+        buy: "bg-up text-up-ink font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_2px_rgba(0,0,0,0.35)] hover:bg-up/90",
         sell: "bg-down text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_1px_2px_rgba(0,0,0,0.35)] hover:bg-down/90",
         danger:
-          "bg-down/15 text-[#ff7b8e] border border-down/45 hover:bg-down/25 hover:border-down/70",
+          "bg-down/15 text-down-soft border border-down/45 hover:bg-down/25 hover:border-down/70",
         warn: "bg-warn/15 text-warn border border-warn/40 hover:bg-warn/25 hover:border-warn/65",
       },
       size: {

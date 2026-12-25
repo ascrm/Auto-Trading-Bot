@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
+  Lock,
   Pause,
   Play,
   ShieldAlert,
@@ -26,10 +27,10 @@ import {
   fetchKlines,
   fetchMarketSymbols,
   fetchSettings,
+  fetchTradingSnapshot,
   placeOrder,
   updatePositionProtection,
 } from "@/api/endpoints";
-import { generateMockTerminalMarkers } from "@/api/mock/mockData";
 import {
   KLineChart,
   type ChartPriceLine,
@@ -67,13 +68,18 @@ import { isUpstreamDegraded, tickerKey, useMarketStore } from "@/stores/useMarke
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
-import type { KLineBar, KLineInterval, MarketType } from "@/types/market";
+import type { KLineBar, KLineInterval, MarketType, SignalMarker } from "@/types/market";
 import type { Order, Position, StrategyLogItem, StrategyLogLevel } from "@/types/trading";
+import { getChartTheme } from "@/utils/chartTheme";
 import { cn } from "@/utils/cn";
+import { DEFAULT_WATCHLIST_GROUP_NAME } from "@/utils/constants";
 import {
   formatCountdown,
+  formatOrderSide,
+  formatOrderType,
   formatPct,
   formatPrice,
+  formatPriceRaw,
   formatQty,
   formatSignedUsdt,
   formatTime,
@@ -204,14 +210,14 @@ function TerminalTopBar({
     const res = toggleDefaultFavorite(activeSymbol, activeMarket);
     if (res.added) {
       if (groups.length > 1) {
-        toast.success(`已加入「合约」分组：${activeSymbol}`, {
+        toast.success(`已加入「${DEFAULT_WATCHLIST_GROUP_NAME}」分组：${activeSymbol}`, {
           action: {
             label: "调整分组",
             onClick: () => onOpenPicker("manage"),
           },
         });
       } else {
-        toast.success(`已加入「合约」分组：${activeSymbol}`);
+        toast.success(`已加入「${DEFAULT_WATCHLIST_GROUP_NAME}」分组：${activeSymbol}`);
       }
     } else if (res.removedFrom.length > 0) {
       toast(`已移出自选：${activeSymbol}`, {
@@ -262,11 +268,11 @@ function TerminalTopBar({
           <button
             type="button"
             aria-label={isFavorite ? "移出自选" : "加入自选"}
-            title={isFavorite ? "移出自选" : "加入默认「合约」分组"}
+            title={isFavorite ? "移出自选" : `加入「${DEFAULT_WATCHLIST_GROUP_NAME}」分组`}
             onClick={handleToggleFav}
             className={cn(
               "flex h-7 w-7 items-center justify-center rounded transition-colors hover:bg-hover",
-              isFavorite ? "text-[#F0B90B]" : "text-muted hover:text-[#F0B90B]"
+              isFavorite ? "text-warn" : "text-muted hover:text-warn"
             )}
           >
             <Star className={cn("h-4 w-4", isFavorite && "fill-current")} />
@@ -275,7 +281,7 @@ function TerminalTopBar({
           <button
             type="button"
             onClick={() => onOpenPicker("browse")}
-            title="打开选币与分组管理 (Ctrl+K)"
+            title="打开选币与分组管理 (/ 或 Ctrl+P)"
             className="flex h-8 items-center gap-1.5 rounded-md border border-line bg-control px-2.5 transition-colors hover:border-line-strong hover:bg-hover"
           >
             <span className="font-mono text-sm font-semibold text-ink">{activeSymbol}</span>
@@ -283,7 +289,7 @@ function TerminalTopBar({
               className={cn(
                 "rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
                 activeMarket === "futures"
-                  ? "bg-accent/15 text-[#7fa4ff]"
+                  ? "bg-accent/15 text-accent-soft"
                   : "bg-elevated text-muted"
               )}
             >
@@ -314,7 +320,7 @@ function TerminalTopBar({
           <>
             <div className="h-5 w-px shrink-0 bg-line" />
             <div className="flex shrink-0 items-center gap-2 text-xs">
-              <span className="text-muted">资金费率</span>
+              <span className="hidden text-muted xl:inline">资金费率</span>
               <span className={cn("num font-medium", pnlColorClass(ticker?.fundingRate))}>
                 {ticker?.fundingRate !== undefined && ticker?.fundingRate !== null
                   ? formatPct(ticker.fundingRate * 100, 4)
@@ -437,34 +443,48 @@ function TerminalChartSection({
     };
   }, [activeMarket, activeSymbol, interval]);
 
-  const terminalMarkers = useMemo(
-    () => (mockMode ? generateMockTerminalMarkers(bars) : []),
-    [mockMode, bars]
-  );
+  const [terminalMarkers, setTerminalMarkers] = useState<SignalMarker[]>([]);
+
+  useEffect(() => {
+    if (!mockMode || !indicators.showMarkers || bars.length === 0) {
+      setTerminalMarkers([]);
+      return;
+    }
+    let cancelled = false;
+    void import("@/api/mock/mockData").then(({ generateMockTerminalMarkers }) => {
+      if (!cancelled) {
+        setTerminalMarkers(generateMockTerminalMarkers(bars));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mockMode, indicators.showMarkers, bars]);
 
   const priceLines = useMemo<ChartPriceLine[]>(() => {
+    const theme = getChartTheme();
     const lines: ChartPriceLine[] = [];
     for (const pos of positions) {
       if (pos.symbol !== activeSymbol) continue;
       lines.push({
         price: pos.entryPrice,
         title: `${pos.side === "LONG" ? "多" : "空"}均价`,
-        color: "#2962FF",
+        color: theme.accent,
         lineStyle: "dashed",
       });
       if (pos.stopLoss) {
-        lines.push({ price: pos.stopLoss, title: "止损 SL", color: "#F6465D", lineStyle: "dashed" });
+        lines.push({ price: pos.stopLoss, title: "止损 SL", color: theme.down, lineStyle: "dashed" });
       }
       if (pos.takeProfit) {
-        lines.push({ price: pos.takeProfit, title: "止盈 TP", color: "#0ECB81", lineStyle: "dashed" });
+        lines.push({ price: pos.takeProfit, title: "止盈 TP", color: theme.up, lineStyle: "dashed" });
       }
     }
     for (const od of openOrders) {
       if (od.symbol === activeSymbol && od.price > 0) {
         lines.push({
           price: od.price,
-          title: `挂单 ${od.side}`,
-          color: "#F0B90B",
+          title: `挂单 ${formatOrderSide(od.side).label}`,
+          color: theme.warn,
           lineStyle: "dotted",
         });
       }
@@ -529,8 +549,8 @@ function PositionRow({
   }, [pos.unrealizedPnl]);
 
   return (
-    <tr className="border-b border-line/60 hover:bg-hover/60">
-      <td className="px-3 py-2">
+    <tr className="group border-b border-line/60 hover:bg-hover/60">
+      <td className="whitespace-nowrap px-3 py-2">
         <div className="flex items-center gap-1.5">
           <span className="font-mono font-medium">{pos.symbol}</span>
           <Badge variant={pos.side === "LONG" ? "up" : "down"}>
@@ -538,18 +558,18 @@ function PositionRow({
           </Badge>
         </div>
       </td>
-      <td className="px-3 py-2 text-right num">{formatQty(pos.quantity, 4)}</td>
-      <td className="px-3 py-2 text-right num">{formatPrice(pos.entryPrice)}</td>
-      <td className={`px-3 py-2 text-right num rounded-sm ${markFlash}`}>{formatPrice(pos.markPrice)}</td>
-      <td className="px-3 py-2 text-right num text-warn">{formatPrice(pos.liquidationPrice)}</td>
-      <td className="px-3 py-2 text-right num">{formatUsdt(pos.margin)}</td>
-      <td className={`px-3 py-2 text-right num font-medium rounded-sm ${pnlColorClass(pos.unrealizedPnl)} ${pnlFlash}`}>
+      <td className="whitespace-nowrap px-3 py-2 text-right num">{formatQty(pos.quantity, 4)}</td>
+      <td className="whitespace-nowrap px-3 py-2 text-right num">{formatPrice(pos.entryPrice)}</td>
+      <td className={`whitespace-nowrap px-3 py-2 text-right num rounded-sm ${markFlash}`}>{formatPrice(pos.markPrice)}</td>
+      <td className="whitespace-nowrap px-3 py-2 text-right num text-warn">{formatPrice(pos.liquidationPrice)}</td>
+      <td className="whitespace-nowrap px-3 py-2 text-right num">{formatUsdt(pos.margin)}</td>
+      <td className={`whitespace-nowrap px-3 py-2 text-right num font-medium rounded-sm ${pnlColorClass(pos.unrealizedPnl)} ${pnlFlash}`}>
         {formatSignedUsdt(pos.unrealizedPnl)} ({formatPct(pos.roePct)})
       </td>
-      <td className="px-3 py-2 text-right num text-xs text-muted">
+      <td className="whitespace-nowrap px-3 py-2 text-right num text-xs text-muted">
         {pos.stopLoss ? formatPrice(pos.stopLoss) : "--"} / {pos.takeProfit ? formatPrice(pos.takeProfit) : "--"}
       </td>
-      <td className="px-3 py-2 text-right">
+      <td className="sticky right-0 whitespace-nowrap bg-panel px-3 py-2 text-right shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.45)] group-hover:bg-hover">
         <div className="inline-flex items-center gap-1">
           <Button variant="ghost" size="xs" onClick={() => onEditProtection(pos)}>
             <SlidersHorizontal className="h-3 w-3" /> 止盈止损
@@ -624,18 +644,18 @@ function AccountLedgerPanel({
       </div>
 
       <TabsContent value="positions" className="flex-1 min-h-0 overflow-auto">
-        <table className="w-full text-left text-[13px]">
+        <table className="w-full min-w-max text-left text-[13px]">
           <thead className="sticky top-0 z-10 bg-elevated text-xs text-muted border-b border-line">
             <tr>
-              <th className="px-3 py-2 font-medium">合约 / 方向</th>
-              <th className="px-3 py-2 text-right font-medium">数量</th>
-              <th className="px-3 py-2 text-right font-medium">开仓均价</th>
-              <th className="px-3 py-2 text-right font-medium">标记价格</th>
-              <th className="px-3 py-2 text-right font-medium">强平价</th>
-              <th className="px-3 py-2 text-right font-medium">保证金</th>
-              <th className="px-3 py-2 text-right font-medium">未实现盈亏 (ROE)</th>
-              <th className="px-3 py-2 text-right font-medium">止损 / 止盈</th>
-              <th className="px-3 py-2 text-right font-medium">操作</th>
+              <th className="whitespace-nowrap px-3 py-2 font-medium">合约 / 方向</th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">数量</th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">开仓均价</th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">标记价格</th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">强平价</th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">保证金</th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">未实现盈亏 (ROE)</th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">止损 / 止盈</th>
+              <th className="sticky right-0 z-20 whitespace-nowrap bg-elevated px-3 py-2 text-right font-medium shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.45)]">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -676,16 +696,16 @@ function AccountLedgerPanel({
           </Button>
         </div>
         <div className="flex-1 min-h-0 overflow-auto">
-          <table className="w-full text-left text-[13px]">
+          <table className="w-full min-w-max text-left text-[13px]">
             <thead className="sticky top-0 z-10 bg-elevated text-xs text-muted border-b border-line">
               <tr>
-                <th className="px-3 py-2 font-medium">时间</th>
-                <th className="px-3 py-2 font-medium">交易对</th>
-                <th className="px-3 py-2 font-medium">类型</th>
-                <th className="px-3 py-2 font-medium">方向</th>
-                <th className="px-3 py-2 text-right font-medium">委托价</th>
-                <th className="px-3 py-2 text-right font-medium">数量 / 已成</th>
-                <th className="px-3 py-2 text-right font-medium">操作</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">时间</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">交易对</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">类型</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">方向</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">委托价</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">数量 / 已成</th>
+                <th className="sticky right-0 z-20 whitespace-nowrap bg-elevated px-3 py-2 text-right font-medium shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.45)]">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -694,33 +714,32 @@ function AccountLedgerPanel({
                   <td colSpan={7} className="py-10 text-center text-muted">暂无未成交委托</td>
                 </tr>
               ) : (
-                openOrders.map((od) => (
-                  <tr key={od.orderId} className="border-b border-line/60 hover:bg-hover/60">
-                    <td className="px-3 py-2 num text-muted">{formatTime(od.createdAtTs, true)}</td>
-                    <td className="px-3 py-2 font-mono">{od.symbol}</td>
-                    <td className="px-3 py-2">{od.type}</td>
-                    <td
-                      className={`px-3 py-2 font-medium ${
-                        od.side.includes("LONG") || od.side === "BUY" ? "text-up" : "text-down"
-                      }`}
-                    >
-                      {od.side}
-                    </td>
-                    <td className="px-3 py-2 text-right num">{formatPrice(od.price)}</td>
-                    <td className="px-3 py-2 text-right num">
-                      {formatQty(od.quantity, 4)} / {formatQty(od.filledQty, 4)}
-                    </td>
-                    <td className="px-3 py-2 text-right">
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => onConfirmAction({ kind: "CANCEL", order: od })}
-                      >
-                        <X className="h-3 w-3" /> 撤单
-                      </Button>
-                    </td>
-                  </tr>
-                ))
+                openOrders.map((od) => {
+                  const sideInfo = formatOrderSide(od.side);
+                  return (
+                    <tr key={od.orderId} className="group border-b border-line/60 hover:bg-hover/60">
+                      <td className="whitespace-nowrap px-3 py-2 num text-muted">{formatTime(od.createdAtTs, true)}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono">{od.symbol}</td>
+                      <td className="whitespace-nowrap px-3 py-2">{formatOrderType(od.type)}</td>
+                      <td className="whitespace-nowrap px-3 py-2">
+                        <Badge variant={sideInfo.variant}>{sideInfo.label}</Badge>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right num">{formatPrice(od.price)}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right num">
+                        {formatQty(od.quantity, 4)} / {formatQty(od.filledQty, 4)}
+                      </td>
+                      <td className="sticky right-0 whitespace-nowrap bg-panel px-3 py-2 text-right shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.45)] group-hover:bg-hover">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => onConfirmAction({ kind: "CANCEL", order: od })}
+                        >
+                          <X className="h-3 w-3" /> 撤单
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -739,7 +758,7 @@ function AccountLedgerPanel({
                 type="button"
                 onClick={() => setLogFilter(lvl)}
                 className={`rounded px-2 py-0.5 text-xs font-mono ${
-                  logFilter === lvl ? "bg-accent/20 text-[#6694ff]" : "text-muted hover:text-ink"
+                  logFilter === lvl ? "bg-accent/20 text-accent-soft" : "text-muted hover:text-ink"
                 }`}
               >
                 {lvl}
@@ -769,7 +788,7 @@ function AccountLedgerPanel({
                         ? "text-up"
                         : log.level === "SIGNAL"
                           ? "text-warn"
-                          : "text-[#6694ff]"
+                          : "text-accent-soft"
                   }`}
                 >
                   {log.level}
@@ -935,6 +954,7 @@ function OrderEntryPane({
   leverage,
   feeRate,
   fatFingerUsd,
+  maxSingleOrderUsdt,
   isLocked,
 }: {
   activeSymbol: string;
@@ -943,6 +963,7 @@ function OrderEntryPane({
   leverage: number;
   feeRate: number;
   fatFingerUsd: number;
+  maxSingleOrderUsdt: number;
   isLocked: boolean;
 }) {
   const tickerLast = useMarketStore((s) => s.tickers[tickerKey(activeMarket, activeSymbol)]?.last);
@@ -983,6 +1004,10 @@ function OrderEntryPane({
   const estNotional = hasPositiveQty ? calcNotional(refOrderPrice, watchQty) : null;
   const estMargin = estNotional ? calcMargin(estNotional, leverage) : null;
   const estFee = estNotional ? calcFee(estNotional, feeRate) : null;
+  const exceedsMaxOrder =
+    maxSingleOrderUsdt > 0 && estNotional !== null && estNotional.gt(maxSingleOrderUsdt);
+  const insufficientMargin =
+    estMargin !== null && estMargin.plus(estFee ?? 0).gt(toDec(availableBalance));
   const hasTpSl =
     tpslEnabled && (toDec(watchTp).gt(0) || toDec(watchSl).gt(0));
   const estRR = hasTpSl ? calcRiskRewardRatio(watchSide, refOrderPrice, watchTp, watchSl) : null;
@@ -1041,9 +1066,60 @@ function OrderEntryPane({
       values.type === "LIMIT" && toDec(values.price).gt(0)
         ? toDec(values.price)
         : toDec(lastPrice);
+
+    if (tpslEnabled) {
+      const rawTp = (values.tpPrice ?? "").trim();
+      const rawSl = (values.slPrice ?? "").trim();
+      let hasProtectionErr = false;
+      if (rawTp) {
+        const tpDec = toDec(rawTp, "NaN");
+        if (!tpDec.isFinite() || tpDec.lte(0)) {
+          form.setError("tpPrice", { message: "止盈价须大于 0" });
+          hasProtectionErr = true;
+        } else if (values.side === "LONG" && orderPx.gt(0) && tpDec.lte(orderPx)) {
+          form.setError("tpPrice", { message: "做多止盈价须高于参考价" });
+          hasProtectionErr = true;
+        } else if (values.side === "SHORT" && orderPx.gt(0) && tpDec.gte(orderPx)) {
+          form.setError("tpPrice", { message: "做空止盈价须低于参考价" });
+          hasProtectionErr = true;
+        } else {
+          form.clearErrors("tpPrice");
+        }
+      }
+      if (rawSl) {
+        const slDec = toDec(rawSl, "NaN");
+        if (!slDec.isFinite() || slDec.lte(0)) {
+          form.setError("slPrice", { message: "止损价须大于 0" });
+          hasProtectionErr = true;
+        } else if (values.side === "LONG" && orderPx.gt(0) && slDec.gte(orderPx)) {
+          form.setError("slPrice", { message: "做多止损价须低于参考价" });
+          hasProtectionErr = true;
+        } else if (values.side === "SHORT" && orderPx.gt(0) && slDec.lte(orderPx)) {
+          form.setError("slPrice", { message: "做空止损价须高于参考价" });
+          hasProtectionErr = true;
+        } else {
+          form.clearErrors("slPrice");
+        }
+      }
+      if (hasProtectionErr) {
+        toast.error("止盈 / 止损价格方向不合法，请检查输入");
+        return;
+      }
+    }
+
     const notional = calcNotional(orderPx, values.quantity);
+    if (maxSingleOrderUsdt > 0 && notional.gt(maxSingleOrderUsdt)) {
+      toast.error(`单笔名义价值 ${formatUsdt(notional.toNumber())} USDT 超过风控上限 ${formatUsdt(maxSingleOrderUsdt)} USDT`);
+      return;
+    }
+    const reqMargin = calcMargin(notional, leverage).plus(calcFee(notional, feeRate));
+    if (reqMargin.gt(toDec(availableBalance))) {
+      toast.error("可用保证金不足，请降低下单数量");
+      return;
+    }
+
     if (fatFingerUsd > 0 && notional.gt(fatFingerUsd)) {
-      setPendingFatFinger({ values, notionalText: notional.toFixed(2) });
+      setPendingFatFinger({ values, notionalText: formatUsdt(notional.toNumber()) });
       return;
     }
     await executeOrder(values);
@@ -1088,8 +1164,8 @@ function OrderEntryPane({
             extra={
               <button
                 type="button"
-                className="text-[#7fa4ff] hover:underline"
-                onClick={() => form.setValue("price", formatPrice(lastPrice), { shouldValidate: true })}
+                className="text-accent-soft hover:underline"
+                onClick={() => form.setValue("price", formatPriceRaw(lastPrice), { shouldValidate: true })}
               >
                 最新价
               </button>
@@ -1137,34 +1213,44 @@ function OrderEntryPane({
           </div>
         </div>
 
-        <label className="flex cursor-pointer select-none items-center gap-2 py-0.5 text-xs text-muted hover:text-ink">
-          <input
-            type="checkbox"
+        <div className="flex items-center justify-between py-0.5">
+          <span className="text-xs text-muted">设置止盈 / 止损 (TP/SL)</span>
+          <Switch
             checked={tpslEnabled}
-            onChange={(e) => setTpslEnabled(e.target.checked)}
-            className="h-3.5 w-3.5 accent-[#2962FF]"
+            aria-label="设置止盈止损"
+            onCheckedChange={(checked) => {
+              setTpslEnabled(checked);
+              if (!checked) form.clearErrors(["tpPrice", "slPrice"]);
+            }}
           />
-          <span>设置止盈 / 止损 (TP/SL)</span>
-        </label>
+        </div>
 
         {tpslEnabled ? (
           <div className="grid grid-cols-2 gap-2">
-            <FormField label="止盈 TP">
+            <FormField label="止盈 TP" error={form.formState.errors.tpPrice?.message}>
               <NumberInput
                 size="sm"
                 unit="USDT"
                 placeholder="可选"
                 value={watchTp ?? ""}
-                onValueChange={(v) => form.setValue("tpPrice", v)}
+                invalid={Boolean(form.formState.errors.tpPrice)}
+                onValueChange={(v) => {
+                  form.setValue("tpPrice", v);
+                  if (form.formState.errors.tpPrice) form.clearErrors("tpPrice");
+                }}
               />
             </FormField>
-            <FormField label="止损 SL">
+            <FormField label="止损 SL" error={form.formState.errors.slPrice?.message}>
               <NumberInput
                 size="sm"
                 unit="USDT"
                 placeholder="可选"
                 value={watchSl ?? ""}
-                onValueChange={(v) => form.setValue("slPrice", v)}
+                invalid={Boolean(form.formState.errors.slPrice)}
+                onValueChange={(v) => {
+                  form.setValue("slPrice", v);
+                  if (form.formState.errors.slPrice) form.clearErrors("slPrice");
+                }}
               />
             </FormField>
           </div>
@@ -1173,17 +1259,27 @@ function OrderEntryPane({
         <div className="space-y-1 border-t border-line pt-2 text-xs">
           <div className="flex justify-between">
             <span className="text-muted">预估保证金 ({leverage}x)</span>
-            <span className="num">{estMargin ? `${estMargin.toFixed(2)} USDT` : "--"}</span>
+            <span className={cn("num", insufficientMargin && "text-down font-medium")}>
+              {estMargin ? `${formatUsdt(estMargin.toNumber())} USDT` : "--"}
+            </span>
           </div>
           <div className="flex justify-between">
             <span className="text-muted">预估手续费 ({(feeRate * 100).toFixed(3)}%)</span>
-            <span className="num">{estFee ? `${estFee.toFixed(4)} USDT` : "--"}</span>
+            <span className="num">{estFee ? `${formatUsdt(estFee.toNumber(), 4)} USDT` : "--"}</span>
           </div>
           {hasTpSl ? (
             <div className="flex justify-between">
               <span className="text-muted">预估盈亏比</span>
               <span className="num">{estRR ? `${estRR.toFixed(2)} : 1` : "--"}</span>
             </div>
+          ) : null}
+          {exceedsMaxOrder ? (
+            <p className="text-[11px] text-down">
+              名义价值超过单笔上限（{formatUsdt(maxSingleOrderUsdt)} USDT）
+            </p>
+          ) : null}
+          {insufficientMargin ? (
+            <p className="text-[11px] text-down">可用保证金不足</p>
           ) : null}
         </div>
 
@@ -1192,32 +1288,43 @@ function OrderEntryPane({
           variant={isSpot || isLocked ? "secondary" : watchSide === "LONG" ? "buy" : "sell"}
           className={cn(
             "w-full",
-            (isSpot || isLocked) && "border-line-strong bg-elevated text-muted opacity-100"
+            isLocked && "border-warn/45 bg-warn/15 text-warn opacity-100",
+            isSpot && !isLocked && "border-line-strong bg-elevated text-ink/75 opacity-100"
           )}
           disabled={isSpot || isLocked}
           loading={submitting}
         >
-          {isSpot
-            ? "现货暂不支持下单"
-            : isLocked
-              ? "行情已断开，禁止下单"
-              : submitting
-                ? "提交中…"
-                : watchSide === "LONG"
-                  ? `开多 ${activeSymbol}`
-                  : `开空 ${activeSymbol}`}
+          {isSpot ? (
+            "现货暂不支持下单"
+          ) : isLocked ? (
+            <>
+              <Lock className="h-3.5 w-3.5" />
+              行情已断开，禁止下单
+            </>
+          ) : submitting ? (
+            "提交中…"
+          ) : watchSide === "LONG" ? (
+            `开多 ${activeSymbol}`
+          ) : (
+            `开空 ${activeSymbol}`
+          )}
         </Button>
       </form>
 
-      <Dialog open={pendingFatFinger !== null} onOpenChange={(o) => !o && setPendingFatFinger(null)}>
-        <DialogContent className="border-warn/50">
+      <Dialog
+        open={pendingFatFinger !== null}
+        onOpenChange={(o) => {
+          if (!submitting && !o) setPendingFatFinger(null);
+        }}
+      >
+        <DialogContent preventClose={submitting} className="border-warn/50">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-warn">
               <AlertTriangle className="h-4 w-4" />
               胖手指大额下单确认
             </DialogTitle>
             <DialogDescription>
-              当前委托名义价值超过确认阈值（{fatFingerUsd} USDT），请核对后再提交。
+              当前委托名义价值超过确认阈值（{formatUsdt(fatFingerUsd)} USDT），请核对后再提交。
             </DialogDescription>
           </DialogHeader>
           {pendingFatFinger ? (
@@ -1235,7 +1342,9 @@ function OrderEntryPane({
             </div>
           ) : null}
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setPendingFatFinger(null)}>取消</Button>
+            <Button variant="outline" disabled={submitting} onClick={() => setPendingFatFinger(null)}>
+              取消
+            </Button>
             <Button
               variant={pendingFatFinger?.values.side === "LONG" ? "buy" : "sell"}
               disabled={submitting}
@@ -1267,6 +1376,7 @@ export function TerminalPage() {
   const symbolPickerOpen = useSystemStore((s) => s.symbolPickerOpen);
   const setSymbolPickerOpen = useSystemStore((s) => s.setSymbolPickerOpen);
   const openOrdersCount = useTradingStore((s) => s.openOrders.length);
+  const applySnapshot = useTradingStore((s) => s.applySnapshot);
 
   const [pickerInitialView, setPickerInitialView] = useState<"browse" | "manage">("browse");
   const [rightTab, setRightTab] = useState<"strategy" | "trade">("strategy");
@@ -1278,6 +1388,7 @@ export function TerminalPage() {
   const [editingPos, setEditingPos] = useState<Position | null>(null);
   const [editSl, setEditSl] = useState("");
   const [editTp, setEditTp] = useState("");
+  const [editError, setEditError] = useState("");
   const [editBusy, setEditBusy] = useState(false);
 
   // 响应从回测页空态跳转过来的 ?picker=open（兼容旧参数 ?watchlist=open）
@@ -1344,6 +1455,7 @@ export function TerminalPage() {
   const feeRate = settingsQuery.data?.config.fee_rate ?? 0.0005;
   const maxDrawdownPct = settingsQuery.data?.config.max_drawdown_pct ?? 20;
   const fatFingerUsd = settingsQuery.data?.config.fat_finger_confirm_usdt ?? localFatFinger;
+  const maxSingleOrderUsdt = settingsQuery.data?.config.max_single_order_usdt ?? 0;
 
   const { data: bars = [] } = useQuery({
     queryKey: ["klines", activeSymbol, interval, activeMarket, mockMode],
@@ -1357,29 +1469,65 @@ export function TerminalPage() {
     setEditingPos(pos);
     setEditSl(pos.stopLoss ? String(pos.stopLoss) : "");
     setEditTp(pos.takeProfit ? String(pos.takeProfit) : "");
+    setEditError("");
   };
 
   const handleSaveProtection = async () => {
     if (!editingPos) return;
     const rawSl = editSl.trim();
     const rawTp = editTp.trim();
-    const slVal = rawSl === "" ? 0 : Number(rawSl);
-    const tpVal = rawTp === "" ? 0 : Number(rawTp);
-    if (!Number.isFinite(slVal) || slVal < 0) {
-      toast.error("止损价须为大于等于 0 的数字（留空或填 0 表示清除）");
+    const slDec = rawSl === "" ? toDec(0) : toDec(rawSl, "NaN");
+    const tpDec = rawTp === "" ? toDec(0) : toDec(rawTp, "NaN");
+    if (!slDec.isFinite() || slDec.lt(0)) {
+      const msg = "止损价须为大于等于 0 的数字（留空或填 0 表示清除）";
+      setEditError(msg);
+      toast.error(msg);
       return;
     }
-    if (!Number.isFinite(tpVal) || tpVal < 0) {
-      toast.error("止盈价须为大于等于 0 的数字（留空或填 0 表示清除）");
+    if (!tpDec.isFinite() || tpDec.lt(0)) {
+      const msg = "止盈价须为大于等于 0 的数字（留空或填 0 表示清除）";
+      setEditError(msg);
+      toast.error(msg);
       return;
     }
+    const refPx = toDec(editingPos.markPrice > 0 ? editingPos.markPrice : editingPos.entryPrice);
+    if (refPx.gt(0)) {
+      if (editingPos.side === "LONG") {
+        if (slDec.gt(0) && slDec.gte(refPx)) {
+          const msg = "多单止损价须低于当前标记价";
+          setEditError(msg);
+          toast.error(msg);
+          return;
+        }
+        if (tpDec.gt(0) && tpDec.lte(refPx)) {
+          const msg = "多单止盈价须高于当前标记价";
+          setEditError(msg);
+          toast.error(msg);
+          return;
+        }
+      } else {
+        if (slDec.gt(0) && slDec.lte(refPx)) {
+          const msg = "空单止损价须高于当前标记价";
+          setEditError(msg);
+          toast.error(msg);
+          return;
+        }
+        if (tpDec.gt(0) && tpDec.gte(refPx)) {
+          const msg = "空单止盈价须低于当前标记价";
+          setEditError(msg);
+          toast.error(msg);
+          return;
+        }
+      }
+    }
+    setEditError("");
     setEditBusy(true);
     try {
       await updatePositionProtection({
         symbol: editingPos.symbol,
         side: editingPos.side,
-        stopLoss: slVal,
-        takeProfit: tpVal,
+        stopLoss: slDec.toNumber(),
+        takeProfit: tpDec.toNumber(),
       });
       toast.success(`已更新 ${editingPos.symbol} 止损/止盈设置`);
       setEditingPos(null);
@@ -1390,12 +1538,34 @@ export function TerminalPage() {
     }
   };
 
+  const reverseNotional =
+    confirmAction?.kind === "REVERSE"
+      ? calcNotional(
+          confirmAction.pos.markPrice > 0
+            ? confirmAction.pos.markPrice
+            : confirmAction.pos.entryPrice,
+          confirmAction.pos.quantity
+        )
+      : null;
+  const reverseExceedsMax =
+    maxSingleOrderUsdt > 0 &&
+    reverseNotional !== null &&
+    reverseNotional.gt(maxSingleOrderUsdt);
+  const reverseFatFinger =
+    fatFingerUsd > 0 && reverseNotional !== null && reverseNotional.gt(fatFingerUsd);
+
   const handleConfirmAction = async () => {
     if (!confirmAction) return;
-    if (confirmAction.kind === "REVERSE" && isLocked) {
-      toast.error("行情或引擎状态异常，禁止反手开新仓");
-      setConfirmAction(null);
-      return;
+    if (confirmAction.kind === "REVERSE") {
+      if (isLocked) {
+        toast.error("行情或引擎状态异常，禁止反手开新仓");
+        setConfirmAction(null);
+        return;
+      }
+      if (reverseExceedsMax) {
+        toast.error(`反手开仓名义价值超过单笔上限（${formatUsdt(maxSingleOrderUsdt)} USDT）`);
+        return;
+      }
     }
     setConfirmBusy(true);
     try {
@@ -1405,15 +1575,27 @@ export function TerminalPage() {
       } else if (confirmAction.kind === "REVERSE") {
         const pos = confirmAction.pos;
         await closePosition({ symbol: pos.symbol, side: pos.side });
-        await placeOrder({
-          clientOrderId: makeClientOrderId(),
-          symbol: pos.symbol,
-          market: "futures",
-          side: pos.side === "LONG" ? "SHORT" : "LONG",
-          type: "MARKET",
-          quantity: pos.quantity,
-        });
-        toast.success(`已反手 ${pos.symbol}（${pos.side === "LONG" ? "转空" : "转多"}）`);
+        try {
+          await placeOrder({
+            clientOrderId: makeClientOrderId(),
+            symbol: pos.symbol,
+            market: "futures",
+            side: pos.side === "LONG" ? "SHORT" : "LONG",
+            type: "MARKET",
+            quantity: pos.quantity,
+          });
+          toast.success(`已反手 ${pos.symbol}（${pos.side === "LONG" ? "转空" : "转多"}）`);
+        } catch (openErr) {
+          const msg = openErr instanceof Error ? openErr.message : "反向开仓失败";
+          toast.error(`原仓位已平，反向开仓未成功（${msg}），请立即核对当前持仓！`, {
+            duration: 10_000,
+          });
+          void fetchTradingSnapshot()
+            .then((snap) => applySnapshot(snap))
+            .catch(() => undefined);
+          setConfirmAction(null);
+          return;
+        }
       } else if (confirmAction.kind === "CANCEL") {
         await cancelOrder(confirmAction.order.orderId, confirmAction.order.symbol);
         toast.info(`已撤单 ${confirmAction.order.symbol}`);
@@ -1498,6 +1680,7 @@ export function TerminalPage() {
                 leverage={leverage}
                 feeRate={feeRate}
                 fatFingerUsd={fatFingerUsd}
+                maxSingleOrderUsdt={maxSingleOrderUsdt}
                 isLocked={isLocked}
               />
             )}
@@ -1511,8 +1694,17 @@ export function TerminalPage() {
         initialView={pickerInitialView}
       />
 
-      <Dialog open={editingPos !== null} onOpenChange={(o) => !o && setEditingPos(null)}>
-        <DialogContent>
+      <Dialog
+        open={editingPos !== null}
+        onOpenChange={(o) => {
+          if (editBusy) return;
+          if (!o) {
+            setEditingPos(null);
+            setEditError("");
+          }
+        }}
+      >
+        <DialogContent preventClose={editBusy}>
           <DialogHeader>
             <DialogTitle>
               修改止盈 / 止损 {editingPos ? `${editingPos.symbol} (${editingPos.side === "LONG" ? "多" : "空"})` : ""}
@@ -1532,7 +1724,10 @@ export function TerminalPage() {
               <NumberInput
                 unit="USDT"
                 value={editSl}
-                onValueChange={setEditSl}
+                onValueChange={(v) => {
+                  setEditSl(v);
+                  if (editError) setEditError("");
+                }}
                 placeholder="留空或填 0 清除"
               />
             </FormField>
@@ -1540,13 +1735,30 @@ export function TerminalPage() {
               <NumberInput
                 unit="USDT"
                 value={editTp}
-                onValueChange={setEditTp}
+                onValueChange={(v) => {
+                  setEditTp(v);
+                  if (editError) setEditError("");
+                }}
                 placeholder="留空或填 0 清除"
               />
             </FormField>
+            {editError ? (
+              <div className="rounded border border-down/40 bg-down/10 px-2.5 py-2 text-xs text-down">
+                {editError}
+              </div>
+            ) : null}
           </div>
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setEditingPos(null)}>取消</Button>
+            <Button
+              variant="outline"
+              disabled={editBusy}
+              onClick={() => {
+                setEditingPos(null);
+                setEditError("");
+              }}
+            >
+              取消
+            </Button>
             <Button loading={editBusy} onClick={() => void handleSaveProtection()}>
               {editBusy ? "保存中…" : "保存保护价"}
             </Button>
@@ -1554,8 +1766,17 @@ export function TerminalPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={confirmAction !== null} onOpenChange={(o) => !o && setConfirmAction(null)}>
-        <DialogContent className={isLocked ? "border-warn/50" : undefined}>
+      <Dialog
+        open={confirmAction !== null}
+        onOpenChange={(o) => {
+          if (confirmBusy) return;
+          if (!o) setConfirmAction(null);
+        }}
+      >
+        <DialogContent
+          preventClose={confirmBusy}
+          className={isLocked || reverseFatFinger || reverseExceedsMax ? "border-warn/50" : undefined}
+        >
           <DialogHeader>
             <DialogTitle>
               {confirmAction?.kind === "CLOSE"
@@ -1570,21 +1791,41 @@ export function TerminalPage() {
               {confirmAction?.kind === "CLOSE"
                 ? `将以市价平掉 ${confirmAction.pos.side === "LONG" ? "多单" : "空单"} 数量 ${confirmAction.pos.quantity}。`
                 : confirmAction?.kind === "REVERSE"
-                  ? `将先平掉当前 ${confirmAction.pos.side === "LONG" ? "多单" : "空单"}，再以同数量市价开出反向仓位。`
+                  ? `将先平掉当前 ${confirmAction.pos.side === "LONG" ? "多单" : "空单"}，再以同数量市价开出反向仓位（非原子双请求）。`
                   : confirmAction?.kind === "CANCEL"
-                    ? `撤回 ${confirmAction.order.side} ${confirmAction.order.quantity} @ ${formatPrice(confirmAction.order.price)} 挂单。`
+                    ? `撤回 ${formatOrderSide(confirmAction.order.side).label} ${confirmAction.order.quantity} @ ${formatPrice(confirmAction.order.price)} 挂单。`
                     : `将撤销当前全部 ${openOrdersCount} 笔未成交挂单。`}
             </DialogDescription>
           </DialogHeader>
+          {confirmAction?.kind === "REVERSE" && reverseNotional ? (
+            <div className="mb-3 space-y-2">
+              <div className="rounded border border-line bg-canvas px-3 py-2 text-xs text-muted num">
+                预估反手名义额：
+                <strong className="text-ink">{formatUsdt(reverseNotional.toNumber())} USDT</strong>
+              </div>
+              {reverseExceedsMax ? (
+                <div className="rounded border border-down/40 bg-down/10 p-2.5 text-xs text-down">
+                  反手名义额超过风控单笔上限（{formatUsdt(maxSingleOrderUsdt)} USDT），已禁止执行。
+                </div>
+              ) : reverseFatFinger ? (
+                <div className="rounded border border-warn/40 bg-warn/10 p-2.5 text-xs text-warn">
+                  胖手指告警：反手名义额超过确认阈值（{formatUsdt(fatFingerUsd)} USDT），请再次核对。
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           {isLocked ? (
             <div className="mb-3 rounded border border-warn/40 bg-warn/10 p-2.5 text-xs text-warn">
               注意：当前行情流或引擎状态异常，指令将通过 REST 应急提交，可能存在成交滑点与状态回报延迟。
             </div>
           ) : null}
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setConfirmAction(null)}>取消</Button>
+            <Button variant="outline" disabled={confirmBusy} onClick={() => setConfirmAction(null)}>
+              取消
+            </Button>
             <Button
               variant={confirmAction?.kind === "CANCEL" || confirmAction?.kind === "CANCEL_ALL" ? "warn" : "sell"}
+              disabled={confirmAction?.kind === "REVERSE" && reverseExceedsMax}
               loading={confirmBusy}
               onClick={handleConfirmAction}
             >

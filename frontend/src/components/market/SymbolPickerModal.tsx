@@ -30,10 +30,10 @@ import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
-import { DEFAULT_WATCHLIST_GROUP_ID, useWatchlistStore } from "@/stores/useWatchlistStore";
+import { DEFAULT_WATCHLIST_GROUP_ID, DEFAULT_WATCHLIST_GROUP_NAME, useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { MarketSymbolItem, MarketType, TickerData, WatchlistGroup } from "@/types/market";
 import { cn } from "@/utils/cn";
-import { formatPct, formatPrice, formatVolumeCn, normalizeBinanceSymbol, pnlColorClass } from "@/utils/format";
+import { formatPct, formatPrice, formatVolume, normalizeBinanceSymbol, pnlColorClass } from "@/utils/format";
 
 type BrowseTab = "watchlist" | "futures" | "spot";
 type PickerView = "browse" | "manage";
@@ -205,7 +205,7 @@ const BrowseRow = memo(function BrowseRow({
           }}
           className={cn(
             "flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-elevated",
-            starFilled ? "text-[#F0B90B]" : "text-muted hover:text-[#F0B90B]"
+            starFilled ? "text-warn" : "text-muted hover:text-warn"
           )}
         >
           <Star className={cn("h-3.5 w-3.5", starFilled && "fill-current")} />
@@ -214,14 +214,14 @@ const BrowseRow = memo(function BrowseRow({
         <span
           className={cn(
             "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
-            market === "futures" ? "bg-accent/15 text-[#7fa4ff]" : "bg-elevated text-muted"
+            market === "futures" ? "bg-accent/15 text-accent-soft" : "bg-elevated text-muted"
           )}
         >
           {market === "futures" ? "永续" : "现货"}
         </span>
       </div>
 
-      <div className="num text-right text-xs text-muted">{formatVolumeCn(volume)}</div>
+      <div className="num text-right text-xs text-muted">{formatVolume(volume)}</div>
       <div className="num text-right text-ink">{formatPrice(price)}</div>
       <div className={cn("num text-right font-medium", pnlColorClass(changePct))}>
         {formatPct(changePct)}
@@ -575,14 +575,14 @@ function SymbolPickerContent({
         const added = addSymbolToGroup(DEFAULT_WATCHLIST_GROUP_ID, symbol, market);
         if (added) {
           if (groups.length > 1) {
-            toast.success(`已加入「合约」分组：${symbol}`, {
+            toast.success(`已加入「${DEFAULT_WATCHLIST_GROUP_NAME}」分组：${symbol}`, {
               action: {
                 label: "调整分组",
                 onClick: () => openManageForGroup(DEFAULT_WATCHLIST_GROUP_ID),
               },
             });
           } else {
-            toast.success(`已加入「合约」分组：${symbol}`);
+            toast.success(`已加入「${DEFAULT_WATCHLIST_GROUP_NAME}」分组：${symbol}`);
           }
         }
       }
@@ -732,7 +732,7 @@ function SymbolPickerContent({
                   )}
                 >
                   {key === "watchlist" ? (
-                    <Star className="h-3.5 w-3.5 fill-[#F0B90B] text-[#F0B90B]" />
+                    <Star className="h-3.5 w-3.5 fill-warn text-warn" />
                   ) : null}
                   <span>{label}</span>
                 </button>
@@ -862,7 +862,7 @@ function SymbolPickerContent({
                                 : `加入「${activeGroup?.name ?? "当前分组"}」`
                               : row.inAnyGroup
                                 ? "从全部自选移出"
-                                : "加入默认「合约」分组"
+                                : `加入「${DEFAULT_WATCHLIST_GROUP_NAME}」分组`
                           }
                           fallbackPrice={row.catalog?.lastPrice}
                           fallbackChange={row.catalog?.changePct24h}
@@ -998,6 +998,9 @@ function SymbolPickerContent({
                         dragGroupIdxRef.current = idx;
                       }}
                       onDragOver={(e) => e.preventDefault()}
+                      onDragEnd={() => {
+                        dragGroupIdxRef.current = null;
+                      }}
                       onDrop={() => {
                         if (dragGroupIdxRef.current !== null && dragGroupIdxRef.current !== idx) {
                           reorderGroups(dragGroupIdxRef.current, idx);
@@ -1195,7 +1198,7 @@ function SymbolPickerContent({
                                 className={cn(
                                   "rounded px-1 py-0 text-[10px]",
                                   m.market === "futures"
-                                    ? "bg-accent/15 text-[#7fa4ff]"
+                                    ? "bg-accent/15 text-accent-soft"
                                     : "bg-elevated text-muted"
                                 )}
                               >
@@ -1245,6 +1248,9 @@ function SymbolPickerContent({
                         dragSymbolIdxRef.current = idx;
                       }}
                       onDragOver={(e) => e.preventDefault()}
+                      onDragEnd={() => {
+                        dragSymbolIdxRef.current = null;
+                      }}
                       onDrop={() => {
                         if (
                           dragSymbolIdxRef.current !== null &&
@@ -1267,7 +1273,7 @@ function SymbolPickerContent({
                           className={cn(
                             "shrink-0 rounded px-1.5 py-0.5 text-[10px]",
                             ref.market === "futures"
-                              ? "bg-accent/15 text-[#7fa4ff]"
+                              ? "bg-accent/15 text-accent-soft"
                               : "bg-elevated text-muted"
                           )}
                         >

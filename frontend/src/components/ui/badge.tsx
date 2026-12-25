@@ -8,7 +8,7 @@ const badgeVariants = cva(
     variants: {
       variant: {
         default: "bg-hover text-ink border-line",
-        accent: "bg-accent/15 text-[#6694ff] border-accent/40",
+        accent: "bg-accent/15 text-accent-soft border-accent/40",
         up: "bg-up/15 text-up border-up/35",
         down: "bg-down/15 text-down border-down/35",
         warn: "bg-warn/15 text-warn border-warn/35",

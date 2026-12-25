@@ -3,8 +3,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Toaster } from "sonner";
 import { AppShell } from "@/components/layout/AppShell";
-import { TerminalPage } from "@/pages/TerminalPage";
 
+const TerminalPage = lazy(() =>
+  import("@/pages/TerminalPage").then((m) => ({ default: m.TerminalPage }))
+);
 const BacktestPage = lazy(() =>
   import("@/pages/BacktestPage").then((m) => ({ default: m.BacktestPage }))
 );
@@ -40,7 +42,14 @@ export function App() {
         <Routes>
           <Route element={<AppShell />}>
             <Route index element={<Navigate to="/terminal" replace />} />
-            <Route path="/terminal" element={<TerminalPage />} />
+            <Route
+              path="/terminal"
+              element={
+                <Suspense fallback={<PageFallback />}>
+                  <TerminalPage />
+                </Suspense>
+              }
+            />
             <Route
               path="/backtest"
               element={
@@ -70,14 +79,14 @@ export function App() {
         </Routes>
       </BrowserRouter>
       <Toaster
-        position="bottom-right"
+        position="top-right"
         theme="dark"
         richColors
         toastOptions={{
           style: {
-            background: "#1C222B",
-            border: "1px solid #242B35",
-            color: "#EAECEF",
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-base)",
+            color: "var(--text-primary)",
             fontSize: "13px",
           },
         }}
