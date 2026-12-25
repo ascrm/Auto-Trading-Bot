@@ -12,6 +12,7 @@ interface WatchlistSymbolSelectProps {
   value: string;
   market: MarketType;
   futuresOnly?: boolean;
+  disabled?: boolean;
   error?: string;
   onChange: (symbol: string, market: MarketType) => void;
   onGoAddWatchlist: () => void;
@@ -21,6 +22,7 @@ export function WatchlistSymbolSelect({
   value,
   market,
   futuresOnly = false,
+  disabled = false,
   error,
   onChange,
   onGoAddWatchlist,
@@ -75,14 +77,12 @@ export function WatchlistSymbolSelect({
 
   if (eligibleCount === 0) {
     return (
-      <div className="space-y-2 rounded-md border border-dashed border-warn/50 bg-warn/10 p-3 text-center">
-        <p className="text-xs leading-relaxed text-warn">
-          {futuresOnly
-            ? "当前自选中暂无可用（永续）币种"
-            : "当前自选中暂无可用币种"}
-        </p>
-        <Button type="button" size="xs" variant="warn" onClick={onGoAddWatchlist}>
-          前往盘面添加自选
+      <div className="flex items-center justify-between gap-2 rounded-md border border-dashed border-warn/50 bg-warn/10 px-2.5 py-2 text-xs">
+        <span className="text-warn truncate">
+          {futuresOnly ? "暂无可用永续自选" : "暂无可用自选币"}
+        </span>
+        <Button type="button" size="xs" variant="warn" onClick={onGoAddWatchlist} className="shrink-0">
+          去盘面添加
           <ArrowRight className="h-3 w-3" />
         </Button>
       </div>
@@ -90,13 +90,14 @@ export function WatchlistSymbolSelect({
   }
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={disabled ? false : open} onOpenChange={(next) => !disabled && setOpen(next)}>
       <PopoverTrigger asChild>
         <button
           type="button"
+          disabled={disabled}
           aria-expanded={open}
           className={cn(
-            "group flex h-9 w-full items-center justify-between gap-2 rounded-md border bg-control px-2.5 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/25 data-[state=open]:border-accent",
+            "group flex h-9 w-full items-center justify-between gap-2 rounded-md border bg-control px-2.5 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/25 data-[state=open]:border-accent disabled:cursor-not-allowed disabled:opacity-50",
             error
               ? "border-down focus-visible:border-down focus-visible:ring-down/25"
               : "border-line hover:border-line-strong"
@@ -167,7 +168,6 @@ export function WatchlistSymbolSelect({
                   )}
                 >
                   {g.name}
-                  <span className="num opacity-75">({g.items.length})</span>
                 </button>
               );
             })}
@@ -178,20 +178,20 @@ export function WatchlistSymbolSelect({
               <div className="py-6 text-center text-xs text-muted">无匹配自选币种</div>
             ) : (
               filteredItems.map((ref) => {
-                const disabled = futuresOnly && ref.market === "spot";
+                const isSpotDisabled = futuresOnly && ref.market === "spot";
                 const isSelected = ref.symbol === normValue && ref.market === market;
                 return (
                   <button
                     key={`${ref.market}:${ref.symbol}`}
                     type="button"
-                    disabled={disabled}
+                    disabled={isSpotDisabled}
                     onClick={() => {
                       onChange(ref.symbol, ref.market);
                       setOpen(false);
                     }}
                     className={cn(
                       "flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left text-xs transition-colors",
-                      disabled
+                      isSpotDisabled
                         ? "cursor-not-allowed opacity-45"
                         : isSelected
                           ? "bg-accent/15 text-ink"
@@ -213,12 +213,10 @@ export function WatchlistSymbolSelect({
                       >
                         {ref.market === "futures" ? "永续" : "现货"}
                       </span>
-                      {disabled ? (
-                        <span className="shrink-0 text-[10px] text-muted">
-                          (策略二仅支持永续)
-                        </span>
-                      ) : null}
                     </div>
+                    {isSpotDisabled ? (
+                      <span className="shrink-0 text-[10px] text-muted">仅支持永续</span>
+                    ) : null}
                   </button>
                 );
               })

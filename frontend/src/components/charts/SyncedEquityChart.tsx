@@ -10,7 +10,7 @@ import {
   type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { FastForward, Play, RotateCcw } from "lucide-react";
+import { RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { DrawdownPoint, EquityPoint } from "@/types/backtest";
 import { formatPct, formatUsdt } from "@/utils/format";
@@ -92,7 +92,6 @@ export function SyncedEquityChart({
   onReplayingChangeRef.current = onReplayingChange;
 
   const [isReplaying, setIsReplaying] = useState(false);
-  const [completedOnce, setCompletedOnce] = useState(false);
 
   const setReplaying = (next: boolean) => {
     setIsReplaying(next);
@@ -128,7 +127,6 @@ export function SyncedEquityChart({
       chart.timeScale().fitContent();
     }
     setReplaying(false);
-    setCompletedOnce(cleanEq.length > 0);
     if (replayPctRef.current) {
       replayPctRef.current.textContent = "回放中 100%";
     }
@@ -161,7 +159,6 @@ export function SyncedEquityChart({
     ddS.setData([]);
     replayIdxRef.current = 0;
     setReplaying(true);
-    setCompletedOnce(false);
     if (replayPctRef.current) {
       replayPctRef.current.textContent = "回放中 0%";
     }
@@ -198,7 +195,6 @@ export function SyncedEquityChart({
       } else {
         chart.timeScale().fitContent();
         rafRef.current = null;
-        setCompletedOnce(true);
         setReplaying(false);
       }
     };
@@ -239,7 +235,7 @@ export function SyncedEquityChart({
       },
       rightPriceScale: {
         borderColor: "#242B35",
-        scaleMargins: { top: 0.1, bottom: 0.34 },
+        scaleMargins: { top: 0.18, bottom: 0.32 },
       },
       timeScale: {
         borderColor: "#242B35",
@@ -326,7 +322,7 @@ export function SyncedEquityChart({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 新回测结果到来时自动触发动态净值曲线回放动画
+  // 默认直接静态渲染全图，仅在用户手动点击「重播」时播放动画
   useEffect(() => {
     if (cleanEq.length === 0) {
       stopRaf();
@@ -334,14 +330,9 @@ export function SyncedEquityChart({
       benchSeriesRef.current?.setData([]);
       ddSeriesRef.current?.setData([]);
       setReplaying(false);
-      setCompletedOnce(false);
       return;
     }
-    if (replayKey) {
-      startReplay();
-    } else {
-      renderAllData();
-    }
+    renderAllData();
     return () => stopRaf();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cleanEq, cleanDd, replayKey]);
@@ -350,56 +341,56 @@ export function SyncedEquityChart({
   const minDd = cleanDd.reduce((acc, p) => Math.min(acc, p.drawdownPct), 0);
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-elevated px-3 py-2 text-xs">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="font-medium text-ink">净值曲线（USDT）& 水下回撤（%）</span>
-          <span className="inline-flex items-center gap-1 text-muted">
-            <span className="h-0.5 w-3 bg-[#2962FF]" />
-            策略净值:{" "}
-            <strong className="num text-ink">
-              {lastEq ? `${formatUsdt(lastEq.equity)} USDT` : `${formatUsdt(initialUsdt)} USDT`}
-            </strong>
-          </span>
-          <span className="inline-flex items-center gap-1 text-muted">
-            <span className="h-0 w-3 border-t border-dashed border-[#848E9C]" />
-            买入持有（USDT）
-          </span>
-          <span className="inline-flex items-center gap-1 text-muted">
-            <span className="h-2 w-2 rounded-sm bg-down/60" />
-            最大回撤: <strong className="num text-down">{formatPct(minDd, 2, false)}</strong>
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          {isReplaying ? (
-            <>
-              <span ref={replayPctRef} className="num text-accent">回放中 0%</span>
-              <Button size="xs" variant="outline" onClick={renderAllData}>
-                <FastForward className="h-3 w-3" />
-                跳过动画
-              </Button>
-            </>
-          ) : (
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={cleanEq.length < 3}
-              onClick={startReplay}
-              title="重新动态播放净值生成过程"
-            >
-              {completedOnce ? (
-                <RotateCcw className="h-3 w-3" />
-              ) : (
-                <Play className="h-3 w-3" />
-              )}
-              重播曲线
-            </Button>
-          )}
-        </div>
+    <div className="relative h-full w-full overflow-hidden">
+      <div className="pointer-events-none absolute left-2.5 top-2 z-10 flex flex-wrap items-center gap-3 rounded bg-canvas/80 px-2 py-0.5 text-[11px]">
+        <span className="inline-flex items-center gap-1.5 text-muted">
+          <span className="h-0.5 w-3 bg-[#2962FF]" />
+          策略净值{" "}
+          <strong className="num text-ink">
+            {lastEq ? `${formatUsdt(lastEq.equity)} U` : `${formatUsdt(initialUsdt)} U`}
+          </strong>
+        </span>
+        <span className="inline-flex items-center gap-1.5 text-muted">
+          <span className="h-0 w-3 border-t border-dashed border-[#848E9C]" />
+          买入持有
+        </span>
+        <span className="inline-flex items-center gap-1.5 text-muted">
+          <span className="h-2 w-2 rounded-sm bg-down/60" />
+          最大回撤 <strong className="num text-down">{formatPct(minDd, 2, false)}</strong>
+        </span>
       </div>
 
-      <div ref={containerRef} className="min-h-0 flex-1 w-full overflow-hidden" />
+      <div className="absolute right-2.5 top-1.5 z-10 flex items-center gap-1.5">
+        {isReplaying ? (
+          <>
+            <span ref={replayPctRef} className="num rounded bg-canvas/85 px-1.5 py-0.5 text-[11px] text-accent">
+              回放中 0%
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              className="h-6 bg-canvas/85 px-2 text-[11px]"
+              onClick={renderAllData}
+            >
+              跳过
+            </Button>
+          </>
+        ) : (
+          <Button
+            size="xs"
+            variant="ghost"
+            className="h-6 bg-canvas/80 px-2 text-[11px] text-muted hover:bg-hover hover:text-ink"
+            disabled={cleanEq.length < 3}
+            onClick={startReplay}
+            title="动态播放净值生成过程"
+          >
+            <RotateCcw className="h-3 w-3" />
+            重播
+          </Button>
+        )}
+      </div>
+
+      <div ref={containerRef} className="h-full w-full overflow-hidden" />
     </div>
   );
 }

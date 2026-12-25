@@ -7,13 +7,16 @@ import type { ColumnDef } from "@tanstack/react-table";
 import type { LogicalRange, MouseEventParams, Time } from "lightweight-charts";
 import {
   AlertTriangle,
-  BookOpen,
+  BarChart3,
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  History,
+  Clock,
+  Maximize2,
   Play,
-  RefreshCw,
   Square,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { z } from "zod";
@@ -25,7 +28,17 @@ import {
   runBacktest,
 } from "@/api/endpoints";
 import { INTERVAL_MS_MAP } from "@/api/mock/mockData";
-import { BacktestCharts } from "@/components/charts/BacktestCharts";
+import { BacktestHistoryDrawer } from "@/components/backtest/BacktestHistoryDrawer";
+import {
+  BACKTEST_STRATEGY_META,
+  getBacktestStrategyName,
+  type BacktestStrategyId,
+  type S1RangeMode,
+} from "@/components/backtest/strategyMeta";
+import {
+  BacktestCharts,
+  type BacktestDiagnosticTab,
+} from "@/components/charts/BacktestCharts";
 import {
   KLineChart,
   type KLineChartHandle,
@@ -40,15 +53,9 @@ import { VirtualDataTable } from "@/components/tables/VirtualDataTable";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DateRangePicker } from "@/components/ui/date-picker";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { FormField } from "@/components/ui/form-field";
 import { NumberInput } from "@/components/ui/number-input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import {
   Select,
   SelectContent,
@@ -57,14 +64,17 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { eventBus } from "@/services/eventBus";
 import { useBacktestStore } from "@/stores/useBacktestStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type {
+  BacktestHistoryItem,
   BacktestProgress,
   BacktestTradeRecord,
 } from "@/types/backtest";
 import type { KLineInterval, MarketType } from "@/types/market";
+import { cn } from "@/utils/cn";
 import {
   formatFullTime,
   formatOrderSide,
@@ -77,7 +87,60 @@ import {
   normalizeBinanceSymbol,
   pnlColorClass,
 } from "@/utils/format";
-import { cn } from "@/utils/cn";
+import { toUtcSec } from "@/utils/indicators";
+
+type BottomTab = "trades" | BacktestDiagnosticTab;
+
+const DEFAULT_BT_INDICATORS: KLineIndicatorsState = {
+  ma: false,
+  ema200: true,
+  boll: false,
+  dc20: true,
+  volume: false,
+  macd: false,
+  showMarkers: true,
+  showPriceLines: false,
+};
+
+const INDICATOR_OPTIONS: Array<{
+  title: string;
+  items: Array<{ key: keyof KLineIndicatorsState; label: string }>;
+}> = [
+  {
+    title: "主图叠加",
+    items: [
+      { key: "ema200", label: "EMA200" },
+      { key: "dc20", label: "DC20" },
+      { key: "ma", label: "MA" },
+      { key: "boll", label: "BOLL" },
+    ],
+  },
+  {
+    title: "副图指标",
+    items: [
+      { key: "volume", label: "VOL" },
+      { key: "macd", label: "MACD" },
+    ],
+  },
+  {
+    title: "交易图层",
+    items: [{ key: "showMarkers", label: "买卖点" }],
+  },
+];
+
+const S1_RANGE_DAYS: Record<"7d" | "30d" | "90d", number> = {
+  "7d": 7,
+  "30d": 30,
+  "90d": 90,
+};
+
+const ADVANCED_FIELD_KEYS: Array<keyof BacktestFormValues> = [
+  "initialUsdt",
+  "feeRate",
+  "slippageRate",
+  "enable2a",
+  "enable2b",
+];
 
 const backtestFormSchema = z
   .object({
@@ -132,6 +195,13 @@ const backtestFormSchema = z
             : "仅限选择自选池中的币种，请先前往盘面添加自选",
       });
     }
+    if (data.strategy === "s2_oi_funding" && !data.enable2a && !data.enable2b) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["enable2a"],
+        message: "请至少开启一个交易方向",
+      });
+    }
   });
 
 type BacktestFormValues = z.infer<typeof backtestFormSchema>;
@@ -140,75 +210,39 @@ function tradeRowKey(row: BacktestTradeRecord): string {
   return `${row.ts}-${row.side}-${row.price}-${row.amount}`;
 }
 
-const TERM_GLOSSARY: Array<{ term: string; plain: string }> = [
-  { term: "EMA200（200 周期指数均线）", plain: "把最近 200 根 K 线的收盘价算出一条“大趋势分界线”，越近的价格权重越大。价格在它上方偏多头，下方偏空头。" },
-  { term: "DC20（唐奇安 20 周期通道）", plain: "过去 20 根已收盘 K 线里的最高价和最低价（不含当前这根）。突破上沿说明买盘把价格推创新高，跌破下沿说明卖盘压创新低。" },
-  { term: "DC10（唐奇安 10 周期通道）", plain: "比 DC20 更灵敏的最近 10 根高低点。趋势走完、价格反向跌破 DC10 时，用来落袋止盈。" },
-  { term: "VOL_MA20（20 周期成交量均线）", plain: "过去 20 根 K 线的平均成交量。突破时成交量要放大，过滤掉没人跟风的“假突破”。" },
-  { term: "ADX14（趋势强度指标）", plain: "给“当前有没有单边趋势”打分（0~100）。大于 20 说明行情走得干脆，小于 20 多半在来回震荡，容易反复打损。" },
-  { term: "ATR14（平均真实波幅）", plain: "衡量近 14 根 K 线平均晃多大幅度。波动大的币止损放宽点，波动小的币止损收紧点，避免被正常杂波扫出局。" },
-  { term: "OI（未平仓合约量）", plain: "市场里还没平掉的合约总仓位。价格涨同时 OI 飙升 = 新钱涌入押注；高位横盘但 OI 下降 = 主力在偷偷撤退。" },
-  { term: "5m 主动买卖比", plain: "5 分钟内直接吃单买入与吃单卖出的成交额比值。大于 1.3 说明买家急着抢筹，小于 0.8 说明卖家急着砸盘。" },
-  { term: "资金费率与轧空", plain: "永续合约多空双方每 8 小时互付的“持仓利息”。费率为负时，空头要持续付钱给多头；一旦上涨，空头被逼平仓反买，会把价格推得更猛（轧空）。" },
-  { term: "2R 分批止盈", plain: "假设你这笔单子最大愿意亏 10 USDT（1R）。当浮盈达到 20 USDT（2R）时先平一半落袋，再把剩下仓位的止损移到成本价，后面几乎立于不败之地。" },
-  { term: "以损定仓", plain: "先决定“这单最多亏总资金的 1%~2%”，再反推该开多少数量。止损越远仓位越小，保证单次踩雷不会伤筋动骨。" },
-  { term: "逐仓杠杆", plain: "每笔合约单独分配保证金，最坏情况只亏掉这一单的保证金，不会把账户里其他闲钱一起拖爆。" },
-  { term: "Kill Switch（全局急停）", plain: "触发单日亏损上限或最大回撤上限，或人工点击右上角急停时，立即撤掉所有挂单、市价平仓并暂停策略自动开仓。" },
-];
+function formatRatePct(rate: number): string {
+  const num = Number.isFinite(rate) ? rate * 100 : 0;
+  return `${num.toFixed(2)}%`;
+}
 
-const FORM_FIELD_ROLES: Array<{ field: string; s1: string; s2: string }> = [
-  {
-    field: "市场（Market）",
-    s1: "可选永续合约（futures）或现货（spot）。合约支持双向做多/做空与资金费率，现货只做多。",
-    s2: "仅支持永续合约（futures），因为 OI 和资金费率都是合约市场独有数据。",
-  },
-  {
-    field: "交易对（Symbol）",
-    s1: "决定回测哪一只币的历史 K 线。可直接从自选列表挑选，也可手动输入如 SOLUSDT。",
-    s2: "决定回测哪一只异动币的 K 线、OI 与主动买卖比。新币或冷门币历史 OI 可能较短。",
-  },
-  {
-    field: "周期（Timeframe）",
-    s1: "默认 1h（波段趋势）；改小（15m）信号变多但噪音也多，改大（4h）交易次数少但趋势更稳。",
-    s2: "固定 15m，用来高频捕捉资金涌入与高位撤退的短线转折窗口。",
-  },
-  {
-    field: "K线根数 / 回测天数",
-    s1: "填 K 线根数（220~5000）。注意：前 200 根要给 EMA200 预热“热身”，真正产生交易的是第 201 根之后。",
-    s2: "填回测天数（2~28 天）。系统自动拉取对应时长的 15m K 线及币安历史 OI / 主动买卖比。",
-  },
-  {
-    field: "初始资金（USDT）",
-    s1: "模拟账户起步本金，决定单笔以损定仓的可开仓位规模和净值曲线纵坐标起点。",
-    s2: "同左，作为策略起步本金计算收益率、手续费与最大回撤金额。",
-  },
-  {
-    field: "做空 / 2A / 2B 开关",
-    s1: "勾选“允许做空”后，价格跌破 DC20 下沿且在 EMA200 下方时也会反向做空；取消则只做多。",
-    s2: "2A 捕捉暴拉轧空做多，2B 捕捉暴涨后滞涨撤退做空；可单独开启检验各自表现。",
-  },
-];
-
-function KpiCell({
+function KpiCard({
   label,
   value,
   sub,
-  className,
+  valueClassName,
+  title,
 }: {
   label: string;
   value: string;
-  sub?: string;
-  className?: string;
+  sub: string;
+  valueClassName?: string;
+  title?: string;
 }) {
   return (
-    <div className="flex flex-col justify-start rounded border border-line bg-elevated px-3 py-2.5">
-      <span className="text-xs text-muted whitespace-nowrap">{label}</span>
-      <span className={cn("num mt-1 text-base font-semibold leading-tight text-ink whitespace-nowrap", className)}>
+    <div
+      title={title}
+      className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-3 py-2.5"
+    >
+      <span className="truncate text-[11px] text-muted">{label}</span>
+      <span
+        className={cn(
+          "num mt-1 whitespace-nowrap text-[18px] font-semibold leading-tight text-ink",
+          valueClassName
+        )}
+      >
         {value}
       </span>
-      <span className="num mt-1 min-h-[18px] text-xs text-muted whitespace-nowrap">
-        {sub ?? ""}
-      </span>
+      <span className="num mt-1 truncate text-[11px] text-muted">{sub}</span>
     </div>
   );
 }
@@ -222,27 +256,25 @@ export function BacktestPage() {
   const selectedTradeKey = useBacktestStore((s) => s.selectedTradeKey);
   const selectedTradeTs = useBacktestStore((s) => s.selectedTradeTs);
   const lastConfig = useBacktestStore((s) => s.lastConfig);
+  const advancedOpen = useBacktestStore((s) => s.advancedOpen);
+  const panelCollapsed = useBacktestStore((s) => s.panelCollapsed);
+  const s1RangeMode = useBacktestStore((s) => s.s1RangeMode);
+  const storedStartDate = useBacktestStore((s) => s.startDate);
+  const storedEndDate = useBacktestStore((s) => s.endDate);
+
   const setResult = useBacktestStore((s) => s.setResult);
   const setSelectedTrade = useBacktestStore((s) => s.setSelectedTrade);
   const setLastConfig = useBacktestStore((s) => s.setLastConfig);
+  const setAdvancedOpen = useBacktestStore((s) => s.setAdvancedOpen);
+  const setPanelCollapsed = useBacktestStore((s) => s.setPanelCollapsed);
+  const setRangeDraft = useBacktestStore((s) => s.setRangeDraft);
 
-  const [panelCollapsed, setPanelCollapsed] = useState(false);
-  const [guideOpen, setGuideOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [bottomTab, setBottomTab] = useState<BottomTab>("trades");
   const [isRunning, setIsRunning] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<BacktestProgress | null>(null);
-  const chartsContainerRef = useRef<HTMLDivElement | null>(null);
-
-  const [indicators, setIndicators] = useState<KLineIndicatorsState>({
-    ma: false,
-    ema200: true,
-    boll: false,
-    dc20: true,
-    volume: true,
-    macd: false,
-    showMarkers: true,
-    showPriceLines: false,
-  });
+  const [indicators, setIndicators] = useState<KLineIndicatorsState>(DEFAULT_BT_INDICATORS);
 
   const [klineHandle, setKlineHandle] = useState<KLineChartHandle | null>(null);
   const [equityHandle, setEquityHandle] = useState<SyncedEquityChartHandle | null>(null);
@@ -266,7 +298,8 @@ export function BacktestPage() {
   const form = useForm<BacktestFormValues>({
     resolver: zodResolver(backtestFormSchema),
     defaultValues: {
-      strategy: (lastConfig?.strategy as "s1_donchian" | "s2_oi_funding" | undefined) ?? "s1_donchian",
+      strategy:
+        lastConfig?.strategy === "s2_oi_funding" ? "s2_oi_funding" : "s1_donchian",
       symbol: (lastConfig?.symbol as string | undefined) ?? "ETHUSDT",
       market: (lastConfig?.market as MarketType | undefined) ?? "futures",
       timeframe:
@@ -284,19 +317,27 @@ export function BacktestPage() {
       enableShort: lastConfig?.enableShort ?? true,
       enable2a: lastConfig?.enable2a ?? true,
       enable2b: lastConfig?.enable2b ?? true,
-      startDate: "",
-      endDate: "",
+      startDate: storedStartDate,
+      endDate: storedEndDate,
     },
   });
 
   const watchStrategy = form.watch("strategy");
   const watchSymbol = form.watch("symbol");
   const watchMarket = form.watch("market");
+  const watchInitialUsdt = form.watch("initialUsdt");
+  const watchFeeRate = form.watch("feeRate");
+  const watchSlippageRate = form.watch("slippageRate");
+  const watchEnableShort = form.watch("enableShort");
+  const watchEnable2a = form.watch("enable2a");
+  const watchEnable2b = form.watch("enable2b");
+  const watchStartDate = form.watch("startDate") ?? "";
+  const watchEndDate = form.watch("endDate") ?? "";
+
   const isS2 = watchStrategy === "s2_oi_funding";
-  const activeStrategyMeta = strategiesQuery.data?.find((s) => s.id === watchStrategy);
 
   const s1TimeframeOptions = useMemo<KLineInterval[]>(() => {
-    const allowed: KLineInterval[] = ["1m", "5m", "15m", "1h", "4h", "1d"];
+    const allowed: KLineInterval[] = ["15m", "1h", "4h", "1d"];
     const schema = strategiesQuery.data?.find((s) => s.id === "s1_donchian")?.paramsSchema;
     const tfParam = schema?.find((p) => p.key === "timeframe");
     const parsed = Array.isArray(tfParam?.options)
@@ -313,7 +354,7 @@ export function BacktestPage() {
   );
   const hasEligibleSymbol = eligibleWatchlist.length > 0;
 
-  // 自选删减或切换策略二时自动同步至合法自选币种
+  // 自选删减或切换策略时自动回退至合规自选币
   useEffect(() => {
     const normSym = normalizeBinanceSymbol(watchSymbol);
     const currentValid = eligibleWatchlist.some(
@@ -328,7 +369,7 @@ export function BacktestPage() {
       if (normSym) {
         toast.info(
           isS2
-            ? `策略二仅支持永续合约，已切换至 ${fallback.symbol}`
+            ? `主力资金异动仅支持永续合约，已切换至 ${fallback.symbol}`
             : `原选币种已不在自选池中，已切换至 ${fallback.symbol}`
         );
       }
@@ -337,19 +378,17 @@ export function BacktestPage() {
     }
   }, [eligibleWatchlist, isS2, watchSymbol, watchMarket, form]);
 
-  // 切换到策略二时自动锁定 15m 周期；切回策略一时确保周期在支持列表内
   useEffect(() => {
     if (isS2) {
       form.setValue("timeframe", "15m");
-    } else {
-      const currentTf = form.getValues("timeframe");
-      if (!s1TimeframeOptions.includes(currentTf)) {
-        form.setValue("timeframe", s1TimeframeOptions.includes("1h") ? "1h" : s1TimeframeOptions[0]);
-      }
+    } else if (!s1TimeframeOptions.includes(form.getValues("timeframe"))) {
+      form.setValue(
+        "timeframe",
+        s1TimeframeOptions.includes("1h") ? "1h" : s1TimeframeOptions[0]
+      );
     }
   }, [isS2, form, s1TimeframeOptions]);
 
-  // 监听后端 WS 推送的回测进度
   useEffect(() => {
     return eventBus.on("backtest:progress", (evt) => {
       setProgress(evt);
@@ -451,13 +490,69 @@ export function BacktestPage() {
     };
   }, [klineHandle, equityHandle, eqBySec, klineCloseBySec]);
 
+  const hasCustomAdvanced = useMemo(() => {
+    const baseChanged =
+      Number(watchInitialUsdt) !== 500 ||
+      Number(watchFeeRate) !== 0.0005 ||
+      Number(watchSlippageRate) !== 0.0003;
+    const dirChanged = isS2 ? !watchEnable2a || !watchEnable2b : !watchEnableShort;
+    return baseChanged || dirChanged;
+  }, [
+    watchInitialUsdt,
+    watchFeeRate,
+    watchSlippageRate,
+    isS2,
+    watchEnableShort,
+    watchEnable2a,
+    watchEnable2b,
+  ]);
+
+  const advancedSummary = useMemo(() => {
+    const capital = `${Number(watchInitialUsdt) || 500} U`;
+    if (isS2) {
+      const dirLabel =
+        watchEnable2a && watchEnable2b
+          ? "轧空+撤退"
+          : watchEnable2a
+            ? "仅轧空做多"
+            : watchEnable2b
+              ? "仅撤退做空"
+              : "未开启方向";
+      return `${capital} · ${dirLabel} · 费率 ${formatRatePct(Number(watchFeeRate))}`;
+    }
+    return `${capital} · ${watchEnableShort ? "允许做空" : "仅做多"} · 费率 ${formatRatePct(Number(watchFeeRate))} · 滑点 ${formatRatePct(Number(watchSlippageRate))}`;
+  }, [
+    watchInitialUsdt,
+    watchFeeRate,
+    watchSlippageRate,
+    isS2,
+    watchEnableShort,
+    watchEnable2a,
+    watchEnable2b,
+  ]);
+
+  const enabledIndicatorCount = useMemo(
+    () =>
+      INDICATOR_OPTIONS.reduce(
+        (acc, g) => acc + g.items.filter((i) => indicators[i.key]).length,
+        0
+      ),
+    [indicators]
+  );
+
   const onInvalid = (errors: FieldErrors<BacktestFormValues>) => {
     const keys = Object.keys(errors) as Array<keyof BacktestFormValues>;
     const firstKey = keys[0];
     if (!firstKey) return;
+    const hasAdvError = keys.some((k) => ADVANCED_FIELD_KEYS.includes(k));
+    if (hasAdvError) {
+      setAdvancedOpen(true);
+    }
     const msg = errors[firstKey]?.message;
     toast.error(typeof msg === "string" ? msg : "回测参数校验未通过，请检查标红字段");
-    form.setFocus(firstKey);
+    window.requestAnimationFrame(() => {
+      form.setFocus(firstKey);
+    });
   };
 
   const handleSubmit = form.handleSubmit(async (values) => {
@@ -476,11 +571,34 @@ export function BacktestPage() {
       return;
     }
 
-    const startTs = values.startDate ? new Date(`${values.startDate}T00:00:00Z`).getTime() : undefined;
-    const endTs = values.endDate ? new Date(`${values.endDate}T23:59:59.999Z`).getTime() : undefined;
-    if (startTs !== undefined && endTs !== undefined && startTs >= endTs) {
-      toast.error("开始日期必须早于结束日期");
-      return;
+    const effectiveTf: KLineInterval =
+      values.strategy === "s2_oi_funding" ? "15m" : values.timeframe;
+
+    let limit = values.limit;
+    let startTs: number | undefined;
+    let endTs: number | undefined;
+
+    if (values.strategy === "s1_donchian") {
+      if (s1RangeMode === "7d" || s1RangeMode === "30d" || s1RangeMode === "90d") {
+        const rangeDays = S1_RANGE_DAYS[s1RangeMode];
+        // 额外增加 200 根 K 线用于 EMA200 预热
+        limit = Math.min(
+          5000,
+          Math.max(220, Math.ceil((rangeDays * 86_400_000) / INTERVAL_MS_MAP[effectiveTf]) + 200)
+        );
+      } else if (s1RangeMode === "custom") {
+        if (!values.startDate || !values.endDate) {
+          toast.error("请选择完整的自定义起止日期");
+          return;
+        }
+        startTs = new Date(`${values.startDate}T00:00:00Z`).getTime();
+        endTs = new Date(`${values.endDate}T23:59:59.999Z`).getTime();
+        if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || startTs >= endTs) {
+          toast.error("开始日期必须早于结束日期");
+          return;
+        }
+        limit = 720;
+      }
     }
 
     setIsRunning(true);
@@ -490,9 +608,8 @@ export function BacktestPage() {
       strategy: values.strategy,
       symbol: normSym,
       market: effectiveMarket,
-      timeframe:
-        values.strategy === "s2_oi_funding" ? ("15m" as KLineInterval) : values.timeframe,
-      limit: values.limit,
+      timeframe: effectiveTf,
+      limit,
       days: values.days,
       initialUsdt: values.initialUsdt,
       feeRate: values.feeRate,
@@ -500,17 +617,26 @@ export function BacktestPage() {
       enableShort: values.enableShort,
       enable2a: values.enable2a,
       enable2b: values.enable2b,
-      startTs: startTs && Number.isFinite(startTs) ? startTs : undefined,
-      endTs: endTs && Number.isFinite(endTs) ? endTs : undefined,
+      startTs,
+      endTs,
     };
     setLastConfig(payload);
+    setRangeDraft({
+      s1RangeMode,
+      startDate: values.startDate ?? "",
+      endDate: values.endDate ?? "",
+    });
+
     try {
       const res = await runBacktest(payload);
       setResult(res);
+      setBottomTab("trades");
       setActiveJobId(null);
       setProgress({ jobId: res.jobId, progress: 100, stage: "回测完成", status: res.status });
       void queryClient.invalidateQueries({ queryKey: ["backtest-history"] });
-      toast.success(`回测完成：${res.metrics.tradeCount} 笔成交，总收益 ${formatPct(res.metrics.totalReturnPct)}`);
+      toast.success(
+        `回测完成：${res.metrics.tradeCount} 笔成交，总收益 ${formatPct(res.metrics.totalReturnPct)}`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "回测失败";
       toast.error(msg);
@@ -530,16 +656,92 @@ export function BacktestPage() {
     }
   };
 
-  const handleLoadHistory = async (runId: string) => {
-    try {
-      const detail = await fetchBacktestDetail(runId);
-      setResult(detail);
-      setSelectedTrade(null, null);
-      toast.success(`已加载历史回测 #${runId.slice(0, 8)}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "加载历史失败");
-    }
-  };
+  const handleLoadHistory = useCallback(
+    async (runId: string) => {
+      try {
+        const detail = await fetchBacktestDetail(runId);
+        setResult(detail);
+        setBottomTab("trades");
+        setSelectedTrade(null, null);
+        toast.success(`已加载历史回测 #${runId.slice(0, 8)}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "加载历史失败");
+      }
+    },
+    [setResult, setSelectedTrade]
+  );
+
+  const handlePrefillConfig = useCallback(
+    (item: BacktestHistoryItem) => {
+      const strat: BacktestStrategyId =
+        item.strategy === "s2_oi_funding" ? "s2_oi_funding" : "s1_donchian";
+      const cfg = item.config ?? {};
+      const targetMarket: MarketType =
+        strat === "s2_oi_funding" ? "futures" : (cfg.market ?? item.market ?? "futures");
+      const targetSym = normalizeBinanceSymbol(cfg.symbol ?? item.symbol);
+
+      const wlItems = useWatchlistStore.getState().items;
+      const eligible = strat === "s2_oi_funding" ? wlItems.filter((i) => i.market === "futures") : wlItems;
+      const exists = eligible.some(
+        (i) => normalizeBinanceSymbol(i.symbol) === targetSym && i.market === targetMarket
+      );
+      const chosen = exists ? { symbol: targetSym, market: targetMarket } : eligible[0];
+
+      const tfRaw = cfg.timeframe ?? item.timeframe;
+      const tf: "15m" | "1h" | "4h" | "1d" =
+        strat === "s2_oi_funding"
+          ? "15m"
+          : tfRaw === "15m" || tfRaw === "1h" || tfRaw === "4h" || tfRaw === "1d"
+            ? tfRaw
+            : "1h";
+
+      form.reset({
+        strategy: strat,
+        symbol: chosen ? normalizeBinanceSymbol(chosen.symbol) : "",
+        market: chosen ? chosen.market : targetMarket,
+        timeframe: tf,
+        limit: cfg.limit ?? 720,
+        days: cfg.days ?? 7,
+        initialUsdt: cfg.initialUsdt ?? 500,
+        feeRate: cfg.feeRate ?? 0.0005,
+        slippageRate: cfg.slippageRate ?? 0.0003,
+        enableShort: cfg.enableShort ?? true,
+        enable2a: cfg.enable2a ?? true,
+        enable2b: cfg.enable2b ?? true,
+        startDate: "",
+        endDate: "",
+      });
+      if (strat === "s1_donchian") {
+        setRangeDraft({ s1RangeMode: "limit", startDate: "", endDate: "" });
+      }
+      setLastConfig({
+        strategy: strat,
+        symbol: chosen ? normalizeBinanceSymbol(chosen.symbol) : "",
+        market: chosen ? chosen.market : targetMarket,
+        timeframe: tf,
+        limit: cfg.limit ?? 720,
+        days: cfg.days ?? 7,
+        initialUsdt: cfg.initialUsdt ?? 500,
+        feeRate: cfg.feeRate ?? 0.0005,
+        slippageRate: cfg.slippageRate ?? 0.0003,
+        enableShort: cfg.enableShort ?? true,
+        enable2a: cfg.enable2a ?? true,
+        enable2b: cfg.enable2b ?? true,
+      });
+      setHistoryOpen(false);
+      if (exists || !chosen) {
+        toast.success(`已回填 ${item.symbol} 参数至左侧表单`);
+      } else {
+        toast.info(`${targetSym} 已不在自选池，已回填其余参数并切换至 ${chosen.symbol}`);
+      }
+    },
+    [form, setLastConfig, setRangeDraft]
+  );
+
+  const handleResetView = useCallback(() => {
+    klineHandle?.chart.timeScale().fitContent();
+    equityHandle?.chart.timeScale().fitContent();
+  }, [klineHandle, equityHandle]);
 
   const tradeColumns = useMemo<ColumnDef<BacktestTradeRecord, unknown>[]>(
     () => [
@@ -554,7 +756,7 @@ export function BacktestPage() {
       {
         accessorKey: "side",
         header: "方向",
-        size: 88,
+        size: 84,
         cell: ({ row }) => {
           const info = formatOrderSide(row.original.side);
           return <Badge variant={info.variant}>{info.label}</Badge>;
@@ -611,31 +813,42 @@ export function BacktestPage() {
   );
 
   const metrics = result?.metrics;
+  const resultStrategyId = String(result?.config.strategy ?? "s1_donchian");
+  const resultMarket: MarketType =
+    result?.config.market === "spot" ? "spot" : "futures";
   const chartSymbol = normalizeBinanceSymbol(
     (result?.config.symbol as string | undefined) ?? form.getValues("symbol")
   );
   const chartInterval = ((result?.config.timeframe as KLineInterval | undefined) ??
     form.getValues("timeframe")) as KLineInterval;
   const errors = form.formState.errors;
+  const historyItems = historyQuery.data ?? [];
+  const recentThree = historyItems.slice(0, 3);
+  const totalFriction = metrics ? metrics.totalFees + metrics.slippageLoss : 0;
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden bg-canvas">
-      {/* 左侧可折叠参数面板 */}
+      {/* 左侧参数配置栏 */}
       <aside
         className={cn(
-          "relative flex shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-150",
-          panelCollapsed ? "w-10" : "w-[320px]"
+          "flex shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-150",
+          panelCollapsed ? "w-10" : "w-[288px]"
         )}
       >
-        <div className="flex h-11 items-center justify-between border-b border-line px-3">
-          {!panelCollapsed && (
-            <span className="text-sm font-semibold text-ink">回测参数</span>
+        <div
+          className={cn(
+            "flex h-11 shrink-0 items-center border-b border-line",
+            panelCollapsed ? "justify-center" : "justify-between px-3.5"
           )}
+        >
+          {!panelCollapsed ? (
+            <span className="text-sm font-semibold text-ink">回测配置</span>
+          ) : null}
           <Button
             size="icon"
             variant="ghost"
-            onClick={() => setPanelCollapsed((v) => !v)}
-            title={panelCollapsed ? "展开参数面板" : "折叠参数面板"}
+            onClick={() => setPanelCollapsed(!panelCollapsed)}
+            title={panelCollapsed ? "展开参数栏" : "收起参数栏"}
           >
             {panelCollapsed ? (
               <ChevronRight className="h-4 w-4" />
@@ -645,70 +858,82 @@ export function BacktestPage() {
           </Button>
         </div>
 
-        {!panelCollapsed && (
-          <div className="flex-1 overflow-y-auto p-3">
-            {strategiesQuery.isError ? (
-              <div className="mb-3 flex items-center justify-between gap-2 rounded border border-down/40 bg-down/10 px-2.5 py-2 text-xs text-down">
-                <span className="flex items-center gap-1.5">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  策略说明加载失败
-                </span>
-                <Button size="xs" variant="outline" onClick={() => void strategiesQuery.refetch()}>
-                  重试
-                </Button>
-              </div>
-            ) : null}
-
-            <form onSubmit={handleSubmit} noValidate className="space-y-2.5">
-              {/* 策略选择（严格 2 个主策略）+ 策略核心弹窗入口 */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-muted">交易策略</label>
-                  <button
+        {panelCollapsed ? (
+          <div className="mt-auto flex flex-col items-center p-1.5">
+            <Button
+              size="icon"
+              disabled={!hasEligibleSymbol || isRunning}
+              loading={isRunning}
+              onClick={() => void handleSubmit()}
+              title="使用当前参数开始回测"
+            >
+              {!isRunning ? <Play className="h-3.5 w-3.5" /> : null}
+            </Button>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} noValidate className="flex min-h-0 flex-1 flex-col">
+            <div className="flex-1 space-y-4 overflow-y-auto px-3.5 py-3.5">
+              {strategiesQuery.isError ? (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-down/40 bg-down/10 px-2.5 py-2 text-xs text-down">
+                  <span className="flex items-center gap-1.5">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    策略元数据加载失败
+                  </span>
+                  <Button
                     type="button"
-                    onClick={() => setGuideOpen(true)}
-                    className="inline-flex items-center gap-1 rounded border border-accent/40 bg-accent/10 px-2 py-0.5 text-xs font-medium text-[#7fa4ff] hover:bg-accent/20"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void strategiesQuery.refetch()}
                   >
-                    <BookOpen className="h-3.5 w-3.5" />
-                    策略核心
-                  </button>
+                    重试
+                  </Button>
                 </div>
+              ) : null}
+
+              {/* 交易策略 */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted">交易策略</label>
                 <Controller
                   control={form.control}
                   name="strategy"
                   render={({ field }) => (
-                    <Select value={field.value} onValueChange={field.onChange}>
+                    <Select
+                      disabled={isRunning}
+                      value={field.value}
+                      onValueChange={(v) => field.onChange(v as BacktestStrategyId)}
+                    >
                       <SelectTrigger>
-                        <SelectValue />
+                        <SelectValue>{BACKTEST_STRATEGY_META[field.value].name}</SelectValue>
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="s1_donchian">
-                          策略一 · 唐奇安通道突破 (1h)
-                        </SelectItem>
-                        <SelectItem value="s2_oi_funding">
-                          策略二 · OI+资金费率异动 (15m)
-                        </SelectItem>
+                        {(["s1_donchian", "s2_oi_funding"] as BacktestStrategyId[]).map(
+                          (id) => (
+                            <SelectItem key={id} value={id} className="py-2">
+                              <div className="flex flex-col gap-0.5">
+                                <span className="text-[13px] font-medium text-ink">
+                                  {BACKTEST_STRATEGY_META[id].name}
+                                </span>
+                                <span className="text-[11px] text-muted">
+                                  {BACKTEST_STRATEGY_META[id].subtitle}
+                                </span>
+                              </div>
+                            </SelectItem>
+                          )
+                        )}
                       </SelectContent>
                     </Select>
                   )}
                 />
-                {activeStrategyMeta && (
-                  <p className="text-xs leading-relaxed text-muted">
-                    {activeStrategyMeta.summary}
-                  </p>
-                )}
               </div>
 
-              {/* 交易对（严格仅限自选池选择，复用多对多标签筛选） */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-muted">交易对（仅限自选）</label>
-                  <span className="num text-[11px] text-muted">自选池 {watchlist.length} 个</span>
-                </div>
+              {/* 自选币种 */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted">自选币种</label>
                 <WatchlistSymbolSelect
                   value={watchSymbol}
                   market={watchMarket}
                   futuresOnly={isS2}
+                  disabled={isRunning}
                   error={errors.symbol?.message}
                   onChange={(sym, mkt) => {
                     form.setValue("symbol", sym, { shouldValidate: true });
@@ -716,261 +941,312 @@ export function BacktestPage() {
                   }}
                   onGoAddWatchlist={() => navigate("/terminal?picker=open")}
                 />
-                <p className="min-h-[16px] text-xs text-down">{errors.symbol?.message ?? ""}</p>
+                {errors.symbol?.message ? (
+                  <p className="text-[11px] text-down">{errors.symbol.message}</p>
+                ) : null}
               </div>
 
-              {/* 市场（随所选自选币自动绑定只读）与周期 */}
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-muted">市场（自动绑定）</label>
-                  <div className="flex h-9 items-center justify-between rounded border border-line bg-elevated px-3 text-xs">
-                    <span className="text-ink font-medium">
-                      {watchMarket === "futures" ? "永续合约" : "现货市场"}
+              {/* 周期与范围 */}
+              {isS2 ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-medium text-muted">回测范围</label>
+                    <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                      固定 15m
                     </span>
-                    <Badge variant={watchMarket === "futures" ? "accent" : "muted"}>
-                      {watchMarket === "futures" ? "FUT" : "SPOT"}
-                    </Badge>
                   </div>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-muted">周期</label>
                   <Controller
                     control={form.control}
-                    name="timeframe"
+                    name="days"
                     render={({ field }) => (
-                      <Select
-                        value={field.value}
-                        onValueChange={field.onChange}
-                        disabled={isS2}
-                      >
-                        <SelectTrigger>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {(isS2 ? (["15m"] as KLineInterval[]) : s1TimeframeOptions).map((tf) => (
-                            <SelectItem key={tf} value={tf}>
-                              {tf}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
+                      <div className={cn(isRunning && "pointer-events-none opacity-50")}>
+                        <SegmentedControl<string>
+                          fullWidth
+                          size="sm"
+                          aria-label="主力资金异动回测天数"
+                          value={String(field.value)}
+                          onValueChange={(v) => {
+                            if (!isRunning) field.onChange(Number(v));
+                          }}
+                          options={[
+                            { value: "3", label: "3天" },
+                            { value: "7", label: "7天" },
+                            { value: "14", label: "14天" },
+                            { value: "28", label: "28天" },
+                          ]}
+                        />
+                      </div>
                     )}
                   />
+                  {errors.days?.message ? (
+                    <p className="text-[11px] text-down">{errors.days.message}</p>
+                  ) : null}
                 </div>
-              </div>
-
-              {/* 策略专属参数 */}
-              {isS2 ? (
-                <div className="space-y-2 rounded border border-line bg-canvas p-2.5">
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-muted">
-                      回测天数（15m 合约 + 历史 OI，2–28 天）
-                    </label>
+              ) : (
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-muted">周期与范围</label>
+                  <div className="grid grid-cols-[2fr_3fr] gap-2">
                     <Controller
                       control={form.control}
-                      name="days"
+                      name="timeframe"
                       render={({ field }) => (
                         <Select
-                          value={String(field.value)}
-                          onValueChange={(v) => field.onChange(Number(v))}
+                          disabled={isRunning}
+                          value={field.value}
+                          onValueChange={(v) => field.onChange(v)}
                         >
-                          <SelectTrigger>
+                          <SelectTrigger size="sm" className="font-mono">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value="3">近 3 天</SelectItem>
-                            <SelectItem value="7">近 7 天</SelectItem>
-                            <SelectItem value="14">近 14 天</SelectItem>
-                            <SelectItem value="28">近 28 天</SelectItem>
+                            {s1TimeframeOptions.map((tf) => (
+                              <SelectItem key={tf} value={tf} className="font-mono">
+                                {tf}
+                              </SelectItem>
+                            ))}
                           </SelectContent>
                         </Select>
                       )}
                     />
-                    <p className="min-h-[16px] text-xs text-down">{errors.days?.message ?? ""}</p>
+                    <Select
+                      disabled={isRunning}
+                      value={s1RangeMode}
+                      onValueChange={(v) =>
+                        setRangeDraft({ s1RangeMode: v as S1RangeMode })
+                      }
+                    >
+                      <SelectTrigger size="sm">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="7d">近 7 天</SelectItem>
+                        <SelectItem value="30d">近 30 天</SelectItem>
+                        <SelectItem value="90d">近 90 天</SelectItem>
+                        <SelectItem value="custom">自定义日期</SelectItem>
+                        <SelectItem value="limit">按 K 线根数</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-ink">2A 轧空加速做多</span>
-                    <Controller
-                      control={form.control}
-                      name="enable2a"
-                      render={({ field }) => (
-                        <Switch
-                          checked={field.value}
-                          onCheckedChange={field.onChange}
-                        />
-                      )}
+
+                  {s1RangeMode === "custom" ? (
+                    <DateRangePicker
+                      size="sm"
+                      disabled={isRunning}
+                      placeholder="选择起止日期 (UTC)"
+                      value={{ start: watchStartDate, end: watchEndDate }}
+                      onChange={(next) => {
+                        form.setValue("startDate", next.start);
+                        form.setValue("endDate", next.end);
+                        setRangeDraft({ startDate: next.start, endDate: next.end });
+                      }}
                     />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-ink">2B 滞涨撤退做空</span>
-                    <Controller
-                      control={form.control}
-                      name="enable2b"
-                      render={({ field }) => (
-                        <Switch
-                          checked={field.value}
-                          onCheckedChange={field.onChange}
-                        />
-                      )}
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-2 rounded-md border border-line bg-canvas p-2.5">
-                  <FormField
-                    label="K 线根数"
-                    hint="220–5000，前 200 根预热"
-                    error={errors.limit?.message}
-                  >
-                    <Controller
-                      control={form.control}
-                      name="limit"
-                      render={({ field }) => (
-                        <NumberInput
-                          size="sm"
-                          integer
-                          stepper
-                          min={220}
-                          max={5000}
-                          step={10}
-                          value={field.value}
-                          onValueChange={field.onChange}
-                          onBlur={field.onBlur}
-                          name={field.name}
-                          invalid={Boolean(errors.limit)}
-                        />
-                      )}
-                    />
-                  </FormField>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-ink">允许顺势做空</span>
-                    <Controller
-                      control={form.control}
-                      name="enableShort"
-                      render={({ field }) => (
-                        <Switch
-                          checked={field.value}
-                          onCheckedChange={field.onChange}
-                        />
-                      )}
-                    />
-                  </div>
+                  ) : null}
+
+                  {s1RangeMode === "limit" ? (
+                    <div className="space-y-1">
+                      <Controller
+                        control={form.control}
+                        name="limit"
+                        render={({ field }) => (
+                          <NumberInput
+                            size="sm"
+                            integer
+                            stepper
+                            unit="根"
+                            min={220}
+                            max={5000}
+                            step={10}
+                            disabled={isRunning}
+                            value={field.value}
+                            onValueChange={field.onChange}
+                            onBlur={field.onBlur}
+                            name={field.name}
+                            invalid={Boolean(errors.limit)}
+                          />
+                        )}
+                      />
+                      {errors.limit?.message ? (
+                        <p className="text-[11px] text-down">{errors.limit.message}</p>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               )}
 
-              <FormField label="回测日期区间（可选 UTC）">
-                <DateRangePicker
-                  size="sm"
-                  placeholder="不限（使用最新 K 线）"
-                  value={{
-                    start: form.watch("startDate") ?? "",
-                    end: form.watch("endDate") ?? "",
-                  }}
-                  onChange={(next) => {
-                    form.setValue("startDate", next.start);
-                    form.setValue("endDate", next.end);
-                  }}
-                />
-              </FormField>
-
-              {/* 资金与成本 */}
-              <FormField
-                label="初始资金"
-                hint="≥ 10 USDT"
-                error={errors.initialUsdt?.message}
-              >
-                <Controller
-                  control={form.control}
-                  name="initialUsdt"
-                  render={({ field }) => (
-                    <NumberInput
-                      size="sm"
-                      unit="USDT"
-                      min={10}
-                      step={50}
-                      value={field.value}
-                      onValueChange={field.onChange}
-                      onBlur={field.onBlur}
-                      name={field.name}
-                      invalid={Boolean(errors.initialUsdt)}
-                    />
-                  )}
-                />
-              </FormField>
-
-              <div className="grid grid-cols-2 gap-2">
-                <FormField label="手续费率" hint="0–0.02" error={errors.feeRate?.message}>
-                  <Controller
-                    control={form.control}
-                    name="feeRate"
-                    render={({ field }) => (
-                      <NumberInput
-                        size="sm"
-                        min={0}
-                        max={0.02}
-                        step={0.0001}
-                        value={field.value}
-                        onValueChange={field.onChange}
-                        onBlur={field.onBlur}
-                        name={field.name}
-                        invalid={Boolean(errors.feeRate)}
-                      />
+              {/* 高级参数（默认折叠，无外框） */}
+              <div className="space-y-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOpen(!advancedOpen)}
+                  className="flex w-full items-center justify-between gap-2 text-left transition-colors hover:text-ink"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-ink">
+                    {advancedOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
                     )}
-                  />
-                </FormField>
-                <FormField label="滑点率" hint="0–0.02" error={errors.slippageRate?.message}>
-                  <Controller
-                    control={form.control}
-                    name="slippageRate"
-                    render={({ field }) => (
-                      <NumberInput
-                        size="sm"
-                        min={0}
-                        max={0.02}
-                        step={0.0001}
-                        value={field.value}
-                        onValueChange={field.onChange}
-                        onBlur={field.onBlur}
-                        name={field.name}
-                        invalid={Boolean(errors.slippageRate)}
-                      />
-                    )}
-                  />
-                </FormField>
-              </div>
+                    高级参数
+                    {hasCustomAdvanced ? (
+                      <span className="h-1.5 w-1.5 rounded-full bg-accent" title="已修改默认参数" />
+                    ) : null}
+                  </span>
+                </button>
 
-              {/* 运行 / 取消 + 进度条 */}
-              <div className="flex gap-2 pt-1">
-                <Button type="submit" className="flex-1" disabled={!hasEligibleSymbol} loading={isRunning}>
-                  {!isRunning ? <Play className="h-3.5 w-3.5" /> : null}
-                  {isRunning ? "回测计算中…" : "开始回测"}
-                </Button>
-                {isRunning && activeJobId && activeJobId !== "pending" && (
-                  <Button
-                    type="button"
-                    variant="danger"
-                    size="icon"
-                    onClick={handleCancel}
-                    title="取消回测"
-                  >
-                    <Square className="h-3.5 w-3.5" />
-                  </Button>
+                {!advancedOpen ? (
+                  <p className="num truncate pl-5 text-[11px] text-muted">{advancedSummary}</p>
+                ) : (
+                  <div className="space-y-3 pt-1">
+                    {isS2 ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs text-ink">主力轧空（做多）</span>
+                          <Controller
+                            control={form.control}
+                            name="enable2a"
+                            render={({ field }) => (
+                              <Switch
+                                checked={field.value}
+                                disabled={isRunning}
+                                onCheckedChange={field.onChange}
+                              />
+                            )}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs text-ink">高位撤退（做空）</span>
+                          <Controller
+                            control={form.control}
+                            name="enable2b"
+                            render={({ field }) => (
+                              <Switch
+                                checked={field.value}
+                                disabled={isRunning}
+                                onCheckedChange={field.onChange}
+                              />
+                            )}
+                          />
+                        </div>
+                        {errors.enable2a?.message ? (
+                          <p className="text-[11px] text-down">{errors.enable2a.message}</p>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs text-ink">允许顺势做空</span>
+                        <Controller
+                          control={form.control}
+                          name="enableShort"
+                          render={({ field }) => (
+                            <Switch
+                              checked={field.value}
+                              disabled={isRunning}
+                              onCheckedChange={field.onChange}
+                            />
+                          )}
+                        />
+                      </div>
+                    )}
+
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium text-muted">初始资金</label>
+                      <Controller
+                        control={form.control}
+                        name="initialUsdt"
+                        render={({ field }) => (
+                          <NumberInput
+                            size="sm"
+                            unit="USDT"
+                            min={10}
+                            step={50}
+                            disabled={isRunning}
+                            value={field.value}
+                            onValueChange={field.onChange}
+                            onBlur={field.onBlur}
+                            name={field.name}
+                            invalid={Boolean(errors.initialUsdt)}
+                          />
+                        )}
+                      />
+                      {errors.initialUsdt?.message ? (
+                        <p className="text-[11px] text-down">{errors.initialUsdt.message}</p>
+                      ) : null}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <label className="text-xs font-medium text-muted">手续费率</label>
+                        <Controller
+                          control={form.control}
+                          name="feeRate"
+                          render={({ field }) => (
+                            <NumberInput
+                              size="sm"
+                              min={0}
+                              max={0.02}
+                              step={0.0001}
+                              disabled={isRunning}
+                              value={field.value}
+                              onValueChange={field.onChange}
+                              onBlur={field.onBlur}
+                              name={field.name}
+                              invalid={Boolean(errors.feeRate)}
+                            />
+                          )}
+                        />
+                        {errors.feeRate?.message ? (
+                          <p className="text-[11px] text-down">{errors.feeRate.message}</p>
+                        ) : null}
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-xs font-medium text-muted">滑点率</label>
+                        <Controller
+                          control={form.control}
+                          name="slippageRate"
+                          render={({ field }) => (
+                            <NumberInput
+                              size="sm"
+                              min={0}
+                              max={0.02}
+                              step={0.0001}
+                              disabled={isRunning}
+                              value={field.value}
+                              onValueChange={field.onChange}
+                              onBlur={field.onBlur}
+                              name={field.name}
+                              invalid={Boolean(errors.slippageRate)}
+                            />
+                          )}
+                        />
+                        {errors.slippageRate?.message ? (
+                          <p className="text-[11px] text-down">{errors.slippageRate.message}</p>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
                 )}
               </div>
+            </div>
 
-              {progress && (isRunning || progress.status === "FAILED") && (
-                <div className="space-y-1 rounded border border-line bg-canvas p-2">
-                  <div className="flex items-center justify-between text-xs">
+            {/* 底部固定执行区 */}
+            <div className="mt-auto shrink-0 space-y-2 border-t border-line/70 p-3">
+              {progress && (isRunning || progress.status === "FAILED") ? (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
                     <span
-                      className={
+                      className={cn(
+                        "truncate",
                         progress.status === "FAILED" ? "text-down" : "text-muted"
-                      }
+                      )}
                     >
                       {progress.stage}
                     </span>
-                    <span className="num text-ink">{Math.round(progress.progress)}%</span>
+                    <span className="num shrink-0 text-ink">
+                      {Math.round(progress.progress)}%
+                    </span>
                   </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded bg-elevated">
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-elevated">
                     <div
                       className={cn(
                         "h-full transition-all duration-150",
@@ -980,358 +1256,393 @@ export function BacktestPage() {
                     />
                   </div>
                 </div>
-              )}
-            </form>
+              ) : null}
 
-            {/* 历史回测列表 */}
-            <div className="mt-5 border-t border-line pt-3">
-              <div className="mb-2 flex items-center justify-between text-xs font-medium text-muted">
-                <span className="flex items-center gap-1.5">
-                  <History className="h-3.5 w-3.5" />
-                  历史回测记录
-                </span>
-                {historyQuery.isError ? (
-                  <button
+              <div className="flex gap-2">
+                <Button
+                  type="submit"
+                  className="flex-1"
+                  disabled={!hasEligibleSymbol}
+                  loading={isRunning}
+                >
+                  {!isRunning ? <Play className="h-3.5 w-3.5" /> : null}
+                  {isRunning ? "回测计算中…" : "开始回测"}
+                </Button>
+                {isRunning && activeJobId && activeJobId !== "pending" ? (
+                  <Button
                     type="button"
-                    className="text-down hover:underline"
-                    onClick={() => void historyQuery.refetch()}
+                    variant="danger"
+                    size="icon"
+                    onClick={handleCancel}
+                    title="取消回测"
                   >
-                    重试
-                  </button>
+                    <Square className="h-3.5 w-3.5" />
+                  </Button>
                 ) : null}
               </div>
-              {historyQuery.isError ? (
-                <div className="flex items-center justify-between rounded border border-down/40 bg-down/10 px-2.5 py-2 text-xs text-down">
-                  <span>历史记录加载失败</span>
-                  <Button size="xs" variant="outline" onClick={() => void historyQuery.refetch()}>
-                    <RefreshCw className="h-3 w-3" />
-                  </Button>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {historyQuery.data?.length ? (
-                    historyQuery.data.slice(0, 12).map((item) => (
+            </div>
+          </form>
+        )}
+      </aside>
+
+      {/* 右侧主复盘区 */}
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* 44px 顶部结果头栏 */}
+        <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line bg-panel px-3.5">
+          {result && metrics ? (
+            <div className="flex min-w-0 items-center gap-2 text-xs">
+              <span className="shrink-0 font-mono text-sm font-semibold text-ink">
+                {chartSymbol}
+              </span>
+              <span
+                className={cn(
+                  "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium",
+                  resultMarket === "futures"
+                    ? "bg-accent/15 text-[#7fa4ff]"
+                    : "bg-elevated text-muted"
+                )}
+              >
+                {resultMarket === "futures" ? "永续" : "现货"}
+              </span>
+              <span className="text-muted">·</span>
+              <span className="shrink-0 text-ink">
+                {getBacktestStrategyName(resultStrategyId)}
+              </span>
+              <span className="text-muted">·</span>
+              <span className="num shrink-0 text-ink">{chartInterval}</span>
+              <span className="num hidden truncate text-muted lg:inline">
+                {metrics.startTime} ~ {metrics.endTime} ({metrics.barCount} 根)
+              </span>
+              {result.note ? (
+                <span
+                  title={result.note}
+                  className="inline-flex shrink-0 items-center text-warn"
+                >
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                </span>
+              ) : null}
+            </div>
+          ) : (
+            <span className="text-sm font-semibold text-ink">策略回测与复盘</span>
+          )}
+
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setHistoryOpen(true)}
+            className="shrink-0"
+          >
+            <Clock className="h-3.5 w-3.5" />
+            <span>
+              历史 (<span className="num">{historyItems.length}</span>)
+            </span>
+          </Button>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-3">
+          {!result ? (
+            <div className="flex h-full min-h-[420px] flex-col items-center justify-center gap-4 rounded-lg border border-dashed border-line bg-panel/40 p-8 text-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-full border border-line bg-elevated text-muted">
+                <BarChart3 className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-base font-medium text-ink">准备就绪，等待回测</p>
+                <p className="text-xs text-muted">
+                  在左侧选定策略与自选币种后点击开始回测
+                </p>
+              </div>
+              <Button
+                type="button"
+                disabled={!hasEligibleSymbol || isRunning}
+                loading={isRunning}
+                onClick={() => void handleSubmit()}
+              >
+                {!isRunning ? <Play className="h-3.5 w-3.5" /> : null}
+                立即使用当前参数回测
+              </Button>
+
+              {recentThree.length > 0 ? (
+                <div className="mt-4 w-full max-w-2xl space-y-2 text-left">
+                  <div className="text-[11px] font-medium text-muted">最近回测</div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {recentThree.map((item) => (
                       <button
                         key={item.runId}
                         type="button"
-                        onClick={() => handleLoadHistory(item.runId)}
-                        className={cn(
-                          "flex w-full flex-col gap-0.5 rounded border px-2.5 py-2 text-left transition-colors",
-                          result?.runId === item.runId
-                            ? "border-accent bg-accent/10"
-                            : "border-line bg-canvas hover:bg-hover"
-                        )}
+                        onClick={() => void handleLoadHistory(item.runId)}
+                        className="flex flex-col gap-1 rounded-md border border-line/70 bg-panel px-3 py-2.5 text-left transition-colors hover:border-line-strong hover:bg-hover/60"
                       >
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-medium text-ink">
-                            {item.symbol} · {item.timeframe}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-mono text-xs font-medium text-ink">
+                            {item.symbol}
                           </span>
                           <span
                             className={cn(
-                              "num font-semibold",
+                              "num shrink-0 text-xs font-semibold",
                               pnlColorClass(item.metrics.totalReturnPct)
                             )}
                           >
                             {formatPct(item.metrics.totalReturnPct)}
                           </span>
                         </div>
-                        <div className="flex items-center justify-between text-xs text-muted">
-                          <span>
-                            {item.strategy === "s1_donchian" ? "策略一" : "策略二"} ·{" "}
-                            <span className="num">{item.metrics.tradeCount}</span>笔
+                        <div className="flex items-center justify-between text-[11px] text-muted">
+                          <span className="truncate">
+                            {getBacktestStrategyName(item.strategy)} · {item.timeframe}
                           </span>
-                          <span className="num">{formatTime(item.createdAtTs)}</span>
+                          <span className="num shrink-0">{item.metrics.tradeCount} 笔</span>
                         </div>
                       </button>
-                    ))
-                  ) : (
-                    <p className="py-3 text-center text-xs text-muted">暂无历史回测</p>
-                  )}
+                    ))}
+                  </div>
                 </div>
-              )}
+              ) : null}
             </div>
-          </div>
-        )}
-      </aside>
-
-      {/* 右侧主分析区（各区块 shrink-0 保证纵向自然滚动不压扁图表） */}
-      <main className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
-        {!result ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded border border-dashed border-line bg-panel/50 p-8 text-center">
-            <p className="text-base font-medium text-ink">尚未执行回测</p>
-            <p className="max-w-md text-sm text-muted">
-              在左侧选择交易策略、币种与初始资金（USDT），点击「开始回测」。可点击「策略核心」查看通俗易懂的指标与参数说明，回测完成后支持净值曲线动态生成与 K 线联动复盘。
-            </p>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={() => setGuideOpen(true)}>
-                <BookOpen className="h-3.5 w-3.5" />
-                查看策略核心
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <>
-            {/* 9 格核心 KPI 条（统一顶部对齐与水平基线，1440 下两行展示不折行） */}
-            {metrics && (
-              <div className="shrink-0 space-y-2">
-                <div className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-5 2xl:grid-cols-9">
-                  <KpiCell
+          ) : (
+            <div className="space-y-3">
+              {/* 单行 5 格核心 KPI 条 */}
+              {metrics ? (
+                <div className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-5">
+                  <KpiCard
                     label="总收益率"
                     value={formatPct(metrics.totalReturnPct)}
-                    sub={`期末 ${formatUsdt(metrics.finalEquity)} USDT`}
-                    className={pnlColorClass(metrics.totalReturnPct)}
+                    sub={`期末 ${formatUsdt(metrics.finalEquity)} U · 基准 ${formatPct(metrics.buyAndHoldPct)}`}
+                    valueClassName={pnlColorClass(metrics.totalReturnPct)}
                   />
-                  <KpiCell
-                    label="年化收益率"
-                    value={formatPct(metrics.annualizedReturnPct)}
-                    className={pnlColorClass(metrics.annualizedReturnPct)}
-                  />
-                  <KpiCell
-                    label="买入持有基准"
-                    value={formatPct(metrics.buyAndHoldPct)}
-                    className={pnlColorClass(metrics.buyAndHoldPct)}
-                  />
-                  <KpiCell
+                  <KpiCard
                     label="最大回撤"
                     value={formatPct(-Math.abs(metrics.maxDrawdownPct), 2, false)}
-                    className="text-down"
+                    sub={`夏普 ${metrics.sharpeRatio.toFixed(2)} · 索提诺 ${metrics.sortinoRatio.toFixed(2)}`}
+                    valueClassName="text-down"
                   />
-                  <KpiCell label="夏普比率" value={metrics.sharpeRatio.toFixed(2)} />
-                  <KpiCell label="索提诺比率" value={metrics.sortinoRatio.toFixed(2)} />
-                  <KpiCell
+                  <KpiCard
                     label="胜率"
                     value={formatPct(metrics.winRatePct, 1, false)}
-                    sub={`${metrics.winTrades}胜 / ${metrics.lossTrades}负`}
+                    sub={`${metrics.winTrades} 胜 / ${metrics.lossTrades} 负`}
                   />
-                  <KpiCell
+                  <KpiCard
                     label="盈亏比 (PF)"
                     value={metrics.profitFactor.toFixed(2)}
-                    sub={`连亏最多 ${metrics.maxConsecutiveLosses}`}
+                    sub={`最大连亏 ${metrics.maxConsecutiveLosses} 次`}
                   />
-                  <KpiCell
+                  <KpiCard
                     label="交易笔数"
-                    value={`${metrics.tradeCount}`}
-                    sub={`平仓 ${metrics.closedTrades} 笔`}
+                    value={`${metrics.tradeCount} 笔`}
+                    sub={`总磨损 ${formatUsdt(totalFriction)} U`}
+                    title={`手续费 ${formatUsdt(metrics.totalFees, 4)} U · 滑点 ${formatUsdt(metrics.slippageLoss, 4)} U · 资金费 ${formatSignedUsdt(metrics.fundingPnl, 4)} U · 年化收益 ${formatPct(metrics.annualizedReturnPct)}`}
                   />
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-panel px-3 py-2 text-xs text-muted">
-                  <div className="flex flex-wrap items-center gap-3 num">
-                    <span>
-                      本金 <strong className="text-ink">{formatUsdt(metrics.initialUsdt)} USDT</strong>
-                    </span>
-                    <span>
-                      手续费 <strong className="text-ink">{formatUsdt(metrics.totalFees, 4)} USDT</strong>
-                    </span>
-                    <span>
-                      滑点损耗 <strong className="text-ink">{formatUsdt(metrics.slippageLoss, 4)} USDT</strong>
-                    </span>
-                    <span>
-                      资金费盈亏{" "}
-                      <strong className={pnlColorClass(metrics.fundingPnl)}>
-                        {formatSignedUsdt(metrics.fundingPnl, 4)} USDT
-                      </strong>
-                    </span>
-                    <span>K 线 {metrics.barCount} 根</span>
-                    <span>
-                      {metrics.startTime} ~ {metrics.endTime}
-                    </span>
-                  </div>
-                  {result.note && <Badge variant="warn">{result.note}</Badge>}
-                </div>
-              </div>
-            )}
+              ) : null}
 
-            {/* 上下严格联动的 K 线图与净值/水下回撤图 */}
-            <div
-              ref={chartsContainerRef}
-              className="shrink-0 overflow-hidden rounded border border-line bg-panel"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-elevated px-3 py-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-ink">
+              {/* 双向联动双图卡片 */}
+              <div className="overflow-hidden rounded-lg border border-line bg-panel">
+                <div className="flex h-9 items-center justify-between border-b border-line bg-elevated px-3 text-xs">
+                  <span className="font-mono font-medium text-ink">
                     {chartSymbol} · {chartInterval}
                   </span>
-                  <span className="text-muted">与下方净值曲线双向联动（缩放 / 拖拽 / 十字光标）</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1">
-                  {(
-                    [
-                      ["ema200", "EMA200"],
-                      ["dc20", "DC20"],
-                      ["ma", "MA"],
-                      ["boll", "BOLL"],
-                      ["volume", "VOL"],
-                      ["macd", "MACD"],
-                      ["showMarkers", "买卖点"],
-                    ] as const
-                  ).map(([key, label]) => (
+                  <div className="flex items-center gap-1.5">
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          className="group flex h-7 items-center gap-1 rounded border border-line bg-control px-2 text-xs text-ink transition-colors hover:border-line-strong data-[state=open]:border-accent"
+                        >
+                          <span>
+                            指标 (<span className="num">{enabledIndicatorCount}</span>)
+                          </span>
+                          <ChevronDown className="h-3 w-3 text-muted transition-transform duration-150 group-data-[state=open]:rotate-180" />
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent align="end" className="w-[196px] p-1.5">
+                        <div className="space-y-1">
+                          {INDICATOR_OPTIONS.map((group, gIdx) => (
+                            <div
+                              key={group.title}
+                              className={gIdx > 0 ? "border-t border-line-subtle pt-1" : ""}
+                            >
+                              <div className="px-2 py-0.5 text-[11px] font-medium text-muted">
+                                {group.title}
+                              </div>
+                              {group.items.map(({ key, label }) => {
+                                const checked = indicators[key];
+                                return (
+                                  <button
+                                    key={key}
+                                    type="button"
+                                    onClick={() =>
+                                      setIndicators((prev) => ({
+                                        ...prev,
+                                        [key]: !prev[key],
+                                      }))
+                                    }
+                                    className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs text-ink transition-colors hover:bg-hover"
+                                  >
+                                    <span
+                                      className={cn(
+                                        "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border transition-colors",
+                                        checked
+                                          ? "border-accent bg-accent text-white"
+                                          : "border-line-strong bg-control"
+                                      )}
+                                    >
+                                      {checked ? (
+                                        <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                      ) : null}
+                                    </span>
+                                    <span>{label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ))}
+                          <div className="flex justify-end border-t border-line-subtle px-1 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => setIndicators({ ...DEFAULT_BT_INDICATORS })}
+                              className="rounded px-2 py-0.5 text-xs text-muted hover:bg-hover hover:text-ink"
+                            >
+                              重置默认
+                            </button>
+                          </div>
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+
                     <button
-                      key={key}
                       type="button"
-                      onClick={() =>
-                        setIndicators((prev) => ({ ...prev, [key]: !prev[key] }))
-                      }
-                      className={cn(
-                        "rounded px-2 py-0.5 text-xs border transition-colors",
-                        indicators[key]
-                          ? "border-accent bg-accent/15 text-ink"
-                          : "border-transparent text-muted hover:text-ink"
-                      )}
+                      onClick={handleResetView}
+                      title="重置双图视角"
+                      aria-label="重置双图视角"
+                      className="flex h-7 w-7 items-center justify-center rounded border border-line bg-control text-muted transition-colors hover:border-line-strong hover:text-ink"
                     >
-                      {label}
+                      <Maximize2 className="h-3.5 w-3.5" />
                     </button>
-                  ))}
+                  </div>
+                </div>
+
+                <div className="h-[310px] w-full border-b border-line">
+                  <KLineChart
+                    symbol={chartSymbol}
+                    interval={chartInterval}
+                    bars={result.klines}
+                    indicators={indicators}
+                    markers={result.markers}
+                    live={false}
+                    onChartReady={setKlineHandle}
+                  />
+                </div>
+
+                <div className="h-[190px] w-full">
+                  <SyncedEquityChart
+                    equityCurve={result.equityCurve}
+                    drawdownCurve={result.drawdownCurve}
+                    initialUsdt={result.metrics.initialUsdt}
+                    replayKey={result.runId}
+                    onChartReady={setEquityHandle}
+                    onReplayingChange={handleReplayingChange}
+                  />
                 </div>
               </div>
 
-              <div className="h-[340px] w-full border-b border-line">
-                <KLineChart
-                  symbol={chartSymbol}
-                  interval={chartInterval}
-                  bars={result.klines}
-                  indicators={indicators}
-                  markers={result.markers}
-                  live={false}
-                  onChartReady={setKlineHandle}
-                />
-              </div>
+              {/* 合并 4 Tab 复盘面板 */}
+              <div className="overflow-hidden rounded-lg border border-line bg-panel">
+                <div className="flex items-center justify-between gap-2 border-b border-line px-3">
+                  <Tabs
+                    value={bottomTab}
+                    onValueChange={(v) => setBottomTab(v as BottomTab)}
+                  >
+                    <TabsList className="border-b-0">
+                      <TabsTrigger value="trades" className="py-2 text-xs">
+                        成交明细 (<span className="num">{result.trades.length}</span>)
+                      </TabsTrigger>
+                      <TabsTrigger value="pnl" className="py-2 text-xs">
+                        盈亏分布
+                      </TabsTrigger>
+                      <TabsTrigger value="holding" className="py-2 text-xs">
+                        持仓时长
+                      </TabsTrigger>
+                      <TabsTrigger value="monthly" className="py-2 text-xs">
+                        月度热力
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
 
-              <div className="h-[270px] w-full">
-                <SyncedEquityChart
-                  equityCurve={result.equityCurve}
-                  drawdownCurve={result.drawdownCurve}
-                  initialUsdt={result.metrics.initialUsdt}
-                  replayKey={result.runId}
-                  onChartReady={setEquityHandle}
-                  onReplayingChange={handleReplayingChange}
-                />
-              </div>
-            </div>
+                  <div className="flex shrink-0 items-center gap-2 text-xs text-muted">
+                    {bottomTab === "trades" && selectedTradeTs !== null ? (
+                      <>
+                        <span className="num text-ink">
+                          当前聚焦：{formatFullTime(selectedTradeTs)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTrade(null, null)}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover hover:text-ink"
+                        >
+                          <X className="h-3 w-3" />
+                          清除聚焦
+                        </button>
+                      </>
+                    ) : bottomTab === "pnl" ? (
+                      <span>单位: USDT / 笔</span>
+                    ) : bottomTab === "holding" ? (
+                      <span>横轴: 小时 · 纵轴: USDT</span>
+                    ) : bottomTab === "monthly" ? (
+                      <span>单位: %</span>
+                    ) : null}
+                  </div>
+                </div>
 
-            {/* ECharts 3 Tab 诊断图 */}
-            <div className="shrink-0">
-              <BacktestCharts
-                monthlyReturns={result.monthlyReturns}
-                pnlDistribution={result.pnlDistribution}
-                holdingScatter={result.holdingScatter}
-              />
-            </div>
-
-            {/* 虚拟滚动成交明细表（点击行双向聚焦图表并滚入可视区） */}
-            <div className="shrink-0 space-y-1.5 pb-2">
-              <div className="flex items-center justify-between text-xs text-muted">
-                <span>
-                  成交明细（共 <strong className="num text-ink">{result.trades.length}</strong>{" "}
-                  笔 · 点击任意行在上方双图中定位该时刻）
-                </span>
-                {selectedTradeTs !== null && (
-                  <span className="num text-ink">
-                    当前聚焦: {formatFullTime(selectedTradeTs)}
-                  </span>
+                {bottomTab === "trades" ? (
+                  <VirtualDataTable
+                    data={result.trades}
+                    columns={tradeColumns}
+                    heightClassName="h-[300px]"
+                    className="rounded-none border-0"
+                    resetSortKey={result.runId}
+                    getRowKey={(row) => tradeRowKey(row)}
+                    selectedRowKey={selectedTradeKey}
+                    onRowClick={(row) => {
+                      const key = tradeRowKey(row);
+                      const stepMs = INTERVAL_MS_MAP[chartInterval];
+                      const range = {
+                        from: toUtcSec(row.ts - stepMs * 20),
+                        to: toUtcSec(row.ts + stepMs * 20),
+                      };
+                      setSelectedTrade(key, row.ts);
+                      try {
+                        klineHandle?.chart.timeScale().setVisibleRange(range);
+                        equityHandle?.chart.timeScale().setVisibleRange(range);
+                      } catch {
+                        // 忽略超出图表边界时的瞬态范围错误
+                      }
+                    }}
+                    emptyText="本次回测区间未触发交易信号"
+                  />
+                ) : (
+                  <BacktestCharts
+                    activeChart={bottomTab}
+                    monthlyReturns={result.monthlyReturns}
+                    pnlDistribution={result.pnlDistribution}
+                    holdingScatter={result.holdingScatter}
+                  />
                 )}
               </div>
-              <VirtualDataTable
-                data={result.trades}
-                columns={tradeColumns}
-                heightClassName="h-[320px]"
-                resetSortKey={result.runId}
-                getRowKey={(row) => tradeRowKey(row)}
-                selectedRowKey={selectedTradeKey}
-                onRowClick={(row) => {
-                  const key = tradeRowKey(row);
-                  const stepMs = INTERVAL_MS_MAP[chartInterval];
-                  setSelectedTrade(key, row.ts);
-                  klineHandle?.focusRange(row.ts, row.ts, stepMs);
-                  equityHandle?.focusRange(row.ts, row.ts, stepMs);
-                  chartsContainerRef.current?.scrollIntoView({
-                    behavior: "smooth",
-                    block: "nearest",
-                  });
-                }}
-                emptyText="本次回测区间未触发交易信号"
-              />
             </div>
-          </>
-        )}
+          )}
+        </div>
       </main>
 
-      {/* 「策略核心」通俗白话解释弹窗 */}
-      <Dialog open={guideOpen} onOpenChange={setGuideOpen}>
-        <DialogContent className="max-h-[85vh] w-[min(94vw,760px)] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>策略核心说明（通俗版）</DialogTitle>
-            <DialogDescription>
-              所有专有名词、指标与表单字段的作用都用白话说明，方便快速理解回测逻辑。
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-4 text-sm">
-            <section className="grid gap-2 md:grid-cols-2">
-              <div className="rounded border border-line bg-canvas p-3">
-                <div className="mb-1 flex items-center gap-1.5 font-semibold text-ink">
-                  <Badge variant="accent">策略一</Badge>
-                  唐奇安通道突破 (1h)
-                </div>
-                <p className="text-xs leading-relaxed text-muted">
-                  核心思路：<strong className="text-ink">顺大势、做突破、截亏损、让利润奔跑</strong>。
-                  只有价格站在长期均线（EMA200）同侧、趋势有劲（ADX14 &gt; 20）且放量冲破前 20 根高低点（DC20）才入场；出场用更灵敏的 DC10 加波动止损动态跟踪，不猜顶也不死扛。
-                </p>
-              </div>
-              <div className="rounded border border-line bg-canvas p-3">
-                <div className="mb-1 flex items-center gap-1.5 font-semibold text-ink">
-                  <Badge variant="warn">策略二</Badge>
-                  OI + 资金费率异动 (15m)
-                </div>
-                <p className="text-xs leading-relaxed text-muted">
-                  核心思路：<strong className="text-ink">看钱往哪边急着跑</strong>。
-                  2A 在资金涌入（OI 飙升）、买盘凶猛（5m 主动买卖比高）时顺势追轧空；2B 在币价暴涨后出现滞涨、OI 回落（主力撤退）且卖盘压制时做空，并配合 2R 分批止盈。
-                </p>
-              </div>
-            </section>
-
-            <section className="space-y-2">
-              <h4 className="font-semibold text-ink">每个表单字段在策略里起什么作用？</h4>
-              <div className="overflow-hidden rounded border border-line">
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead className="bg-elevated text-muted">
-                    <tr>
-                      <th className="w-36 px-3 py-2 font-medium">表单项</th>
-                      <th className="px-3 py-2 font-medium">策略一中的作用</th>
-                      <th className="px-3 py-2 font-medium">策略二中的作用</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {FORM_FIELD_ROLES.map((item) => (
-                      <tr key={item.field} className="border-t border-line/70">
-                        <td className="px-3 py-2 font-medium text-ink">{item.field}</td>
-                        <td className="px-3 py-2 text-muted leading-relaxed">{item.s1}</td>
-                        <td className="px-3 py-2 text-muted leading-relaxed">{item.s2}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            <section className="space-y-2">
-              <h4 className="font-semibold text-ink">专有名词与指标白话词典</h4>
-              <div className="grid gap-2 md:grid-cols-2">
-                {TERM_GLOSSARY.map((item) => (
-                  <div
-                    key={item.term}
-                    className="rounded border border-line bg-canvas px-3 py-2.5"
-                  >
-                    <div className="text-xs font-medium text-ink">{item.term}</div>
-                    <p className="mt-1 text-xs leading-relaxed text-muted">
-                      {item.plain}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </section>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <BacktestHistoryDrawer
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        items={historyItems}
+        activeRunId={result?.runId ?? null}
+        isLoading={historyQuery.isLoading}
+        isError={historyQuery.isError}
+        onRetry={() => void historyQuery.refetch()}
+        onSelectRun={(runId) => void handleLoadHistory(runId)}
+        onPrefillConfig={handlePrefillConfig}
+      />
     </div>
   );
 }

@@ -1,22 +1,25 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import * as echarts from "echarts";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { HoldingPoint, MonthlyReturn, PnlBucket } from "@/types/backtest";
+import { cn } from "@/utils/cn";
 
-type ChartTab = "monthly" | "pnl" | "holding";
+export type BacktestDiagnosticTab = "pnl" | "holding" | "monthly";
 
 interface BacktestChartsProps {
+  activeChart: BacktestDiagnosticTab;
   monthlyReturns: MonthlyReturn[];
   pnlDistribution: PnlBucket[];
   holdingScatter: HoldingPoint[];
+  className?: string;
 }
 
 export function BacktestCharts({
+  activeChart,
   monthlyReturns,
   pnlDistribution,
   holdingScatter,
+  className,
 }: BacktestChartsProps) {
-  const [tab, setTab] = useState<ChartTab>("monthly");
   const containerRef = useRef<HTMLDivElement | null>(null);
   const instanceRef = useRef<echarts.ECharts | null>(null);
 
@@ -49,15 +52,15 @@ export function BacktestCharts({
       fontSize: 12,
     };
 
-    if (tab === "monthly") {
+    if (activeChart === "monthly") {
       if (!monthlyReturns.length) {
         chart.clear();
         chart.setOption({
           title: {
-            text: "暂无月度收益数据",
+            text: "回测周期不足，暂无月度收益统计",
             left: "center",
             top: "middle",
-            textStyle: { color: "#848E9C", fontSize: 14, fontWeight: "normal" },
+            textStyle: { color: "#848E9C", fontSize: 13, fontWeight: "normal" },
           },
         });
         return;
@@ -96,7 +99,7 @@ export function BacktestCharts({
               return `${label}<br/>月收益率: <b>${v[2] >= 0 ? "+" : ""}${v[2].toFixed(2)}%</b>`;
             },
           },
-          grid: { left: 56, right: 20, top: 36, bottom: 66 },
+          grid: { left: 56, right: 20, top: 38, bottom: 68 },
           xAxis: {
             type: "category",
             data: months.map((m) => `${m}月`),
@@ -107,6 +110,7 @@ export function BacktestCharts({
           yAxis: {
             type: "category",
             name: "年份",
+            nameGap: 12,
             nameTextStyle: baseText,
             data: years,
             axisLabel: baseText,
@@ -151,7 +155,7 @@ export function BacktestCharts({
       return;
     }
 
-    if (tab === "pnl") {
+    if (activeChart === "pnl") {
       if (!pnlDistribution.length) {
         chart.clear();
         chart.setOption({
@@ -159,7 +163,7 @@ export function BacktestCharts({
             text: "暂无单笔盈亏分布数据",
             left: "center",
             top: "middle",
-            textStyle: { color: "#848E9C", fontSize: 14, fontWeight: "normal" },
+            textStyle: { color: "#848E9C", fontSize: 13, fontWeight: "normal" },
           },
         });
         return;
@@ -180,7 +184,7 @@ export function BacktestCharts({
               return `盈亏区间: ${first.name} USDT<br/>交易笔数: <b>${first.value ?? 0}</b>`;
             },
           },
-          grid: { left: 54, right: 20, top: 36, bottom: 54 },
+          grid: { left: 54, right: 20, top: 38, bottom: 52 },
           xAxis: {
             type: "category",
             name: "单笔盈亏区间 (USDT)",
@@ -194,6 +198,7 @@ export function BacktestCharts({
           yAxis: {
             type: "value",
             name: "笔数",
+            nameGap: 12,
             nameTextStyle: baseText,
             axisLabel: baseText,
             splitLine: { lineStyle: { color: "#1A2029" } },
@@ -220,7 +225,6 @@ export function BacktestCharts({
       return;
     }
 
-    // 持仓时长 vs 盈亏散点图
     if (!holdingScatter.length) {
       chart.clear();
       chart.setOption({
@@ -228,7 +232,7 @@ export function BacktestCharts({
           text: "暂无持仓时长散点数据",
           left: "center",
           top: "middle",
-          textStyle: { color: "#848E9C", fontSize: 14, fontWeight: "normal" },
+          textStyle: { color: "#848E9C", fontSize: 13, fontWeight: "normal" },
         },
       });
       return;
@@ -248,7 +252,7 @@ export function BacktestCharts({
             return `方向: ${v[2]}<br/>持仓时长: ${v[0].toFixed(2)} 小时<br/>净盈亏: <b>${v[1] >= 0 ? "+" : ""}${v[1].toFixed(2)} USDT</b>`;
           },
         },
-        grid: { left: 64, right: 24, top: 36, bottom: 50 },
+        grid: { left: 64, right: 24, top: 38, bottom: 50 },
         xAxis: {
           type: "value",
           name: "持仓时长 (小时)",
@@ -261,6 +265,7 @@ export function BacktestCharts({
         yAxis: {
           type: "value",
           name: "盈亏 (USDT)",
+          nameGap: 12,
           nameTextStyle: baseText,
           axisLabel: baseText,
           splitLine: { lineStyle: { color: "#1A2029" } },
@@ -280,23 +285,16 @@ export function BacktestCharts({
       },
       true
     );
-  }, [tab, monthlyReturns, pnlDistribution, holdingScatter]);
+  }, [activeChart, monthlyReturns, pnlDistribution, holdingScatter]);
 
   return (
-    <div className="flex flex-col rounded border border-line bg-panel">
-      <div className="flex items-center justify-between border-b border-line px-3">
-        <Tabs value={tab} onValueChange={(v) => setTab(v as ChartTab)}>
-          <TabsList className="border-b-0">
-            <TabsTrigger value="monthly">月度收益热力图</TabsTrigger>
-            <TabsTrigger value="pnl">盈亏分布</TabsTrigger>
-            <TabsTrigger value="holding">持仓时长 vs 盈亏</TabsTrigger>
-          </TabsList>
-        </Tabs>
-        <span className="text-xs text-muted">
-          {tab === "monthly" ? "单位: %" : tab === "pnl" ? "单位: USDT / 笔" : "横轴: 小时 · 纵轴: USDT"}
+    <div className={cn("relative w-full p-1", className)}>
+      {activeChart === "monthly" && monthlyReturns.length === 1 ? (
+        <span className="pointer-events-none absolute right-4 top-2.5 z-10 rounded bg-elevated/90 px-2 py-0.5 text-[11px] text-muted">
+          当前回测仅覆盖 1 个自然月，建议拉长时间范围查看跨月分布
         </span>
-      </div>
-      <div ref={containerRef} className="h-[240px] w-full p-1" />
+      ) : null}
+      <div ref={containerRef} className="h-[260px] w-full" />
     </div>
   );
 }
