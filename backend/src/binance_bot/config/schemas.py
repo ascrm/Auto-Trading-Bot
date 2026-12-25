@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+CLIENT_ORDER_ID_RE = re.compile(r"^[\.A-Z\:/a-z0-9_-]{4,36}$")
 
 
 class CamelModel(BaseModel):
@@ -182,6 +185,7 @@ class TradingSnapshotDTO(CamelModel):
     killSwitchState: KillSwitchStateDTO
     watchlist: list[WatchlistItemDTO] = Field(default_factory=list)
     watchlistTags: list[WatchlistTagDTO] = Field(default_factory=list)
+    watchlistGroups: list[WatchlistGroupDTO] = Field(default_factory=list)
     activeSymbol: str = "BTC/USDT"
     activeMarket: str = "spot"
     serverTs: int = 0
@@ -198,6 +202,41 @@ class PlaceOrderRequest(CamelModel):
     tpPrice: float | None = Field(default=None, gt=0)
     slPrice: float | None = Field(default=None, gt=0)
     reduceOnly: bool = False
+
+    @field_validator("clientOrderId")
+    @classmethod
+    def _validate_client_order_id(cls, val: str) -> str:
+        text = str(val or "").strip()
+        if not CLIENT_ORDER_ID_RE.match(text):
+            raise ValueError("clientOrderId 仅支持字母、数字及 .:/_- 且长度须为 4–36")
+        return text
+
+    @model_validator(mode="after")
+    def _validate_limit_price(self) -> PlaceOrderRequest:
+        if self.type == "LIMIT" and (self.price is None or self.price <= 0):
+            raise ValueError("限价单必须填写大于 0 的委托价格 price")
+        return self
+
+
+class PlaceOrderResponseDTO(CamelModel):
+    orderId: str
+    status: str
+    price: float
+
+
+class CancelOrderResponseDTO(CamelModel):
+    ok: bool
+    orderId: str
+
+
+class CancelAllOrdersResponseDTO(CamelModel):
+    canceled: int
+
+
+class ClosePositionResponseDTO(CamelModel):
+    closed: int | None = None
+    orderId: str | None = None
+    price: float | None = None
 
 
 class UpdateProtectionRequest(CamelModel):

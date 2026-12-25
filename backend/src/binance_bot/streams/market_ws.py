@@ -63,6 +63,7 @@ class BinanceMarketWS:
         self._tasks: list[asyncio.Task[Any]] = []
         self._session: aiohttp.ClientSession | None = None
         self._stopping = False
+        self._sub_seq = 0
         self._logger = get_logger("streams.market_ws")
 
     @property
@@ -153,13 +154,36 @@ class BinanceMarketWS:
         )
 
     async def _watch_reload(
-        self, ws: aiohttp.ClientWebSocketResponse, market: str, streams: list[str]
+        self, ws: aiohttp.ClientWebSocketResponse, market: str, active_streams: set[str]
     ) -> None:
+        """通过币安原生 SUBSCRIBE/UNSUBSCRIBE 帧增量热更新订阅，消除切币断连盲窗。"""
         ev = self._reload_events[market]
-        while not self._stopping:
+        while not self._stopping and not ws.closed:
             await ev.wait()
             ev.clear()
-            if self._stopping or self._build_streams(market) != streams:
+            if self._stopping:
+                await ws.close()
+                return
+            desired = set(self._build_streams(market))
+            if not desired:
+                await ws.close()
+                return
+            to_add = sorted(desired - active_streams)
+            to_rem = sorted(active_streams - desired)
+            if not to_add and not to_rem:
+                continue
+            try:
+                if to_add:
+                    self._sub_seq += 1
+                    await ws.send_json({"method": "SUBSCRIBE", "params": to_add, "id": self._sub_seq})
+                    active_streams.update(to_add)
+                if to_rem:
+                    self._sub_seq += 1
+                    await ws.send_json({"method": "UNSUBSCRIBE", "params": to_rem, "id": self._sub_seq})
+                    active_streams.difference_update(to_rem)
+                self._logger.debug("market_ws_streams_updated", market=market, added=len(to_add), removed=len(to_rem))
+            except (aiohttp.ClientError, TimeoutError, RuntimeError, OSError) as exc:
+                self._logger.warning("market_ws_dynamic_sub_failed", market=market, error=str(exc))
                 await ws.close()
                 return
 
@@ -185,13 +209,13 @@ class BinanceMarketWS:
                     url, proxy=self.proxy, heartbeat=20.0, autoping=True
                 ) as ws:
                     ev.clear()
-                    if self._stopping or self._build_streams(market) != streams:
-                        reloaded = True
-                        continue
+                    active_streams = set(streams)
                     backoff = 1.0
                     await self._set_status(market, "connected", None)
-                    self._logger.info("market_ws_connected", market=market, streams=len(streams))
-                    watch_task = asyncio.create_task(self._watch_reload(ws, market, streams))
+                    self._logger.info("market_ws_connected", market=market, streams=len(active_streams))
+                    watch_task = asyncio.create_task(self._watch_reload(ws, market, active_streams))
+                    if set(self._build_streams(market)) != active_streams:
+                        ev.set()
                     async for msg in ws:
                         if self._stopping:
                             break
@@ -202,13 +226,13 @@ class BinanceMarketWS:
                             break
                         elif msg.type == aiohttp.WSMsgType.ERROR:
                             raise RuntimeError(f"WS receive error: {ws.exception()}")
-                    reloaded = self._stopping or self._build_streams(market) != streams
+                    reloaded = self._stopping or not self._build_streams(market)
                     if not reloaded and not self._stopping:
                         await self._set_status(market, "disconnected", "行情连接已断开")
             except asyncio.CancelledError:
                 break
-            except Exception as exc:
-                if self._stopping or self._build_streams(market) != streams:
+            except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
+                if self._stopping:
                     reloaded = True
                 else:
                     self._logger.warning("market_ws_error", market=market, error=str(exc), backoff=backoff)
@@ -235,6 +259,8 @@ class BinanceMarketWS:
         try:
             msg = json.loads(raw_text)
         except json.JSONDecodeError:
+            return
+        if isinstance(msg, dict) and "result" in msg and "id" in msg:
             return
         stream_name = msg.get("stream") if isinstance(msg, dict) else None
         payload = msg.get("data") if isinstance(msg, dict) and "data" in msg else msg
@@ -303,5 +329,5 @@ class BinanceMarketWS:
                 is_closed = bool(k.get("x"))
                 ts = int(payload.get("E") or k.get("T") or 0)
                 await self._on_kline(market, raw_sym, interval, candle, is_closed, ts)
-        except Exception as exc:
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
             self._logger.warning("market_ws_dispatch_error", market=market, event_type=event_type, error=str(exc))

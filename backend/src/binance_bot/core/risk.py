@@ -1,6 +1,25 @@
 import math
+from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from binance_bot.config import BotConfig
+
+_ZERO = Decimal(0)
+_ONE = Decimal(1)
+_HUNDRED = Decimal(100)
+_TEN = Decimal(10)
+
+
+def _dec(val: Any, default: str = "0") -> Decimal:
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else Decimal(default)
+    if val is None or val == "":
+        return Decimal(default)
+    try:
+        parsed = Decimal(str(val))
+    except (InvalidOperation, ValueError):
+        return Decimal(default)
+    return parsed if parsed.is_finite() else Decimal(default)
 
 
 def calc_position_sizing(
@@ -10,7 +29,7 @@ def calc_position_sizing(
     cfg: BotConfig,
     available_margin: float,
 ) -> tuple[bool, float, float, str]:
-    """按以损定仓公式计算合约名义仓位与所需逐仓保证金。"""
+    """按以损定仓公式计算合约名义仓位与所需逐仓保证金（内部 Decimal 精度）。"""
     if (
         not math.isfinite(total_equity)
         or not math.isfinite(entry_price)
@@ -19,30 +38,34 @@ def calc_position_sizing(
     ):
         return False, 0.0, 0.0, "净值、价格或可用保证金数值无效"
 
-    if total_equity <= 0 or entry_price <= 0 or stop_loss_price <= 0:
+    equity = _dec(total_equity)
+    entry = _dec(entry_price)
+    stop_loss = _dec(stop_loss_price)
+    avail = _dec(available_margin)
+
+    if equity <= _ZERO or entry <= _ZERO or stop_loss <= _ZERO:
         return False, 0.0, 0.0, "净值与价格必须大于 0"
 
-    stop_dist = abs(entry_price - stop_loss_price) / entry_price
-    if stop_dist <= 0:
+    stop_dist = abs(entry - stop_loss) / entry
+    if stop_dist <= _ZERO:
         return False, 0.0, 0.0, "止损价不能等于入场价"
 
-    risk_usdt = total_equity * (cfg.risk_per_trade_pct / 100.0)
-    effective_stop_pct = stop_dist + 0.002
+    risk_usdt = equity * (_dec(cfg.risk_per_trade_pct) / _HUNDRED)
+    effective_stop_pct = stop_dist + Decimal("0.002")
     raw_notional = risk_usdt / effective_stop_pct
-    cap_notional = total_equity * cfg.max_notional_equity_ratio
+    cap_notional = equity * _dec(cfg.max_notional_equity_ratio)
     final_notional = min(raw_notional, cap_notional)
 
-    leverage = max(1, int(cfg.leverage))
-    denom = (1.0 / leverage) + max(0.0, float(cfg.fee_rate))
-    max_by_margin = (max(0.0, available_margin) / denom) * 0.999
-    if final_notional > max_by_margin:
-        final_notional = max_by_margin
+    leverage = Decimal(max(1, int(cfg.leverage)))
+    denom = (_ONE / leverage) + max(_ZERO, _dec(cfg.fee_rate))
+    max_by_margin = (max(_ZERO, avail) / denom) * Decimal("0.999")
+    final_notional = min(final_notional, max_by_margin)
 
-    if final_notional < 10.0:
-        return False, 0.0, 0.0, f"计算名义仓位 {final_notional:.2f} USDT 低于最小限制 10 USDT"
+    if final_notional < _TEN:
+        return False, 0.0, 0.0, f"计算名义仓位 {float(final_notional):.2f} USDT 低于最小限制 10 USDT"
 
     margin_required = final_notional / leverage
-    return True, final_notional, margin_required, "风控与以损定仓通过"
+    return True, float(final_notional), float(margin_required), "风控与以损定仓通过"
 
 
 def check_funding_rate_filter(
@@ -57,15 +80,16 @@ def check_funding_rate_filter(
     if not math.isfinite(funding_rate):
         return True, "资金费率检查通过"
 
-    if funding_rate < -0.002:
-        return False, f"预测资金费率 {funding_rate*100:.4f}%<-0.20%，禁止做空"
+    rate = _dec(funding_rate)
+    if rate < Decimal("-0.002"):
+        return False, f"预测资金费率 {float(rate * _HUNDRED):.4f}%<-0.20%，禁止做空"
 
-    if funding_rate < -0.001 and next_funding_ms:
+    if rate < Decimal("-0.001") and next_funding_ms:
         remain_ms = int(next_funding_ms) - int(now_ms)
         if 0 <= remain_ms < 60 * 60 * 1000:
             return (
                 False,
-                f"预测资金费率 {funding_rate*100:.4f}%<-0.10% 且距结算不足 60 分钟，拦截做空",
+                f"预测资金费率 {float(rate * _HUNDRED):.4f}%<-0.10% 且距结算不足 60 分钟，拦截做空",
             )
 
     return True, "资金费率检查通过"
@@ -77,36 +101,52 @@ def evaluate_drawdown_guards(
     total_equity: float,
     utc_date_str: str,
 ) -> dict:
-    """更新并评估单日亏损熔断与历史峰值最大回撤熔断。"""
+    """更新并评估单日亏损熔断与历史峰值最大回撤熔断（内部 Decimal 精度）。"""
     updated = dict(risk_state) if isinstance(risk_state, dict) else {}
-    equity = float(total_equity) if math.isfinite(total_equity) and total_equity > 0 else 0.0
-
-    peak = float(updated.get("peak_equity") or equity)
-    if equity > peak:
-        peak = equity
+    equity = _dec(total_equity) if math.isfinite(total_equity) and total_equity > 0 else _ZERO
+    saved_peak = _dec(updated.get("peak_equity"))
+    peak = max(saved_peak, equity)
 
     saved_date = str(updated.get("daily_utc_date") or "")
-    daily_start = float(updated.get("daily_start_equity") or equity)
-    if saved_date != utc_date_str or daily_start <= 0:
-        daily_start = equity if equity > 0 else float(cfg.paper_initial_usdt)
+    daily_start = _dec(updated.get("daily_start_equity"))
+    if equity > _ZERO and (saved_date != utc_date_str or daily_start <= _ZERO):
+        daily_start = equity
         saved_date = utc_date_str
 
-    daily_loss_pct = (
-        max(0.0, (daily_start - equity) / daily_start * 100.0) if daily_start > 0 else 0.0
-    )
-    drawdown_pct = max(0.0, (peak - equity) / peak * 100.0) if peak > 0 else 0.0
+    if equity <= _ZERO and peak <= _ZERO:
+        updated.update(
+            {
+                "peak_equity": 0.0,
+                "daily_start_equity": float(daily_start),
+                "daily_utc_date": saved_date or utc_date_str,
+                "daily_loss_pct": 0.0,
+                "drawdown_pct": 0.0,
+                "daily_breaker_active": False,
+                "system_halted": bool(updated.get("system_halted")),
+                "halt_reason": str(updated.get("halt_reason") or ""),
+                "kill_switch_triggered": False,
+            }
+        )
+        return updated
 
-    daily_breaker_active = daily_loss_pct >= cfg.daily_max_loss_pct
+    daily_loss_pct = (
+        max(_ZERO, (daily_start - equity) / daily_start * _HUNDRED)
+        if daily_start > _ZERO and equity > _ZERO
+        else _ZERO
+    )
+    drawdown_pct = max(_ZERO, (peak - equity) / peak * _HUNDRED) if peak > _ZERO else _ZERO
+
+    daily_breaker_active = daily_loss_pct >= _dec(cfg.daily_max_loss_pct)
     system_halted = bool(updated.get("system_halted"))
-    kill_switch_triggered = (not system_halted) and (drawdown_pct >= cfg.max_drawdown_pct)
+    kill_switch_triggered = (not system_halted) and (drawdown_pct >= _dec(cfg.max_drawdown_pct))
 
     updated.update(
         {
-            "peak_equity": peak,
-            "daily_start_equity": daily_start,
-            "daily_utc_date": saved_date,
-            "daily_loss_pct": daily_loss_pct,
-            "drawdown_pct": drawdown_pct,
+            "peak_equity": float(peak),
+            "daily_start_equity": float(daily_start),
+            "daily_utc_date": saved_date or utc_date_str,
+            "daily_loss_pct": float(daily_loss_pct),
+            "drawdown_pct": float(drawdown_pct),
             "daily_breaker_active": daily_breaker_active,
             "system_halted": system_halted,
             "halt_reason": str(updated.get("halt_reason") or ""),

@@ -6,14 +6,17 @@ import asyncio
 import json
 import math
 import tempfile
+import threading
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import redis as sync_redis
 from redis.exceptions import RedisError
 
@@ -44,8 +47,10 @@ def _compute_advanced_stats(
     drawdown_curve: list[dict[str, Any]] = []
     returns: list[float] = []
     peak = initial_usdt
-    base_close = float(candles[0]["close"]) if candles else 0.0
     candle_close_map = {int(c["ts"]): float(c["close"]) for c in candles}
+    # 以净值曲线首点对应的评估起始价作为买入持有基准，保证首点 benchmark == initial_usdt
+    first_ts = int(equity_curve[0].get("ts") or 0) if equity_curve else 0
+    base_close = candle_close_map.get(first_ts) or (float(candles[0]["close"]) if candles else 0.0)
 
     eq_out: list[dict[str, Any]] = []
     for idx, pt in enumerate(equity_curve):
@@ -176,13 +181,14 @@ def _empty_metrics(initial_usdt: float) -> dict[str, Any]:
     }
 
 
-def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
-    """模块顶层可序列化回测任务函数（Windows spawn 安全），在独立进程中执行。"""
+def _execute_backtest_core(
+    payload: dict[str, Any],
+    emit_progress: Callable[[int, str, str], None],
+    is_canceled: Callable[[], bool],
+) -> dict[str, Any]:
     job_id = str(payload["job_id"])
     run_id = str(payload["run_id"])
-    redis_url = str(payload.get("redis_url") or "")
     market_dir = Path(str(payload["market_dir"]))
-    cancel_file = Path(str(payload["cancel_file"]))
     cfg = BotConfig.model_validate(payload["config"])
 
     strategy = str(payload["strategy"])
@@ -194,38 +200,27 @@ def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
     initial_usdt = float(payload["initial_usdt"])
     enable_short = bool(payload.get("enable_short", True))
 
-    logger = get_logger("backtest.worker")
-    redis_client: Any = None
-    if redis_url:
-        try:
-            redis_client = sync_redis.from_url(redis_url, decode_responses=True, socket_timeout=1.5)
-        except (RedisError, OSError) as exc:
-            logger.debug("worker_redis_connect_skipped", error=str(exc))
-
-    def _emit_progress(pct: int, stage: str, status: str = "RUNNING") -> None:
-        if redis_client is None:
-            return
-        try:
-            redis_client.publish(
-                PUB_BACKTEST,
-                json.dumps({"jobId": job_id, "progress": pct, "stage": stage, "status": status}, ensure_ascii=False),
-            )
-        except (RedisError, OSError) as exc:
-            logger.debug("worker_progress_publish_failed", error=str(exc))
-
     try:
         store = MarketDataStore(market_dir=market_dir)
         candles = store.load_klines(symbol, timeframe, start_ms, end_ms, market=market)
+        step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
+        # 剔除尚未收盘的尾部 K 线，避免回测末尾引入未来数据或丢弃有效已收盘柱
+        now_ms = int(time.time() * 1000)
+        while candles and int(candles[-1]["ts"]) + step_ms > now_ms:
+            candles.pop()
         if not candles:
             raise ValueError(f"本地数据湖未找到 {symbol} ({market}/{timeframe}) K线数据")
 
         def _on_progress(frac: float) -> None:
-            if cancel_file.exists():
+            if is_canceled():
                 raise _BacktestCanceledError
             pct = 20 + int(max(0.0, min(1.0, frac)) * 70)
-            _emit_progress(pct, "事件驱动回放中")
+            emit_progress(pct, "事件驱动回放中", "RUNNING")
 
         if strategy == "s1_donchian":
+            funding_hist: list[dict[str, Any]] = []
+            if market == "futures":
+                _, _, funding_hist = store.load_derivatives(symbol, start_ms, end_ms)
             raw_res = simulate_s1_backtest(
                 candles=candles,
                 symbol=symbol,
@@ -234,6 +229,8 @@ def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
                 cfg=cfg,
                 enable_short=enable_short,
                 progress_cb=_on_progress,
+                funding_hist=funding_hist,
+                cancel_check=is_canceled,
             )
         else:
             oi_hist, ratio_hist, fund_hist = store.load_derivatives(
@@ -249,15 +246,15 @@ def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
                 initial_usdt=initial_usdt,
                 cfg=cfg,
                 progress_cb=_on_progress,
+                cancel_check=is_canceled,
             )
 
-        _emit_progress(92, "计算高级绩效指标")
+        emit_progress(92, "计算高级绩效指标", "RUNNING")
         summary = raw_res["summary"]
         trades = raw_res["trades"]
         adv = _compute_advanced_stats(raw_res["equity_curve"], trades, candles, initial_usdt, timeframe)
         slippage_loss = sum(float(t.get("cost") or 0.0) * float(cfg.slippage_rate) for t in trades)
 
-        # 对齐 K 线起点至净值曲线评估区（保留前 20 根上下文），避免 1500 截断导致点击早期成交无聚焦目标
         first_eq_ts = int(adv["equityCurve"][0]["ts"]) if adv["equityCurve"] else 0
         start_idx = 0
         if first_eq_ts > 0:
@@ -320,10 +317,12 @@ def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
             "note": str(summary.get("note") or ""),
             "createdAtTs": int(time.time() * 1000),
         }
-        _emit_progress(100, "回测完成", status="DONE")
+        emit_progress(100, "回测完成", "DONE")
         return result
-    except _BacktestCanceledError:
-        _emit_progress(0, "回测已取消", status="CANCELED")
+    except (_BacktestCanceledError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and str(exc) != "BACKTEST_CANCELED":
+            raise
+        emit_progress(0, "回测已取消", "CANCELED")
         return {
             "runId": run_id,
             "jobId": job_id,
@@ -341,6 +340,35 @@ def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
             "note": "任务已取消",
             "createdAtTs": int(time.time() * 1000),
         }
+
+
+def execute_backtest_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """模块顶层可序列化回测任务函数（Windows spawn 安全），在独立进程中执行。"""
+    job_id = str(payload["job_id"])
+    redis_url = str(payload.get("redis_url") or "")
+    cancel_file = Path(str(payload["cancel_file"]))
+
+    logger = get_logger("backtest.worker")
+    redis_client: Any = None
+    if redis_url:
+        try:
+            redis_client = sync_redis.from_url(redis_url, decode_responses=True, socket_timeout=1.5)
+        except (RedisError, OSError) as exc:
+            logger.debug("worker_redis_connect_skipped", error=str(exc))
+
+    def _emit_progress(pct: int, stage: str, status: str) -> None:
+        if redis_client is None:
+            return
+        try:
+            redis_client.publish(
+                PUB_BACKTEST,
+                json.dumps({"jobId": job_id, "progress": pct, "stage": stage, "status": status}, ensure_ascii=False),
+            )
+        except (RedisError, OSError) as exc:
+            logger.debug("worker_progress_publish_failed", error=str(exc))
+
+    try:
+        return _execute_backtest_core(payload, _emit_progress, cancel_file.exists)
     finally:
         if redis_client is not None:
             redis_client.close()
@@ -365,7 +393,8 @@ class BacktestManager:
         self.store = store
         self.repo = repo
         self._executor = ProcessPoolExecutor(max_workers=max_workers)
-        self._jobs: dict[str, tuple[Future[dict[str, Any]], Path]] = {}
+        self._jobs: dict[str, tuple[Future[dict[str, Any]] | None, Path, threading.Event]] = {}
+        self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._logger = get_logger("gateway.backtest")
 
     async def _publish_progress(self, job_id: str, pct: int, stage: str, status: str = "RUNNING") -> None:
@@ -377,51 +406,121 @@ class BacktestManager:
         except (OSError, RuntimeError, RedisError) as exc:
             self._logger.debug("publish_progress_failed", job_id=job_id, error=str(exc))
 
-    def shutdown(self) -> None:
-        for fut, marker in list(self._jobs.values()):
+    async def shutdown(self) -> None:
+        for task in list(self._active_tasks.values()):
+            task.cancel()
+        if self._active_tasks:
+            await asyncio.gather(*self._active_tasks.values(), return_exceptions=True)
+            self._active_tasks.clear()
+        for fut, marker, cancel_ev in list(self._jobs.values()):
+            cancel_ev.set()
             try:
                 marker.touch(exist_ok=True)
             except OSError:
                 pass
-            fut.cancel()
+            if fut is not None:
+                fut.cancel()
         self._jobs.clear()
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        await asyncio.to_thread(self._executor.shutdown, wait=True, cancel_futures=True)
 
     async def cancel(self, job_id: str) -> bool:
         entry = self._jobs.get(job_id)
         if entry is None:
             return False
-        fut, marker = entry
+        fut, marker, cancel_ev = entry
+        cancel_ev.set()
         try:
             marker.touch(exist_ok=True)
         except OSError as exc:
             self._logger.warning("cancel_marker_touch_failed", job_id=job_id, error=str(exc))
-        fut.cancel()
+        if fut is not None:
+            fut.cancel()
+        task = self._active_tasks.get(job_id)
+        if task is not None:
+            task.cancel()
         await self._publish_progress(job_id, 0, "回测已取消", status="CANCELED")
         return True
 
+    async def _execute_and_persist(
+        self,
+        *,
+        job_id: str,
+        run_id: str,
+        canonical_strategy: str,
+        symbol: str,
+        market: str,
+        timeframe: str,
+        req: dict[str, Any],
+        payload: dict[str, Any],
+        cancel_file: Path,
+        cancel_ev: threading.Event,
+    ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        try:
+            if self.redis_url:
+                std_fut = self._executor.submit(execute_backtest_job, payload)
+                self._jobs[job_id] = (std_fut, cancel_file, cancel_ev)
+                result = await asyncio.wrap_future(std_fut, loop=loop)
+            else:
+                # 零 Redis 内存模式下使用线程回放并直接向 InMemoryBus 推送进度
+                def _emit_mem(pct: int, stage: str, status: str) -> None:
+                    asyncio.run_coroutine_threadsafe(
+                        self._publish_progress(job_id, pct, stage, status), loop
+                    )
+
+                result = await asyncio.to_thread(
+                    _execute_backtest_core, payload, _emit_mem, cancel_ev.is_set
+                )
+        finally:
+            self._jobs.pop(job_id, None)
+            self._active_tasks.pop(job_id, None)
+            if cancel_file.exists():
+                try:
+                    cancel_file.unlink()
+                except OSError:
+                    pass
+
+        if result.get("status") == "DONE":
+            await self.repo.save_backtest_run(
+                run_id=run_id,
+                strategy=canonical_strategy,
+                symbol=symbol,
+                market=market,
+                timeframe=timeframe,
+                config=req,
+                metrics=result["metrics"],
+                result=result,
+                created_at_ms=result["createdAtTs"],
+            )
+        return result
+
     async def run(self, req: dict[str, Any], base_cfg: BotConfig) -> dict[str, Any]:
-        """先在协程中增量同步缺失行情数据，再提交子进程池执行 CPU 回测。"""
+        """先在协程中增量同步缺失行情数据，再提交进程池（或内存线程）执行回测。"""
         job_id = uuid.uuid4().hex[:16]
         run_id = f"bt_{int(time.time())}_{job_id[:6]}"
         cancel_file = Path(tempfile.gettempdir()) / f"bt_cancel_{job_id}.flag"
+        cancel_ev = threading.Event()
 
-        strategy = str(req.get("strategy") or "s1_donchian").strip()
-        if strategy == "s2_oi_funding":
+        raw_strategy = str(req.get("strategy") or "s1_donchian").strip()
+        canonical_strategy = raw_strategy
+        exec_strategy = raw_strategy
+        if raw_strategy == "s2_oi_funding":
             e2a = bool(req.get("enable2a", True))
             e2b = bool(req.get("enable2b", True))
             if e2a and e2b:
-                strategy = "s2_both"
+                exec_strategy = "s2_both"
             elif e2a:
-                strategy = "s2a_squeeze_long"
+                exec_strategy = "s2a_squeeze_long"
             elif e2b:
-                strategy = "s2b_exhaustion_short"
+                exec_strategy = "s2b_exhaustion_short"
             else:
                 raise ValueError("策略二至少需勾选 2A 或 2B 中的一个子策略")
+        elif raw_strategy in ("s2_both", "s2a_squeeze_long", "s2b_exhaustion_short"):
+            canonical_strategy = "s2_oi_funding"
 
         symbol = to_binance_symbol(normalize_symbol(str(req.get("symbol") or "ETHUSDT")))
-        market = "futures" if strategy != "s1_donchian" else normalize_market(str(req.get("market") or "futures"))
-        timeframe = "15m" if strategy != "s1_donchian" else str(req.get("timeframe") or "1h")
+        market = "futures" if exec_strategy != "s1_donchian" else normalize_market(str(req.get("market") or "futures"))
+        timeframe = "15m" if exec_strategy != "s1_donchian" else str(req.get("timeframe") or "1h")
         initial_usdt = float(req.get("initialUsdt") or base_cfg.paper_initial_usdt)
 
         cfg = base_cfg.model_copy(
@@ -432,12 +531,22 @@ class BacktestManager:
         )
 
         end_ms = int(req.get("endTs") or int(time.time() * 1000))
-        if strategy == "s1_donchian":
+        if exec_strategy == "s1_donchian":
             limit = max(220, min(int(req.get("limit") or 720), 5000))
             step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
-            start_ms = int(req["startTs"]) if req.get("startTs") else (end_ms - limit * step_ms)
+            # 指定 startTs 时前置补拉 205 根预热 K 线，避免吞掉用户选择的起始区间
+            start_ms = (
+                int(req["startTs"]) - 205 * step_ms
+                if req.get("startTs")
+                else (end_ms - limit * step_ms)
+            )
             await self._publish_progress(job_id, 5, "增量同步历史 K 线")
             await self.store.sync_klines(self.rest, symbol, timeframe, start_ms, end_ms, market=market)
+            if market == "futures":
+                try:
+                    await self.store.sync_derivatives(self.rest, symbol, start_ms, end_ms)
+                except (aiohttp.ClientError, TimeoutError, RuntimeError, OSError) as exc:
+                    self._logger.debug("s1_funding_sync_skipped", symbol=symbol, error=str(exc))
         else:
             days = max(2, min(int(req.get("days") or 7), 28))
             eval_start_ms = int(req["startTs"]) if req.get("startTs") else (end_ms - days * 86_400_000)
@@ -447,6 +556,7 @@ class BacktestManager:
             await self.store.sync_klines(self.rest, symbol, "15m", start_ms, end_ms, market="futures")
             await self.store.sync_derivatives(self.rest, symbol, deriv_start, end_ms)
 
+        req_meta = {**req, "subStrategy": exec_strategy} if canonical_strategy == "s2_oi_funding" else req
         payload = {
             "job_id": job_id,
             "run_id": run_id,
@@ -454,7 +564,7 @@ class BacktestManager:
             "market_dir": str(self.store.market_dir),
             "cancel_file": str(cancel_file),
             "config": cfg.model_dump(mode="json"),
-            "strategy": strategy,
+            "strategy": exec_strategy,
             "symbol": symbol,
             "market": market,
             "timeframe": timeframe,
@@ -462,31 +572,54 @@ class BacktestManager:
             "end_ms": end_ms,
             "initial_usdt": initial_usdt,
             "enable_short": bool(req.get("enableShort", cfg.s1_enable_short)),
-            "request_meta": req,
+            "request_meta": req_meta,
         }
-        loop = asyncio.get_running_loop()
-        std_fut = self._executor.submit(execute_backtest_job, payload)
-        self._jobs[job_id] = (std_fut, cancel_file)
-        try:
-            result = await asyncio.wrap_future(std_fut, loop=loop)
-        finally:
-            self._jobs.pop(job_id, None)
-            if cancel_file.exists():
-                try:
-                    cancel_file.unlink()
-                except OSError:
-                    pass
+        self._jobs[job_id] = (None, cancel_file, cancel_ev)
 
-        if result.get("status") == "DONE":
-            await self.repo.save_backtest_run(
-                run_id=run_id,
-                strategy=strategy,
-                symbol=symbol,
-                market=market,
-                timeframe=timeframe,
-                config=req,
-                metrics=result["metrics"],
-                result=result,
-                created_at_ms=result["createdAtTs"],
+        if req.get("asyncMode"):
+            task = asyncio.create_task(
+                self._execute_and_persist(
+                    job_id=job_id,
+                    run_id=run_id,
+                    canonical_strategy=canonical_strategy,
+                    symbol=symbol,
+                    market=market,
+                    timeframe=timeframe,
+                    req=req_meta,
+                    payload=payload,
+                    cancel_file=cancel_file,
+                    cancel_ev=cancel_ev,
+                ),
+                name=f"bt-{job_id}",
             )
-        return result
+            self._active_tasks[job_id] = task
+            return {
+                "runId": run_id,
+                "jobId": job_id,
+                "status": "RUNNING",
+                "config": req_meta,
+                "metrics": _empty_metrics(initial_usdt),
+                "klines": [],
+                "markers": [],
+                "equityCurve": [],
+                "drawdownCurve": [],
+                "monthlyReturns": [],
+                "pnlDistribution": [],
+                "holdingScatter": [],
+                "trades": [],
+                "note": "回测任务已提交后台执行",
+                "createdAtTs": int(time.time() * 1000),
+            }
+
+        return await self._execute_and_persist(
+            job_id=job_id,
+            run_id=run_id,
+            canonical_strategy=canonical_strategy,
+            symbol=symbol,
+            market=market,
+            timeframe=timeframe,
+            req=req_meta,
+            payload=payload,
+            cancel_file=cancel_file,
+            cancel_ev=cancel_ev,
+        )

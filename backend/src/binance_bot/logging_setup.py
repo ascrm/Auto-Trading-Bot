@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
+from collections.abc import MutableMapping
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,41 @@ import structlog
 from binance_bot.config.settings import LOG_DIR
 
 _CONFIGURED = False
+_SENSITIVE_KEY_NAMES = frozenset(
+    {"api_key", "api_secret", "secret", "signature", "listen_key", "listenkey", "password", "token"}
+)
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
+_PARAM_SECRET_RE = re.compile(r"(signature|listenKey|listen_key|api_secret|password)=([^&\s]+)", re.IGNORECASE)
+
+
+def _redact_text(text: str) -> str:
+    masked = _URL_CRED_RE.sub(r"\1***@", text)
+    return _PARAM_SECRET_RE.sub(r"\1=***", masked)
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, dict):
+        return {
+            k: ("***" if str(k).lower() in _SENSITIVE_KEY_NAMES and v else _redact_value(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
+
+
+def redact_secrets_processor(
+    _logger: Any, _method_name: str, event_dict: MutableMapping[str, Any]
+) -> MutableMapping[str, Any]:
+    """全局日志脱敏处理器：掩码密钥字段、URL 凭据与签名参数。"""
+    for key in list(event_dict.keys()):
+        if key.lower() in _SENSITIVE_KEY_NAMES and event_dict[key]:
+            event_dict[key] = "***"
+        else:
+            event_dict[key] = _redact_value(event_dict[key])
+    return event_dict
 
 
 def setup_logging(service_name: str = "backend", log_dir: Path | None = None) -> None:
@@ -45,6 +82,7 @@ def setup_logging(service_name: str = "backend", log_dir: Path | None = None) ->
 
     shared_processors: list[Any] = [
         structlog.contextvars.merge_contextvars,
+        redact_secrets_processor,
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),

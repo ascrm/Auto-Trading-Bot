@@ -18,11 +18,19 @@ from binance_bot.core.strategy import (
 
 
 def _fmt_ts(ts_ms: int) -> str:
-    return datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d %H:%M")
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).strftime("%Y-%m-%d %H:%M")
 
 
 def _utc_date(ts_ms: int) -> str:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).strftime("%Y-%m-%d")
+
+
+def _isolated_liq_price(entry: float, side: str, leverage: int) -> float:
+    lev = max(1, int(leverage))
+    mmr = 0.005
+    if side == "LONG":
+        return max(0.0, entry * (1.0 - (1.0 / lev) + mmr))
+    return entry * (1.0 + (1.0 / lev) - mmr)
 
 
 def _short_reject_label(reason: str) -> str:
@@ -89,8 +97,7 @@ def _finalize_summary(
     for p in closed_pnls:
         if p < 0:
             cur_losses += 1
-            if cur_losses > max_consec_losses:
-                max_consec_losses = cur_losses
+            max_consec_losses = max(max_consec_losses, cur_losses)
         else:
             cur_losses = 0
 
@@ -148,14 +155,21 @@ def simulate_s1_backtest(
     cfg: BotConfig,
     enable_short: bool = True,
     progress_cb: Callable[[float], None] | None = None,
+    funding_hist: list[dict] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict:
-    """策略一历史回测：与实盘共用唐奇安指标、以损定仓、滑点手续费与两级回撤风控。"""
+    """策略一历史回测：与实盘共用唐奇安指标、以损定仓、滑点手续费、资金费率与两级回撤风控。"""
     if initial_usdt < 10.0:
         raise ValueError("初始资金不能低于 10 USDT")
     if len(candles) < 210:
         raise ValueError("策略一回测至少需要 210 根历史 K 线预热 EMA200")
 
     ind = compute_chart_indicators(candles)
+    fund_sorted = sorted(funding_hist or [], key=lambda x: int(x["ts"]))
+    fund_ptr = 0
+    step_ms = int(candles[1]["ts"]) - int(candles[0]["ts"]) if len(candles) > 1 else 3_600_000
+    step_ms = max(60_000, step_ms)
+
     cash = float(initial_usdt)
     pos: dict | None = None
     risk_state = {
@@ -169,26 +183,33 @@ def simulate_s1_backtest(
     peak_equity = cash
     max_drawdown_pct = 0.0
     total_fees = 0.0
+    funding_pnl = 0.0
     trades: list[dict] = []
     closed_pnls: list[float] = []
     equity_curve: list[dict] = []
 
     start_idx = 200
-    end_idx = len(candles) - 2
+    end_idx = len(candles) - 1
     fee_rate = float(cfg.fee_rate)
     slip = float(cfg.slippage_rate)
 
-    def _close_pos(bar_ts: int, raw_price: float, reason: str, is_sl: bool) -> None:
+    def _close_pos(bar_ts: int, raw_price: float, reason: str, is_sl: bool, *, is_liq: bool = False) -> None:
         nonlocal cash, pos, total_fees
         if pos is None:
             return
-        fill_price = _apply_slippage(raw_price, pos["side"], False, slip)
+        fill_price = raw_price if is_liq else _apply_slippage(raw_price, pos["side"], False, slip)
         qty = float(pos["qty"])
         gross = qty * fill_price
         fee = gross * fee_rate
         upnl = _unrealized_pnl(pos, fill_price)
-        net_pnl = upnl - fee - float(pos.get("entry_fee_share") or 0.0)
-        cash += upnl - fee
+        if is_liq:
+            margin_cap = float(pos.get("margin") or 0.0)
+            loss_delta = max(-margin_cap, upnl - fee)
+            net_pnl = loss_delta - float(pos.get("entry_fee_share") or 0.0)
+            cash = max(0.0, cash + loss_delta)
+        else:
+            net_pnl = upnl - fee - float(pos.get("entry_fee_share") or 0.0)
+            cash += upnl - fee
         total_fees += fee
         closed_pnls.append(net_pnl)
         side_label = "CLOSE_LONG" if pos["side"] == "LONG" else "CLOSE_SHORT"
@@ -212,29 +233,46 @@ def simulate_s1_backtest(
     total_steps = max(1, end_idx - start_idx + 1)
     last_reported = -1.0
     for i in range(start_idx, end_idx + 1):
+        if cancel_check is not None and i % 32 == 0 and cancel_check():
+            raise RuntimeError("BACKTEST_CANCELED")
         bar = candles[i]
         ts = int(bar["ts"])
+        bar_close_ts = ts + step_ms
         bar_open = float(bar["open"])
         high = float(bar["high"])
         low = float(bar["low"])
         close = float(bar["close"])
 
+        while fund_ptr < len(fund_sorted) and int(fund_sorted[fund_ptr]["ts"]) <= bar_close_ts:
+            f_rate = float(fund_sorted[fund_ptr]["rate"])
+            if pos is not None:
+                fee_amt = float(pos["qty"]) * close * f_rate
+                delta = -fee_amt if pos["side"] == "LONG" else fee_amt
+                cash += delta
+                funding_pnl += delta
+            fund_ptr += 1
+
         if pos is not None:
-            # 先按当前 K 线极值校验硬止损，跳空开盘按开盘价成交
-            sl_price = float(pos["stop_loss"])
-            hit_sl = (pos["side"] == "LONG" and low <= sl_price) or (
-                pos["side"] == "SHORT" and high >= sl_price
-            )
-            if hit_sl:
-                is_loss = (sl_price < pos["entry_price"]) if pos["side"] == "LONG" else (sl_price > pos["entry_price"])
-                fill_ref = min(bar_open, sl_price) if pos["side"] == "LONG" else max(bar_open, sl_price)
-                _close_pos(ts, fill_ref, "触发止损" if is_loss else "触发保本/追踪止盈", is_loss)
+            liq_px = _isolated_liq_price(float(pos["entry_price"]), pos["side"], int(cfg.leverage))
+            hit_liq = (pos["side"] == "LONG" and low <= liq_px) or (pos["side"] == "SHORT" and high >= liq_px)
+            if hit_liq:
+                _close_pos(ts, liq_px, "触发逐仓强平", True, is_liq=True)
             else:
-                pos["peak_price"] = max(float(pos["peak_price"]), high)
-                pos["trough_price"] = min(float(pos["trough_price"]), low)
-                dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=i, indicators=ind)
-                if dec.action == "UPDATE_SL" and dec.new_sl is not None:
-                    pos["stop_loss"] = dec.new_sl
+                # 先按当前 K 线极值校验硬止损，跳空开盘按开盘价成交
+                sl_price = float(pos["stop_loss"])
+                hit_sl = (pos["side"] == "LONG" and low <= sl_price) or (
+                    pos["side"] == "SHORT" and high >= sl_price
+                )
+                if hit_sl:
+                    is_loss = (sl_price < pos["entry_price"]) if pos["side"] == "LONG" else (sl_price > pos["entry_price"])
+                    fill_ref = min(bar_open, sl_price) if pos["side"] == "LONG" else max(bar_open, sl_price)
+                    _close_pos(ts, fill_ref, "触发止损" if is_loss else "触发保本/追踪止盈", is_loss)
+                else:
+                    pos["peak_price"] = max(float(pos["peak_price"]), high)
+                    pos["trough_price"] = min(float(pos["trough_price"]), low)
+                    dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=i, indicators=ind)
+                    if dec.action == "UPDATE_SL" and dec.new_sl is not None:
+                        pos["stop_loss"] = dec.new_sl
 
         equity = cash + _unrealized_pnl(pos, close)
         risk_state = evaluate_drawdown_guards(cfg, risk_state, equity, _utc_date(ts))
@@ -296,12 +334,10 @@ def simulate_s1_backtest(
                         )
 
         equity = cash + _unrealized_pnl(pos, close)
-        if equity > peak_equity:
-            peak_equity = equity
+        peak_equity = max(peak_equity, equity)
         if peak_equity > 0:
             dd = (peak_equity - equity) / peak_equity * 100.0
-            if dd > max_drawdown_pct:
-                max_drawdown_pct = dd
+            max_drawdown_pct = max(max_drawdown_pct, dd)
         equity_curve.append({"ts": ts, "time": _fmt_ts(ts), "equity": round(equity, 4)})
         if progress_cb is not None:
             pct = (i - start_idx + 1) / total_steps
@@ -328,7 +364,7 @@ def simulate_s1_backtest(
         final_equity=final_equity,
         max_drawdown_pct=max_drawdown_pct,
         total_fees=total_fees,
-        funding_pnl=0.0,
+        funding_pnl=funding_pnl,
         trades=trades,
         equity_curve=equity_curve,
         closed_pnls=closed_pnls,
@@ -347,6 +383,7 @@ def simulate_s2_backtest(
     initial_usdt: float,
     cfg: BotConfig,
     progress_cb: Callable[[float], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict:
     """策略二历史回测：严格按时间戳向前对齐 OI、主动买卖比与资金费率结算。"""
     if initial_usdt < 10.0:
@@ -386,17 +423,19 @@ def simulate_s2_backtest(
     cur_funding_rate = 0.0
 
     start_idx = 96
-    end_idx = len(candles_15m) - 2
+    end_idx = len(candles_15m) - 1
     fee_rate = float(cfg.fee_rate)
     slip = float(cfg.slippage_rate)
     run_2a = sub_strategy in ("s2a_squeeze_long", "s2_both")
     run_2b = sub_strategy in ("s2b_exhaustion_short", "s2_both")
 
-    def _close_part(bar_ts: int, raw_price: float, ratio: float, reason: str, is_sl: bool) -> None:
+    def _close_part(
+        bar_ts: int, raw_price: float, ratio: float, reason: str, is_sl: bool, *, is_liq: bool = False
+    ) -> None:
         nonlocal cash, pos, total_fees
         if pos is None:
             return
-        fill_price = _apply_slippage(raw_price, pos["side"], False, slip)
+        fill_price = raw_price if is_liq else _apply_slippage(raw_price, pos["side"], False, slip)
         full_qty = float(pos["qty"])
         close_qty = full_qty * ratio
         gross = close_qty * fill_price
@@ -407,8 +446,14 @@ def simulate_s2_backtest(
             else (pos["entry_price"] - fill_price) * close_qty
         )
         entry_fee_part = float(pos.get("entry_fee_share") or 0.0) * ratio
-        net_pnl = upnl - fee - entry_fee_part
-        cash += upnl - fee
+        if is_liq:
+            margin_cap = float(pos.get("margin") or 0.0) * ratio
+            loss_delta = max(-margin_cap, upnl - fee)
+            net_pnl = loss_delta - entry_fee_part
+            cash = max(0.0, cash + loss_delta)
+        else:
+            net_pnl = upnl - fee - entry_fee_part
+            cash += upnl - fee
         total_fees += fee
         closed_pnls.append(net_pnl)
 
@@ -442,6 +487,8 @@ def simulate_s2_backtest(
     total_steps = max(1, end_idx - start_idx + 1)
     last_reported = -1.0
     for i in range(end_idx + 1):
+        if cancel_check is not None and i >= start_idx and i % 32 == 0 and cancel_check():
+            raise RuntimeError("BACKTEST_CANCELED")
         bar = candles_15m[i]
         ts = int(bar["ts"])
         bar_close_ts = ts + 15 * 60 * 1000
@@ -470,6 +517,11 @@ def simulate_s2_backtest(
             continue
 
         latest_oi = oi_vals[-1] if oi_vals else None
+        if pos is not None:
+            liq_px = _isolated_liq_price(float(pos["entry_price"]), pos["side"], int(cfg.leverage))
+            hit_liq = (pos["side"] == "LONG" and low <= liq_px) or (pos["side"] == "SHORT" and high >= liq_px)
+            if hit_liq:
+                _close_part(ts, liq_px, 1.0, "触发逐仓强平", True, is_liq=True)
         if pos is not None:
             if latest_oi is not None:
                 pos["peak_oi"] = max(float(pos.get("peak_oi") or 0.0), latest_oi)
@@ -523,15 +575,15 @@ def simulate_s2_backtest(
                 pos["peak_price"] = max(float(pos["peak_price"]), high)
                 pos["trough_price"] = min(float(pos["trough_price"]), low)
                 act = float(pos.get("trailing_activation") or 0.0)
-                if act > 0:
-                    if pos["side"] == "LONG" and pos["peak_price"] >= act:
-                        pos["trailing_activated"] = True
-                    elif (
+                if act > 0 and (
+                    (pos["side"] == "LONG" and pos["peak_price"] >= act)
+                    or (
                         pos["side"] == "SHORT"
                         and (pos["strategy"] != "s2b_exhaustion_short" or pos.get("partial_closed"))
                         and pos["trough_price"] <= act
-                    ):
-                        pos["trailing_activated"] = True
+                    )
+                ):
+                    pos["trailing_activated"] = True
 
         equity = cash + _unrealized_pnl(pos, close)
         risk_state = evaluate_drawdown_guards(cfg, risk_state, equity, _utc_date(ts))
@@ -631,12 +683,10 @@ def simulate_s2_backtest(
                         )
 
         equity = cash + _unrealized_pnl(pos, close)
-        if equity > peak_equity:
-            peak_equity = equity
+        peak_equity = max(peak_equity, equity)
         if peak_equity > 0:
             dd = (peak_equity - equity) / peak_equity * 100.0
-            if dd > max_drawdown_pct:
-                max_drawdown_pct = dd
+            max_drawdown_pct = max(max_drawdown_pct, dd)
         equity_curve.append({"ts": ts, "time": _fmt_ts(ts), "equity": round(equity, 4)})
         if progress_cb is not None:
             pct = (i - start_idx + 1) / total_steps

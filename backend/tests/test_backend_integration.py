@@ -39,10 +39,11 @@ from binance_bot.config.settings import (
     validate_watchlist_groups,
     validate_watchlist_tags,
 )
-from binance_bot.core.strategy import TradeSignal
+from binance_bot.core.strategy import TradeSignal, evaluate_position_exit
 from binance_bot.data.market_store import TIMEFRAME_MS, MarketDataStore
 from binance_bot.data.repository import TradingRepository
 from binance_bot.engine import trading_engine as engine_mod
+from binance_bot.engine.notifier import AlertNotifier
 from binance_bot.engine.trading_engine import TradingEngine
 from binance_bot.execution.base import (
     OrderRequest,
@@ -81,26 +82,26 @@ async def test_paper_broker_idempotency_and_kill_switch_close(tmp_path) -> None:
             side="LONG",
             order_type="MARKET",
             quantity=Decimal("0.1"),
-            sl_price=Decimal("1900"),
+            sl_price=Decimal(1900),
             leverage=3,
             strategy="s1_donchian",
         )
-        r1 = await broker.place_order(req, Decimal("2000"))
+        r1 = await broker.place_order(req, Decimal(2000))
         assert r1.ok is True
         assert r1.status == OrderState.FILLED
 
         # 同 client_order_id 重复提交必须幂等返回
-        r2 = await broker.place_order(req, Decimal("2000"))
+        r2 = await broker.place_order(req, Decimal(2000))
         assert r2.ok is True
         assert r2.client_order_id == req.client_order_id
 
-        snap = await broker.fetch_account_snapshot({"ETHUSDT": Decimal("2000")})
+        snap = await broker.fetch_account_snapshot({"ETHUSDT": Decimal(2000)})
         assert len(snap["positions"]) == 1
 
-        closed = await broker.close_all_positions({"ETHUSDT": Decimal("2000")}, "Kill Switch")
+        closed = await broker.close_all_positions({"ETHUSDT": Decimal(2000)}, "Kill Switch")
         assert len(closed) == 1 and closed[0].ok is True
 
-        snap_after = await broker.fetch_account_snapshot({"ETHUSDT": Decimal("2000")})
+        snap_after = await broker.fetch_account_snapshot({"ETHUSDT": Decimal(2000)})
         assert len(snap_after["positions"]) == 0
     finally:
         await repo.close()
@@ -119,7 +120,7 @@ async def test_binance_broker_emergency_close_when_sl_fails(tmp_path) -> None:
         rules = MagicMock(
             tick_size=Decimal("0.01"),
             step_size=Decimal("0.001"),
-            min_notional=Decimal("10"),
+            min_notional=Decimal(10),
             min_qty=Decimal("0.001"),
         )
         rest.get_symbol_rules = AsyncMock(return_value=rules)
@@ -152,11 +153,11 @@ async def test_binance_broker_emergency_close_when_sl_fails(tmp_path) -> None:
             side="LONG",
             order_type="MARKET",
             quantity=Decimal("0.1"),
-            sl_price=Decimal("1940"),
+            sl_price=Decimal(1940),
             leverage=3,
             strategy="s1_donchian",
         )
-        res = await broker.place_order(req, Decimal("2000"))
+        res = await broker.place_order(req, Decimal(2000))
         assert res.ok is False
         assert broker.close_position.await_count == 1
         await broker.close()
@@ -177,7 +178,7 @@ async def test_binance_broker_idempotency_and_algo_only_cancel_all(tmp_path) -> 
         rules = MagicMock(
             tick_size=Decimal("0.01"),
             step_size=Decimal("0.001"),
-            min_notional=Decimal("10"),
+            min_notional=Decimal(10),
             min_qty=Decimal("0.001"),
         )
         rest.get_symbol_rules = AsyncMock(return_value=rules)
@@ -209,11 +210,11 @@ async def test_binance_broker_idempotency_and_algo_only_cancel_all(tmp_path) -> 
             side="LONG",
             order_type="MARKET",
             quantity=Decimal("0.1"),
-            sl_price=Decimal("1940"),
+            sl_price=Decimal(1940),
             leverage=3,
             strategy="s1_donchian",
         )
-        r1 = await broker.place_order(req, Decimal("2000"))
+        r1 = await broker.place_order(req, Decimal(2000))
         assert r1.ok is True
         assert broker._signed_request.await_count == 1
 
@@ -224,7 +225,7 @@ async def test_binance_broker_idempotency_and_algo_only_cancel_all(tmp_path) -> 
         assert total_fills == 1 and fills[0]["symbol"] == "ETHUSDT"
 
         # 幂等重提不得再次请求交易所
-        r2 = await broker.place_order(req, Decimal("2000"))
+        r2 = await broker.place_order(req, Decimal(2000))
         assert r2.ok is True
         assert r2.order_id == "2002"
         assert broker._signed_request.await_count == 1
@@ -730,3 +731,209 @@ async def test_watchlist_groups_rest_put_and_engine_sync(tmp_path, monkeypatch) 
     finally:
         await bus.close()
         await repo.close()
+
+
+async def test_binance_broker_market_result_and_ack_poll(tmp_path) -> None:
+    repo = TradingRepository(db_path=tmp_path / "ack_poll.db")
+    await repo.connect()
+    try:
+        env = EnvSettings(
+            run_mode="TESTNET",
+            binance_testnet_api_key="test_key",
+            binance_testnet_api_secret="test_secret",
+        )
+        rest = MagicMock()
+        rest.get_symbol_rules = AsyncMock(
+            return_value=MagicMock(
+                tick_size=Decimal("0.01"),
+                step_size=Decimal("0.001"),
+                min_notional=Decimal(10),
+                min_qty=Decimal("0.001"),
+            )
+        )
+        broker = BinanceBroker(
+            env=env,
+            mode="TESTNET",
+            repository=repo,
+            rest_client=rest,
+            rate_limiter=BinanceRateLimiter(),
+            leverage=3,
+        )
+        broker._ensure_isolated_and_leverage = AsyncMock()
+        captured_params: list[dict] = []
+
+        async def _fake_signed(_method: str, path: str, params=None, **_kwargs):
+            if path == "/fapi/v1/order":
+                captured_params.append(dict(params or {}))
+                return {"orderId": 3003, "status": "NEW", "executedQty": "0"}
+            return {}
+
+        broker._signed_request = AsyncMock(side_effect=_fake_signed)
+        broker.fetch_order_by_client_id = AsyncMock(
+            return_value={"orderId": 3003, "status": "FILLED", "avgPrice": "2000", "executedQty": "0.1"}
+        )
+        broker.set_protection_orders = AsyncMock(
+            return_value=ProtectionResult(ok=True, stop_order_id="algo-ack-sl")
+        )
+        req = OrderRequest(
+            client_order_id="b_live_ack_123456_dd04",
+            symbol="ETHUSDT",
+            side="LONG",
+            order_type="MARKET",
+            quantity=Decimal("0.1"),
+            sl_price=Decimal(1940),
+            leverage=3,
+            strategy="s1_donchian",
+        )
+        res = await broker.place_order(req, Decimal(2000))
+        assert captured_params[0].get("newOrderRespType") == "RESULT"
+        assert res.ok is True and res.status == OrderState.FILLED
+        broker.set_protection_orders.assert_awaited_once()
+        await broker.close()
+    finally:
+        await repo.close()
+
+
+async def test_manual_order_blocked_under_kill_switch(tmp_path) -> None:
+    repo = TradingRepository(db_path=tmp_path / "risk_guard.db")
+    await repo.connect()
+    bus = InMemoryBus()
+    await bus.connect()
+    try:
+        engine = TradingEngine(env=EnvSettings(run_mode="PAPER"), bus=bus, repository=repo, config=BotConfig())
+        engine.risk_state = {"system_halted": True, "daily_breaker_active": False}
+        engine.mark_prices["ETHUSDT"] = {"mark_price": 2000.0, "funding_rate": 0.0, "next_funding_ms": 0}
+        reply = await engine._handle_command(
+            BusCommand.new(
+                "PLACE_ORDER",
+                {
+                    "clientOrderId": "b_man_halt_123456_01",
+                    "symbol": "ETHUSDT",
+                    "market": "futures",
+                    "side": "LONG",
+                    "type": "MARKET",
+                    "quantity": 0.1,
+                },
+            )
+        )
+        assert reply.ok is False
+        assert reply.error_code == "RISK_HALTED"
+        await engine.rest.close()
+    finally:
+        await bus.close()
+        await repo.close()
+
+
+async def test_paper_reduce_only_idempotency_side_tp_and_limit_inplace(tmp_path) -> None:
+    repo = TradingRepository(db_path=tmp_path / "paper_edge.db")
+    await repo.connect()
+    try:
+        broker = PaperBroker(repository=repo, initial_usdt=1000.0, fee_rate=0.0005, slippage_rate=0.0, leverage=3)
+        lim = OrderRequest(
+            client_order_id="b_lim_open_123456_01",
+            symbol="ETHUSDT",
+            side="LONG",
+            order_type="LIMIT",
+            quantity=Decimal("0.2"),
+            price=Decimal(1900),
+            tp_price=Decimal(2200),
+            leverage=3,
+            strategy="manual",
+        )
+        r_lim = await broker.place_order(lim, Decimal(2000))
+        assert r_lim.ok is True and r_lim.status == OrderState.OPEN
+        snap_open = await broker.fetch_account_snapshot({"ETHUSDT": Decimal(2000)})
+        assert snap_open["available_balance"] < Decimal(1000)
+
+        filled = await broker.check_pending_orders({"ETHUSDT": Decimal(1890)})
+        assert len(filled) == 1 and filled[0].ok is True
+        od_row = await repo.get_order_by_client_id("b_lim_open_123456_01")
+        assert od_row is not None and od_row["status"] == "FILLED"
+        assert await repo.get_order_by_client_id("b_lim_open_123456_01f") is None
+
+        # 方向不匹配必须拒绝平仓
+        bad_close = await broker.close_position("ETHUSDT", Decimal(2000), side="SHORT")
+        assert bad_close.ok is False
+
+        # takeProfit 触发检测
+        snap_pos = await broker.fetch_account_snapshot({"ETHUSDT": Decimal(2210)})
+        dec = evaluate_position_exit(snap_pos["raw_positions"]["ETHUSDT"], 2210.0, int(time.time() * 1000))
+        assert dec.action == "CLOSE_ALL"
+
+        # reduce_only 保留 client_order_id 幂等
+        cls_req = OrderRequest(
+            client_order_id="b_cls_idem_123456_01",
+            symbol="ETHUSDT",
+            side="SELL",
+            order_type="MARKET",
+            quantity=Decimal("0.2"),
+            reduce_only=True,
+            strategy="manual",
+        )
+        c1 = await broker.place_order(cls_req, Decimal(2050))
+        c2 = await broker.place_order(cls_req, Decimal(2050))
+        assert c1.ok is True and c2.ok is True and c1.client_order_id == c2.client_order_id
+    finally:
+        await repo.close()
+
+
+async def test_expired_command_and_rate_limiter_and_repo_mode_filter(tmp_path) -> None:
+    bus = InMemoryBus()
+    await bus.connect()
+    called = False
+
+    async def _handler(cmd: BusCommand) -> BusReply:
+        nonlocal called
+        called = True
+        return BusReply(cmd.cmd_id, True)
+
+    consumer = asyncio.create_task(bus.consume_commands("exp-c1", _handler))
+    try:
+        expired = BusCommand.new("PING", {}, expires_at_ms=int(time.time() * 1000) - 1000)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[BusReply] = loop.create_future()
+        bus._pending_replies[expired.cmd_id] = fut
+        await bus._cmd_queue.put(expired)
+        reply = await asyncio.wait_for(fut, timeout=2.0)
+        assert reply.ok is False and reply.error_code == "COMMAND_EXPIRED"
+        assert called is False
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await bus.close()
+
+    limiter = BinanceRateLimiter(weight_limit_per_min=2400)
+    limiter.update_from_headers({"X-MBX-USED-WEIGHT-1M": "1800"})
+    assert limiter.used_weight == 1800
+    limiter.update_from_headers({"X-MBX-USED-WEIGHT-1M": "40"})
+    assert limiter.used_weight == 40
+    limiter.record_ban(30.0)
+    with pytest.raises(RuntimeError, match="418"):
+        await limiter.acquire(weight=1, priority="normal")
+
+    repo = TradingRepository(db_path=tmp_path / "mode_filter.db")
+    await repo.connect()
+    try:
+        await repo.add_fill(
+            order_id=None, client_order_id="p1", symbol="ETHUSDT", side="CLOSE_LONG",
+            price=2000.0, quantity=0.1, quote_amount=200.0, fee=0.1, mode="PAPER",
+        )
+        await repo.add_fill(
+            order_id=None, client_order_id="l1", symbol="ETHUSDT", side="OPEN_LONG",
+            price=2000.0, quantity=0.1, quote_amount=200.0, fee=0.1, mode="LIVE",
+        )
+        total_long, rows_long = await repo.query_records(tab="fills", side="LONG")
+        assert total_long == 2 and {r["client_order_id"] for r in rows_long} == {"p1", "l1"}
+        await repo.reset_paper_ledger(500.0)
+        total_after, rows_after = await repo.query_records(tab="fills")
+        assert total_after == 1 and rows_after[0]["client_order_id"] == "l1"
+    finally:
+        await repo.close()
+
+
+def test_notifier_override_and_telegram_payload() -> None:
+    notifier = AlertNotifier(webhook_url="https://oapi.dingtalk.com/robot/send?access_token=abc")
+    feishu_payload = notifier._build_payload("T", "M", target_url="https://open.feishu.cn/open-apis/bot/v2/hook/x")
+    assert feishu_payload == {"msg_type": "text", "content": {"text": "[T] M"}}
+    tg_payload = notifier._build_payload("T", "M", target_url="https://api.telegram.org/bot123/sendMessage?chat_id=999")
+    assert tg_payload == {"text": "[T] M", "chat_id": "999"}

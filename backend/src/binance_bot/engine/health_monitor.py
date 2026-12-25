@@ -7,6 +7,9 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import aiohttp
+from redis.exceptions import RedisError
+
 from binance_bot.bus.base import PUB_RISK, SNAP_HEALTH, BusAdapter
 from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.logging_setup import get_logger
@@ -33,17 +36,14 @@ class HealthMonitor:
         self._on_alert = on_alert
         self.binance_rtt_ms: float | None = None
         self.clock_drift_ms: float | None = None
-        self._last_time_check_mono: float = 0.0
         self._stale_alerted = False
+        self._futures_connected_at_mono: float = 0.0
+        self._futures_disconnected_at_mono: float = 0.0
         self._logger = get_logger("engine.health")
 
-    async def tick(self) -> dict[str, Any]:
-        """执行一次健康采样并覆盖写入 Redis bot:snap:health。"""
-        now_ms = int(time.time() * 1000)
-        now_mono = time.monotonic()
-
-        if now_mono - self._last_time_check_mono >= 60.0 or self._last_time_check_mono == 0.0:
-            self._last_time_check_mono = now_mono
+    async def _time_sync_loop(self) -> None:
+        """独立后台时钟偏移与 RTT 采样，绝不阻塞 2s 心跳快照落盘。"""
+        while True:
             try:
                 server_ms, rtt_ms = await self.rest.fetch_server_time_ms()
                 local_mid = int(time.time() * 1000)
@@ -56,21 +56,56 @@ class HealthMonitor:
                         "WARN",
                         f"本机与币安时钟偏移达 {drift:+.0f}ms（>500ms），可能影响实盘签名",
                     )
-            except Exception as exc:
+            except asyncio.CancelledError:
+                raise
+            except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError, RedisError) as exc:
                 self._logger.warning("health_time_check_failed", error=str(exc))
+            await asyncio.sleep(30.0)
+
+    async def tick(self) -> dict[str, Any]:
+        """执行一次健康采样并覆盖写入 bot:snap:health（零网络等待）。"""
+        now_ms = int(time.time() * 1000)
+        now_mono = time.monotonic()
 
         ws_states, ws_private, last_ts_map = self._get_ws_info()
         ws_spot = ws_states.get("spot", "idle")
         ws_futures = ws_states.get("futures", "idle")
 
-        # 优先校验永续流鲜活度，避免现货活跃掩盖合约 !markPrice 断流
+        if ws_futures == "connected":
+            if self._futures_connected_at_mono <= 0.0:
+                self._futures_connected_at_mono = now_mono
+            self._futures_disconnected_at_mono = 0.0
+        else:
+            self._futures_connected_at_mono = 0.0
+            if self._futures_disconnected_at_mono <= 0.0:
+                self._futures_disconnected_at_mono = now_mono
+
+        # 优先校验永续流鲜活度；连接后 5s 未收到首包同样视为陈旧
         last_futures_ts = last_ts_map.get("futures", 0)
         last_spot_ts = last_ts_map.get("spot", 0)
-        futures_stale = ws_futures == "connected" and last_futures_ts > 0 and (now_ms - last_futures_ts) > 5000
-        spot_stale = ws_futures != "connected" and ws_spot == "connected" and last_spot_ts > 0 and (now_ms - last_spot_ts) > 5000
+        futures_stale = ws_futures == "connected" and (
+            (last_futures_ts > 0 and (now_ms - last_futures_ts) > 5000)
+            or (
+                last_futures_ts == 0
+                and self._futures_connected_at_mono > 0
+                and (now_mono - self._futures_connected_at_mono) > 5.0
+            )
+        )
+        spot_stale = (
+            ws_futures != "connected"
+            and ws_spot == "connected"
+            and last_spot_ts > 0
+            and (now_ms - last_spot_ts) > 5000
+        )
 
+        # 短暂重连宽限期（3s）内标记为 STALE 而非直接 DISCONNECTED，减少界面闪烁误锁
+        in_reconnect_grace = (
+            ws_futures in ("connecting", "disconnected")
+            and self._futures_disconnected_at_mono > 0
+            and (now_mono - self._futures_disconnected_at_mono) <= 3.0
+        )
         if ws_futures == "disconnected" or (ws_spot == "disconnected" and ws_futures != "connected"):
-            status = "DISCONNECTED"
+            status = "STALE" if in_reconnect_grace else "DISCONNECTED"
         elif futures_stale or spot_stale:
             status = "STALE"
             if not self._stale_alerted:
@@ -81,7 +116,7 @@ class HealthMonitor:
             status = "OK"
             self._stale_alerted = False
         else:
-            status = "DISCONNECTED"
+            status = "STALE" if in_reconnect_grace else "DISCONNECTED"
 
         snapshot = {
             "status": status,
@@ -105,11 +140,16 @@ class HealthMonitor:
             await self._on_alert(code, level, message)
 
     async def run_loop(self) -> None:
-        while True:
-            try:
-                await self.tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._logger.warning("health_monitor_loop_error", error=str(exc))
-            await asyncio.sleep(2.0)
+        time_task = asyncio.create_task(self._time_sync_loop(), name="engine-health-time-sync")
+        try:
+            while True:
+                try:
+                    await self.tick()
+                except asyncio.CancelledError:
+                    raise
+                except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError, RedisError) as exc:
+                    self._logger.warning("health_monitor_loop_error", error=str(exc))
+                await asyncio.sleep(2.0)
+        finally:
+            time_task.cancel()
+            await asyncio.gather(time_task, return_exceptions=True)

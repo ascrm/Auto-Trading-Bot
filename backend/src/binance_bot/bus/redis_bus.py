@@ -19,6 +19,7 @@ from binance_bot.bus.base import (
     BusReply,
     CommandHandler,
 )
+from binance_bot.config.settings import mask_url_credentials
 from binance_bot.logging_setup import get_logger
 
 
@@ -50,19 +51,36 @@ class RedisBus:
                 raise
 
     async def connect(self) -> None:
-        """建立 Redis 连接池并确保指令 Stream 消费组存在。"""
+        """建立 Redis 连接池并确保指令 Stream 消费组存在（含启动重试）。"""
         self._stopping = False
-        self._client = aioredis.from_url(
-            self.redis_url,
-            encoding="utf-8",
-            decode_responses=True,
-            socket_connect_timeout=5.0,
-            socket_timeout=5.0,
-            health_check_interval=15,
-        )
-        await self._client.ping()
-        await self._ensure_cmd_group(self._client)
-        self._logger.info("redis_connected", url=self.redis_url)
+        masked = mask_url_credentials(self.redis_url)
+        backoffs = (0.5, 1.0, 2.0, 4.0, 5.0)
+        last_exc: Exception | None = None
+        for attempt, delay in enumerate(backoffs, start=1):
+            client = aioredis.from_url(
+                self.redis_url,
+                encoding="utf-8",
+                decode_responses=True,
+                socket_connect_timeout=5.0,
+                socket_timeout=5.0,
+                health_check_interval=15,
+            )
+            try:
+                await client.ping()
+                await self._ensure_cmd_group(client)
+                self._client = client
+                self._logger.info("redis_connected", url=masked)
+                return
+            except (RedisError, OSError) as exc:
+                last_exc = exc
+                await client.aclose()
+                if attempt >= len(backoffs):
+                    break
+                self._logger.warning(
+                    "redis_connect_retry", url=masked, attempt=attempt, delay=delay, error=str(exc)
+                )
+                await asyncio.sleep(delay)
+        raise RuntimeError(f"连接 Redis 失败 ({masked}): {last_exc}")
 
     async def close(self) -> None:
         """优雅关闭 Redis 连接池。"""
@@ -183,6 +201,7 @@ class RedisBus:
         """向 engine 发送控制指令并等待回执（先订阅再投递，杜绝竞态丢回执）。"""
         client = self._require_client()
         cmd = BusCommand.new(action=action, payload=payload)
+        cmd.expires_at_ms = cmd.created_at_ms + int(timeout * 1000) + 2000
         reply_key = f"{CMD_REPLY_PREFIX}{cmd.cmd_id}"
         pubsub = client.pubsub(ignore_subscribe_messages=True)
 
@@ -195,6 +214,7 @@ class RedisBus:
                     "action": cmd.action,
                     "payload": json.dumps(cmd.payload, ensure_ascii=False),
                     "created_at_ms": str(cmd.created_at_ms),
+                    "expires_at_ms": str(cmd.expires_at_ms),
                 },
                 maxlen=1000,
                 approximate=True,
@@ -242,9 +262,82 @@ class RedisBus:
         pipe.publish(reply_key, encoded)
         await pipe.execute()
 
+    async def _process_stream_message(
+        self, client: Any, msg_id: Any, fields: dict[Any, Any], handler: CommandHandler
+    ) -> None:
+        cmd_id = _as_text(fields.get("cmd_id") or msg_id)
+        action = _as_text(fields.get("action") or "")
+        raw_payload = _as_text(fields.get("payload") or "{}")
+        created_ms = int(fields.get("created_at_ms") or 0)
+        expires_ms = int(fields.get("expires_at_ms") or 0)
+        try:
+            payload = json.loads(raw_payload)
+            if not isinstance(payload, dict):
+                payload = {}
+        except json.JSONDecodeError:
+            payload = {}
+
+        cmd = BusCommand(
+            cmd_id=cmd_id,
+            action=action,
+            payload=payload,
+            created_at_ms=created_ms,
+            expires_at_ms=expires_ms,
+        )
+        if cmd.is_expired():
+            self._logger.warning("redis_command_expired_skipped", action=action, cmd_id=cmd_id)
+            await self.reply_command(
+                BusReply(
+                    cmd_id=cmd_id,
+                    ok=False,
+                    error_code="COMMAND_EXPIRED",
+                    error_message="指令已超时过期",
+                )
+            )
+            await client.xack(CMD_STREAM, CMD_GROUP, msg_id)
+            return
+
+        try:
+            reply = await handler(cmd)
+        except Exception as exc:
+            self._logger.exception(
+                "engine_command_failed", action=action, cmd_id=cmd_id, error=str(exc)
+            )
+            reply = BusReply(
+                cmd_id=cmd_id,
+                ok=False,
+                error_code="COMMAND_FAILED",
+                error_message=str(exc),
+            )
+        await self.reply_command(reply)
+        await client.xack(CMD_STREAM, CMD_GROUP, msg_id)
+
+    async def _reclaim_stale_pel(self, client: Any, consumer_name: str, handler: CommandHandler) -> None:
+        """启动时回收 PEL 中遗留的过期/未确认指令，防止阻塞消费组。"""
+        try:
+            claimed = await client.xautoclaim(
+                CMD_STREAM, CMD_GROUP, consumer_name, min_idle_time=15_000, start_id="0-0", count=50
+            )
+        except (RedisError, OSError) as exc:
+            self._logger.debug("redis_pel_reclaim_skipped", error=str(exc))
+            return
+        if not isinstance(claimed, (list, tuple)) or len(claimed) < 2:
+            return
+        messages = claimed[1]
+        if not isinstance(messages, (list, tuple)):
+            return
+        for msg_item in messages:
+            if not isinstance(msg_item, (list, tuple)) or len(msg_item) != 2:
+                continue
+            msg_id, fields = msg_item
+            if isinstance(fields, dict):
+                await self._process_stream_message(client, msg_id, fields, handler)
+
     async def consume_commands(self, consumer_name: str, handler: CommandHandler) -> None:
         """持续消费 Redis Stream 指令并回执结果，遇到 NOGROUP 自动重建消费组。"""
         client = self._require_client()
+        await self._ensure_cmd_group(client)
+        await self._reclaim_stale_pel(client, consumer_name, handler)
         backoff = 1.0
         while not self._stopping:
             try:
@@ -270,37 +363,7 @@ class RedisBus:
                         msg_id, fields = msg_item
                         if not isinstance(fields, dict):
                             continue
-                        cmd_id = _as_text(fields.get("cmd_id") or msg_id)
-                        action = _as_text(fields.get("action") or "")
-                        raw_payload = _as_text(fields.get("payload") or "{}")
-                        created_ms = int(fields.get("created_at_ms") or 0)
-                        try:
-                            payload = json.loads(raw_payload)
-                            if not isinstance(payload, dict):
-                                payload = {}
-                        except json.JSONDecodeError:
-                            payload = {}
-
-                        cmd = BusCommand(
-                            cmd_id=cmd_id,
-                            action=action,
-                            payload=payload,
-                            created_at_ms=created_ms,
-                        )
-                        try:
-                            reply = await handler(cmd)
-                        except Exception as exc:  # noqa: BLE001
-                            self._logger.exception(
-                                "engine_command_failed", action=action, cmd_id=cmd_id, error=str(exc)
-                            )
-                            reply = BusReply(
-                                cmd_id=cmd_id,
-                                ok=False,
-                                error_code="COMMAND_FAILED",
-                                error_message=str(exc),
-                            )
-                        await self.reply_command(reply)
-                        await client.xack(CMD_STREAM, CMD_GROUP, msg_id)
+                        await self._process_stream_message(client, msg_id, fields, handler)
             except asyncio.CancelledError:
                 raise
             except ResponseError as exc:

@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
+from redis.exceptions import RedisError
 
 from binance_bot.bus.base import (
     ALL_PUB_CHANNELS,
@@ -45,14 +47,23 @@ def _parse_ticker_channel(channel: str) -> tuple[str, str] | None:
     return None
 
 
+@dataclass
+class _ClientState:
+    ws: WebSocket
+    subs: set[str] = field(default_factory=set)
+    queue: asyncio.Queue[str] = field(default_factory=lambda: asyncio.Queue(maxsize=256))
+    writer_task: asyncio.Task[Any] | None = None
+
+
 class WebSocketHub:
-    """管理所有浏览器 WebSocket 连接，桥接消息总线并对 Ticker 高频节流。"""
+    """管理所有浏览器 WebSocket 连接，每客户端独立有界发送队列与超时断开隔离。"""
 
     def __init__(self, bus: BusAdapter) -> None:
         self.bus = bus
-        self._clients: dict[WebSocket, set[str]] = {}
+        self._clients: dict[WebSocket, _ClientState] = {}
         self._kline_refs: dict[str, int] = {}
         self._unsub_timers: dict[str, asyncio.Task[Any]] = {}
+        self._notify_tasks: set[asyncio.Task[Any]] = set()
         self._pending_tickers: dict[tuple[str, str], dict[str, Any]] = {}
         self._fanout_task: asyncio.Task[Any] | None = None
         self._ticker_flush_task: asyncio.Task[Any] | None = None
@@ -68,6 +79,9 @@ class WebSocketHub:
         for timer in list(self._unsub_timers.values()):
             timer.cancel()
         self._unsub_timers.clear()
+        for nt in list(self._notify_tasks):
+            nt.cancel()
+        self._notify_tasks.clear()
         bg_tasks = [t_bg for t_bg in (self._fanout_task, self._ticker_flush_task) if t_bg is not None]
         for t_bg in bg_tasks:
             t_bg.cancel()
@@ -75,30 +89,57 @@ class WebSocketHub:
             await asyncio.gather(*bg_tasks, return_exceptions=True)
         self._fanout_task = None
         self._ticker_flush_task = None
-        for ws in list(self._clients.keys()):
+        for ws, state in list(self._clients.items()):
+            if state.writer_task is not None:
+                state.writer_task.cancel()
             try:
                 await ws.close()
             except (RuntimeError, OSError) as exc:
                 self._logger.debug("ws_close_on_shutdown", error=str(exc))
         self._clients.clear()
 
-    async def _send_json(self, ws: WebSocket, msg: dict[str, Any]) -> bool:
+    def _enqueue_client(self, state: _ClientState, payload_text: str, *, droppable: bool = True) -> None:
+        if state.queue.full():
+            if not droppable:
+                return
+            try:
+                state.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
         try:
-            await ws.send_text(json.dumps(msg, ensure_ascii=False))
-            return True
-        except (RuntimeError, OSError, WebSocketDisconnect):
-            return False
+            state.queue.put_nowait(payload_text)
+        except asyncio.QueueFull:
+            pass
 
-    async def _broadcast_channels(self, channels: tuple[str, ...], msg: dict[str, Any]) -> None:
-        dead: list[WebSocket] = []
-        for ws, subs in list(self._clients.items()):
-            if not any(ch in subs for ch in channels):
-                continue
-            ok = await self._send_json(ws, msg)
-            if not ok:
-                dead.append(ws)
-        for ws in dead:
+    async def _client_writer_loop(self, state: _ClientState) -> None:
+        ws = state.ws
+        try:
+            while True:
+                text = await state.queue.get()
+                await asyncio.wait_for(ws.send_text(text), timeout=2.0)
+        except asyncio.CancelledError:
+            raise
+        except (TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
             await self._disconnect(ws)
+
+    def _spawn_engine_notify(self, action: str, payload: dict[str, Any], channel: str) -> None:
+        async def _send() -> None:
+            try:
+                await self.bus.send_command(action, payload, timeout=3.0)
+            except (TimeoutError, OSError, RuntimeError, RedisError) as exc:
+                self._logger.debug("notify_engine_channel_failed", action=action, channel=channel, error=str(exc))
+
+        task = asyncio.create_task(_send(), name=f"ws-notify-{action.lower()}")
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
+
+    def _broadcast_channels(
+        self, channels: tuple[str, ...], msg: dict[str, Any], *, droppable: bool = True
+    ) -> None:
+        encoded = json.dumps(msg, ensure_ascii=False)
+        for state in list(self._clients.values()):
+            if any(ch in state.subs for ch in channels):
+                self._enqueue_client(state, encoded, droppable=droppable)
 
     async def _delayed_unsubscribe(self, channel: str) -> None:
         try:
@@ -108,29 +149,27 @@ class WebSocketHub:
             parsed = _parse_kline_channel(channel)
             if parsed is not None:
                 mkt, symbol, interval = parsed
-                try:
-                    await self.bus.send_command(
-                        "UNSUBSCRIBE_CHANNEL",
-                        {"symbol": symbol, "interval": interval, "market": mkt},
-                        timeout=3.0,
-                    )
-                except (TimeoutError, OSError, RuntimeError) as exc:
-                    self._logger.debug("notify_engine_unsub_failed", channel=channel, error=str(exc))
+                self._spawn_engine_notify(
+                    "UNSUBSCRIBE_CHANNEL",
+                    {"symbol": symbol, "interval": interval, "market": mkt},
+                    channel,
+                )
         except asyncio.CancelledError:
             pass
         finally:
             self._unsub_timers.pop(channel, None)
 
-    async def _add_subscription(self, ws: WebSocket, channel: str) -> None:
-        subs = self._clients.get(ws)
-        if subs is None or channel in subs:
+    async def _add_subscription(self, state: _ClientState, channel: str) -> None:
+        if channel in state.subs:
             return
-        subs.add(channel)
+        state.subs.add(channel)
 
         if channel == "account":
             snap = await self.bus.get_snapshot(SNAP_ACCOUNT)
             if snap is not None:
-                await self._send_json(ws, {"type": "ACCOUNT_UPDATE", "data": snap})
+                self._enqueue_client(
+                    state, json.dumps({"type": "ACCOUNT_UPDATE", "data": snap}, ensure_ascii=False), droppable=False
+                )
             return
 
         kline_parsed = _parse_kline_channel(channel)
@@ -143,14 +182,11 @@ class WebSocketHub:
             if timer is not None:
                 timer.cancel()
             if prev == 0:
-                try:
-                    await self.bus.send_command(
-                        "SUBSCRIBE_CHANNEL",
-                        {"symbol": symbol, "interval": interval, "market": mkt},
-                        timeout=3.0,
-                    )
-                except (TimeoutError, OSError, RuntimeError) as exc:
-                    self._logger.debug("notify_engine_sub_failed", channel=canonical, error=str(exc))
+                self._spawn_engine_notify(
+                    "SUBSCRIBE_CHANNEL",
+                    {"symbol": symbol, "interval": interval, "market": mkt},
+                    canonical,
+                )
             return
 
         ticker_parsed = _parse_ticker_channel(channel)
@@ -160,13 +196,14 @@ class WebSocketHub:
             if cached is None and mkt == "futures":
                 cached = await self.bus.get_hash_field(SNAP_TICKERS, symbol)
             if cached is not None:
-                await self._send_json(ws, {"type": "TICKER_UPDATE", "data": cached})
+                self._enqueue_client(
+                    state, json.dumps({"type": "TICKER_UPDATE", "data": cached}, ensure_ascii=False)
+                )
 
-    async def _remove_subscription(self, ws: WebSocket, channel: str) -> None:
-        subs = self._clients.get(ws)
-        if subs is None or channel not in subs:
+    async def _remove_subscription(self, state: _ClientState, channel: str) -> None:
+        if channel not in state.subs:
             return
-        subs.discard(channel)
+        state.subs.discard(channel)
         kline_parsed = _parse_kline_channel(channel)
         if kline_parsed is not None:
             mkt, symbol, interval = kline_parsed
@@ -177,10 +214,12 @@ class WebSocketHub:
                 self._unsub_timers[canonical] = asyncio.create_task(self._delayed_unsubscribe(canonical))
 
     async def _disconnect(self, ws: WebSocket) -> None:
-        subs = self._clients.pop(ws, None)
-        if not subs:
+        state = self._clients.pop(ws, None)
+        if state is None:
             return
-        for ch in list(subs):
+        if state.writer_task is not None and state.writer_task is not asyncio.current_task():
+            state.writer_task.cancel()
+        for ch in list(state.subs):
             kline_parsed = _parse_kline_channel(ch)
             if kline_parsed is not None:
                 mkt, symbol, interval = kline_parsed
@@ -189,6 +228,10 @@ class WebSocketHub:
                 self._kline_refs[canonical] = cnt
                 if cnt == 0 and canonical not in self._unsub_timers:
                     self._unsub_timers[canonical] = asyncio.create_task(self._delayed_unsubscribe(canonical))
+        try:
+            await ws.close()
+        except (RuntimeError, OSError):
+            pass
 
     async def _build_pong(self, client_ts: Any) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
@@ -214,7 +257,9 @@ class WebSocketHub:
 
     async def handle_client(self, ws: WebSocket) -> None:
         await ws.accept()
-        self._clients[ws] = set()
+        state = _ClientState(ws=ws)
+        state.writer_task = asyncio.create_task(self._client_writer_loop(state), name="gw-ws-writer")
+        self._clients[ws] = state
         self._logger.info("frontend_ws_connected", clients=len(self._clients))
         try:
             while True:
@@ -227,15 +272,16 @@ class WebSocketHub:
                     continue
                 mtype = str(msg.get("type") or "").upper()
                 if mtype == "PING":
-                    await self._send_json(ws, await self._build_pong(msg.get("ts")))
+                    pong = await self._build_pong(msg.get("ts"))
+                    self._enqueue_client(state, json.dumps(pong, ensure_ascii=False), droppable=False)
                 elif mtype == "SUBSCRIBE":
                     for ch in msg.get("channels") or []:
                         if isinstance(ch, str) and ch:
-                            await self._add_subscription(ws, ch)
+                            await self._add_subscription(state, ch)
                 elif mtype == "UNSUBSCRIBE":
                     for ch in msg.get("channels") or []:
                         if isinstance(ch, str) and ch:
-                            await self._remove_subscription(ws, ch)
+                            await self._remove_subscription(state, ch)
         except WebSocketDisconnect:
             pass
         except (RuntimeError, OSError) as exc:
@@ -247,52 +293,62 @@ class WebSocketHub:
     async def _ticker_flush_loop(self) -> None:
         """最高 10Hz 聚合推送 TICKER_UPDATE，避免极端行情撑爆慢客户端。"""
         while True:
-            await asyncio.sleep(0.1)
-            if not self._pending_tickers:
-                continue
-            batch = self._pending_tickers
-            self._pending_tickers = {}
-            for (mkt, sym), data in batch.items():
-                targets = (f"ticker:{mkt}:{sym}", f"ticker:{sym}") if mkt == "futures" else (f"ticker:{mkt}:{sym}",)
-                await self._broadcast_channels(targets, {"type": "TICKER_UPDATE", "data": data})
+            try:
+                await asyncio.sleep(0.1)
+                if not self._pending_tickers:
+                    continue
+                batch = self._pending_tickers
+                self._pending_tickers = {}
+                for (mkt, sym), data in batch.items():
+                    targets = (f"ticker:{mkt}:{sym}", f"ticker:{sym}") if mkt == "futures" else (f"ticker:{mkt}:{sym}",)
+                    self._broadcast_channels(targets, {"type": "TICKER_UPDATE", "data": data}, droppable=True)
+            except asyncio.CancelledError:
+                raise
+            except (RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
+                self._logger.warning("ticker_flush_loop_error", error=str(exc))
+                await asyncio.sleep(0.5)
 
     async def _fanout_loop(self) -> None:
-        async for channel, payload in self.bus.subscribe(ALL_PUB_CHANNELS):
-            if channel == PUB_KLINE:
-                sym = str(payload.get("symbol") or "").upper()
-                mkt = str(payload.get("market") or "futures").lower()
-                interval = str(payload.get("interval") or "")
-                targets = (
-                    (f"kline:{mkt}:{sym}:{interval}", f"kline:{sym}:{interval}")
-                    if mkt == "futures"
-                    else (f"kline:{mkt}:{sym}:{interval}",)
-                )
-                await self._broadcast_channels(
-                    targets,
-                    {
-                        "type": "KLINE_UPDATE",
-                        "symbol": sym,
-                        "market": mkt,
-                        "interval": interval,
-                        "data": payload.get("data"),
-                    },
-                )
-            elif channel == PUB_TICKER:
-                sym = str(payload.get("symbol") or "").upper()
-                mkt = str(payload.get("market") or "futures").lower()
-                if sym:
-                    self._pending_tickers[(mkt, sym)] = payload
-            elif channel == PUB_ACCOUNT:
-                await self._broadcast_channels(("account",), {"type": "ACCOUNT_UPDATE", "data": payload})
-            elif channel == PUB_LOG:
-                await self._broadcast_channels(("logs",), {"type": "STRATEGY_LOG", "data": payload})
-            elif channel == PUB_RISK:
-                dead: list[WebSocket] = []
-                frame = {"type": "RISK_ALERT", "data": payload}
-                for ws in list(self._clients.keys()):
-                    if not await self._send_json(ws, frame):
-                        dead.append(ws)
-                for ws in dead:
-                    await self._disconnect(ws)
-            elif channel == PUB_BACKTEST:
-                await self._broadcast_channels(("backtest",), {"type": "BACKTEST_PROGRESS", "data": payload})
+        while True:
+            try:
+                async for channel, payload in self.bus.subscribe(ALL_PUB_CHANNELS):
+                    if channel == PUB_KLINE:
+                        sym = str(payload.get("symbol") or "").upper()
+                        mkt = str(payload.get("market") or "futures").lower()
+                        interval = str(payload.get("interval") or "")
+                        targets = (
+                            (f"kline:{mkt}:{sym}:{interval}", f"kline:{sym}:{interval}")
+                            if mkt == "futures"
+                            else (f"kline:{mkt}:{sym}:{interval}",)
+                        )
+                        self._broadcast_channels(
+                            targets,
+                            {
+                                "type": "KLINE_UPDATE",
+                                "symbol": sym,
+                                "market": mkt,
+                                "interval": interval,
+                                "data": payload.get("data"),
+                            },
+                            droppable=True,
+                        )
+                    elif channel == PUB_TICKER:
+                        sym = str(payload.get("symbol") or "").upper()
+                        mkt = str(payload.get("market") or "futures").lower()
+                        if sym:
+                            self._pending_tickers[(mkt, sym)] = payload
+                    elif channel == PUB_ACCOUNT:
+                        self._broadcast_channels(("account",), {"type": "ACCOUNT_UPDATE", "data": payload}, droppable=False)
+                    elif channel == PUB_LOG:
+                        self._broadcast_channels(("logs",), {"type": "STRATEGY_LOG", "data": payload}, droppable=True)
+                    elif channel == PUB_RISK:
+                        encoded = json.dumps({"type": "RISK_ALERT", "data": payload}, ensure_ascii=False)
+                        for state in list(self._clients.values()):
+                            self._enqueue_client(state, encoded, droppable=False)
+                    elif channel == PUB_BACKTEST:
+                        self._broadcast_channels(("backtest",), {"type": "BACKTEST_PROGRESS", "data": payload}, droppable=False)
+            except asyncio.CancelledError:
+                raise
+            except (RedisError, RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
+                self._logger.warning("ws_fanout_loop_error_retrying", error=str(exc))
+                await asyncio.sleep(1.0)

@@ -11,6 +11,7 @@ import aiohttp
 
 from binance_bot.config.settings import EnvSettings
 from binance_bot.execution.binance_rest import FUTURES_REST_BASE, TESTNET_FUTURES_REST_BASE
+from binance_bot.execution.rate_limiter import BinanceRateLimiter
 from binance_bot.logging_setup import get_logger
 
 PRIVATE_WS_MAINNET = "wss://fstream.binance.com/private/ws/"
@@ -30,6 +31,7 @@ class BinanceUserDataWS:
         mode: str,
         on_event: EventCallback,
         on_status: StatusCallback,
+        rate_limiter: BinanceRateLimiter | None = None,
     ) -> None:
         self.mode = mode.upper()
         self.use_testnet = self.mode == "TESTNET"
@@ -37,6 +39,7 @@ class BinanceUserDataWS:
         self.proxy = env.effective_proxy or None
         self.rest_base = TESTNET_FUTURES_REST_BASE if self.use_testnet else FUTURES_REST_BASE
         self.ws_base = PRIVATE_WS_TESTNET if self.use_testnet else PRIVATE_WS_MAINNET
+        self._rate_limiter = rate_limiter
         self._on_event = on_event
         self._on_status = on_status
         self._listen_key: str = ""
@@ -44,24 +47,32 @@ class BinanceUserDataWS:
         self._active_ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task[Any] | None = None
         self._keepalive_task: asyncio.Task[Any] | None = None
+        self._renew_reset_event = asyncio.Event()
         self._stopping = False
         self._logger = get_logger("streams.user_data_ws")
 
     async def _create_listen_key(self) -> str:
         assert self._session is not None
+        if self._rate_limiter is not None:
+            await self._rate_limiter.acquire(weight=1, priority="high")
         headers = {"X-MBX-APIKEY": self.api_key}
         async with self._session.post(
             f"{self.rest_base}/fapi/v1/listenKey", headers=headers, proxy=self.proxy
         ) as resp:
+            if self._rate_limiter is not None:
+                self._rate_limiter.update_from_headers(resp.headers)
             if resp.status >= 400:
                 text = await resp.text()
                 raise RuntimeError(f"创建 listenKey 失败 HTTP {resp.status}: {text[:200]}")
             data = await resp.json()
+            self._renew_reset_event.set()
             return str(data["listenKey"])
 
     async def _keepalive_listen_key(self) -> None:
         if not self._listen_key or self._session is None:
             return
+        if self._rate_limiter is not None:
+            await self._rate_limiter.acquire(weight=1, priority="high")
         headers = {"X-MBX-APIKEY": self.api_key}
         async with self._session.put(
             f"{self.rest_base}/fapi/v1/listenKey",
@@ -69,6 +80,8 @@ class BinanceUserDataWS:
             params={"listenKey": self._listen_key},
             proxy=self.proxy,
         ) as resp:
+            if self._rate_limiter is not None:
+                self._rate_limiter.update_from_headers(resp.headers)
             if resp.status >= 400:
                 text = await resp.text()
                 raise RuntimeError(f"续期 listenKey 失败 HTTP {resp.status}: {text[:200]}")
@@ -113,7 +126,14 @@ class BinanceUserDataWS:
 
     async def _keepalive_loop(self) -> None:
         while not self._stopping:
-            await asyncio.sleep(30 * 60)
+            self._renew_reset_event.clear()
+            try:
+                await asyncio.wait_for(self._renew_reset_event.wait(), timeout=30 * 60)
+                continue
+            except TimeoutError:
+                pass
+            if self._stopping:
+                break
             try:
                 await self._keepalive_listen_key()
                 self._logger.info("listen_key_renewed")
@@ -140,7 +160,13 @@ class BinanceUserDataWS:
                             if self._stopping:
                                 break
                             if msg.type == aiohttp.WSMsgType.TEXT:
-                                data = json.loads(msg.data)
+                                try:
+                                    data = json.loads(msg.data)
+                                except json.JSONDecodeError as exc:
+                                    self._logger.warning("user_data_ws_json_error", error=str(exc))
+                                    continue
+                                if not isinstance(data, dict):
+                                    continue
                                 if data.get("e") == "listenKeyExpired":
                                     self._logger.warning("listen_key_expired_reconnecting")
                                     break
@@ -153,7 +179,7 @@ class BinanceUserDataWS:
                         self._active_ws = None
             except asyncio.CancelledError:
                 break
-            except Exception as exc:
+            except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
                 self._logger.warning("user_data_ws_error", error=str(exc), backoff=backoff)
                 await self._on_status("disconnected")
             if self._stopping:

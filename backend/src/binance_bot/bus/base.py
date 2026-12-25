@@ -44,15 +44,23 @@ class BusCommand:
     action: str
     payload: dict[str, Any] = field(default_factory=dict)
     created_at_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+    expires_at_ms: int = 0
 
     @classmethod
-    def new(cls, action: str, payload: dict[str, Any] | None = None) -> BusCommand:
+    def new(cls, action: str, payload: dict[str, Any] | None = None, expires_at_ms: int = 0) -> BusCommand:
         return cls(
             cmd_id=uuid.uuid4().hex,
             action=action,
             payload=dict(payload or {}),
             created_at_ms=int(time.time() * 1000),
+            expires_at_ms=expires_at_ms,
         )
+
+    def is_expired(self, now_ms: int | None = None) -> bool:
+        if self.expires_at_ms <= 0:
+            return False
+        cur = now_ms if now_ms is not None else int(time.time() * 1000)
+        return cur > self.expires_at_ms
 
 
 @dataclass

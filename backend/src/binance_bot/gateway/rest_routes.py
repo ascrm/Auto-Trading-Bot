@@ -14,11 +14,15 @@ from binance_bot.config.schemas import (
     BacktestResultDTO,
     BacktestRunRequest,
     BacktestStrategyMeta,
+    CancelAllOrdersResponseDTO,
+    CancelOrderResponseDTO,
     ClosePositionRequest,
+    ClosePositionResponseDTO,
     HealthResponse,
     KLineBar,
     MarketSymbolDTO,
     PlaceOrderRequest,
+    PlaceOrderResponseDTO,
     RecordsListResponse,
     RecordsSummaryDTO,
     SettingsResponse,
@@ -36,6 +40,7 @@ from binance_bot.config.settings import (
     load_config,
     load_env_settings,
     mask_secret,
+    mask_url_credentials,
     save_config,
     to_binance_symbol,
     update_env_file,
@@ -47,6 +52,7 @@ from binance_bot.config.settings import (
 from binance_bot.data.market_store import TIMEFRAME_MS
 from binance_bot.engine.notifier import AlertNotifier
 from binance_bot.execution.binance_broker import BinanceBroker
+from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
 from binance_bot.logging_setup import get_logger
 
@@ -159,7 +165,7 @@ async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) 
         if body.groups is not None:
             new_groups = validate_watchlist_groups([g.model_dump() for g in body.groups])
             merged["watchlist_groups"] = new_groups
-            merged["watchlist"] = flatten_watchlist_groups(new_groups)
+            merged["watchlist"] = flatten_watchlist_groups(new_groups, existing_items=current_cfg.watchlist)
         else:
             new_tags = validate_watchlist_tags([t.model_dump() for t in body.tags])
             valid_tag_ids = {t["id"] for t in new_tags}
@@ -178,15 +184,13 @@ async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) 
     engine_synced = True
     sync_warning = ""
     try:
-        reply = await _state(request).bus.send_command(
-            "UPDATE_WATCHLIST",
-            {
-                "items": new_cfg.watchlist,
-                "tags": new_cfg.watchlist_tags,
-                "groups": new_cfg.watchlist_groups,
-            },
-            timeout=6.0,
-        )
+        # 仅当客户端显式提交 groups 时下发 groups，防止自动迁移覆盖 tags 更新
+        cmd_payload: dict[str, Any] = {
+            "items": new_cfg.watchlist,
+            "tags": new_cfg.watchlist_tags,
+            "groups": new_cfg.watchlist_groups if body.groups is not None else None,
+        }
+        reply = await _state(request).bus.send_command("UPDATE_WATCHLIST", cmd_payload, timeout=6.0)
         if not reply.ok:
             engine_synced = False
             sync_warning = f"自选已保存，但引擎拒绝热更新：{reply.error_message}"
@@ -236,6 +240,7 @@ async def get_trading_snapshot(request: Request) -> dict[str, Any]:
         },
         "watchlist": cfg.watchlist,
         "watchlistTags": cfg.watchlist_tags,
+        "watchlistGroups": cfg.watchlist_groups or [],
         "activeSymbol": cfg.symbol,
         "activeMarket": cfg.market,
         "serverTs": int(time.time() * 1000),
@@ -254,27 +259,28 @@ async def _send_engine_cmd(
     return reply.data
 
 
-@router.post("/trading/orders")
+@router.post("/trading/orders", response_model=PlaceOrderResponseDTO)
 async def place_order(body: PlaceOrderRequest, request: Request) -> dict[str, Any]:
     return await _send_engine_cmd(request, "PLACE_ORDER", body.model_dump())
 
 
-@router.delete("/trading/orders/{order_id}")
+@router.delete("/trading/orders/{order_id}", response_model=CancelOrderResponseDTO)
 async def cancel_order(order_id: str, request: Request, symbol: str = Query("")) -> dict[str, Any]:
-    return await _send_engine_cmd(request, "CANCEL_ORDER", {"orderId": order_id, "symbol": symbol})
+    await _send_engine_cmd(request, "CANCEL_ORDER", {"orderId": order_id, "symbol": symbol})
+    return {"ok": True, "orderId": order_id}
 
 
-@router.delete("/trading/orders")
+@router.delete("/trading/orders", response_model=CancelAllOrdersResponseDTO)
 async def cancel_all_orders(request: Request, symbol: str | None = Query(None)) -> dict[str, Any]:
     return await _send_engine_cmd(request, "CANCEL_ALL_ORDERS", {"symbol": symbol})
 
 
-@router.post("/trading/positions/close")
+@router.post("/trading/positions/close", response_model=ClosePositionResponseDTO)
 async def close_positions(body: ClosePositionRequest, request: Request) -> dict[str, Any]:
     return await _send_engine_cmd(request, "CLOSE_POSITION", body.model_dump())
 
 
-@router.post("/trading/positions/protection")
+@router.post("/trading/positions/protection", response_model=TradingSnapshotDTO)
 async def update_position_protection(body: UpdateProtectionRequest, request: Request) -> dict[str, Any]:
     return await _send_engine_cmd(request, "UPDATE_TP_SL", body.model_dump())
 
@@ -296,7 +302,7 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
             "summary": "顺大势、做突破：在 EMA200 同侧放量突破前 20 根高低点（DC20）且 ADX14>20 时入场，用 DC10+ATR 动态追踪止盈。",
             "paramsSchema": [
                 {"key": "market", "label": "市场", "type": "select", "options": ["futures", "spot"], "default": "futures"},
-                {"key": "timeframe", "label": "周期", "type": "select", "options": ["15m", "1h", "4h"], "default": "1h"},
+                {"key": "timeframe", "label": "周期", "type": "select", "options": ["15m", "1h", "4h", "1d"], "default": "1h"},
                 {"key": "limit", "label": "K线根数", "type": "number", "min": 220, "max": 5000, "default": 720},
                 {"key": "enableShort", "label": "允许做空", "type": "boolean", "default": True},
             ],
@@ -373,17 +379,23 @@ async def get_backtest_detail(run_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.get("/records/summary", response_model=RecordsSummaryDTO)
-async def records_summary(request: Request) -> dict[str, Any]:
+async def records_summary(
+    request: Request,
+    mode: Literal["PAPER", "TESTNET", "LIVE"] | None = Query(None),
+) -> dict[str, Any]:
     st = _state(request)
+    cfg = await _load_cfg()
+    eff_mode = (mode or cfg.mode).upper()
     snap = await st.bus.get_snapshot(SNAP_ACCOUNT)
     if snap and snap.get("balance"):
         total_eq = float(snap["balance"].get("totalEquity") or 0.0)
         avail = float(snap["balance"].get("availableBalance") or 0.0)
     else:
-        cfg = await _load_cfg()
         total_eq = cfg.paper_initial_usdt
         avail = cfg.paper_initial_usdt
-    return await st.repo.get_records_summary(total_equity=total_eq, available_balance=avail)
+    return await st.repo.get_records_summary(
+        total_equity=total_eq, available_balance=avail, mode=eff_mode
+    )
 
 
 @router.get("/records/list", response_model=RecordsListResponse)
@@ -393,12 +405,15 @@ async def records_list(
     symbol: str | None = Query(None),
     side: str | None = Query(None),
     strategy: str | None = Query(None),
+    mode: Literal["PAPER", "TESTNET", "LIVE"] | None = Query(None),
     startTs: int | None = Query(None),
     endTs: int | None = Query(None),
     q: str | None = Query(None),
     page: int = Query(1, ge=1),
     pageSize: int = Query(100, ge=1, le=500),
 ) -> dict[str, Any]:
+    cfg = await _load_cfg()
+    eff_mode = (mode or cfg.mode).upper()
     total, items = await _state(request).repo.query_records(
         tab=tab,
         symbol=symbol,
@@ -407,6 +422,7 @@ async def records_list(
         start_ts=startTs,
         end_ts=endTs,
         keyword=q,
+        mode=eff_mode,
         page=page,
         page_size=pageSize,
     )
@@ -423,9 +439,9 @@ def _build_settings_response(
         "apiSecretMasked": mask_secret(env.binance_api_secret),
         "testnetApiKeyMasked": mask_secret(env.binance_testnet_api_key),
         "testnetApiSecretMasked": mask_secret(env.binance_testnet_api_secret),
-        "proxy": env.effective_proxy,
+        "proxy": mask_url_credentials(env.effective_proxy),
         "notifyWebhookUrlMasked": mask_secret(env.notify_webhook_url),
-        "redisUrl": env.redis_url,
+        "redisUrl": mask_url_credentials(env.redis_url),
         "gatewayHost": env.gateway_host,
         "gatewayPort": env.gateway_port,
         "engineSynced": engine_synced,
@@ -459,6 +475,19 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
         if body.mode == "LIVE" and current_cfg.mode != "LIVE":
             if (body.confirmLiveText or "").strip().upper() != "LIVE":
                 raise ApiError(400, "LIVE_CONFIRM_REQUIRED", "切换实盘模式须输入确认词 LIVE")
+            eff_api_key = (
+                (body.apiKey or "").strip() if _should_update_secret(body.apiKey) else env.binance_api_key.strip()
+            )
+            eff_api_secret = (
+                (body.apiSecret or "").strip()
+                if _should_update_secret(body.apiSecret)
+                else env.binance_api_secret.strip()
+            )
+            if not eff_api_key or not eff_api_secret:
+                raise ApiError(400, "LIVE_CREDENTIALS_REQUIRED", "切换实盘前必须先配置有效的实盘 API Key 和 Secret")
+            cur_snap = await _state(request).bus.get_snapshot(SNAP_ACCOUNT)
+            if cur_snap and cur_snap.get("positions"):
+                raise ApiError(400, "OPEN_POSITIONS_EXIST", "当前模式仍有未平仓位，请先全部平仓后再切换实盘")
         merged["mode"] = body.mode
 
     try:
@@ -477,8 +506,11 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
     if _should_update_secret(body.testnetApiSecret):
         env_updates["BINANCE_TESTNET_API_SECRET"] = (body.testnetApiSecret or "").strip()
     if body.proxy is not None:
-        env_updates["BINANCE_PROXY"] = body.proxy.strip()
-        env_updates["HTTPS_PROXY"] = body.proxy.strip()
+        raw_proxy = body.proxy.strip()
+        if not raw_proxy or raw_proxy != mask_url_credentials(env.effective_proxy):
+            env_updates["BINANCE_PROXY"] = raw_proxy
+            env_updates["HTTPS_PROXY"] = raw_proxy
+            env_updates["HTTP_PROXY"] = raw_proxy
     if _should_update_secret(body.notifyWebhookUrl):
         env_updates["NOTIFY_WEBHOOK_URL"] = (body.notifyWebhookUrl or "").strip()
     if body.mode:
@@ -488,11 +520,25 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
         await asyncio.to_thread(update_env_file, env_updates)
     await asyncio.to_thread(save_config, new_cfg)
 
+    st = _state(request)
+    refreshed_env = await _load_env()
+    # 热重建网关自身 REST 客户端并同步回测管理器，避免代理/网络模式切换后继续走旧配置
+    old_rest = st.rest
+    new_rest = BinanceRestClient(
+        env=refreshed_env,
+        rate_limiter=BinanceRateLimiter(),
+        use_testnet=(new_cfg.mode == "TESTNET"),
+    )
+    st.rest = new_rest
+    if hasattr(st, "backtest_manager") and st.backtest_manager is not None:
+        st.backtest_manager.rest = new_rest
+    await old_rest.close()
+
     webhook_to_push = env_updates.get("NOTIFY_WEBHOOK_URL", env.notify_webhook_url)
     engine_synced = True
     sync_warning = ""
     try:
-        reply = await _state(request).bus.send_command(
+        reply = await st.bus.send_command(
             "UPDATE_SETTINGS",
             {"config": new_cfg.model_dump(mode="json"), "webhookUrl": webhook_to_push},
             timeout=8.0,
@@ -505,7 +551,6 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
         sync_warning = f"配置已落盘，但未同步至运行中引擎（请检查引擎状态或重启）：{exc}"
         _logger.warning("update_settings_sync_failed", error=str(exc))
 
-    refreshed_env = await _load_env()
     return _build_settings_response(
         refreshed_env, new_cfg, engine_synced=engine_synced, sync_warning=sync_warning
     )
@@ -559,7 +604,7 @@ async def test_connection(request: Request) -> dict[str, Any]:
     ok = rtt_ms is not None and (api_auth_ok is not False)
     return {
         "ok": ok,
-        "proxy": env.effective_proxy,
+        "proxy": mask_url_credentials(env.effective_proxy),
         "binanceRttMs": rtt_ms,
         "clockDriftMs": drift_ms,
         "apiAuthOk": api_auth_ok,

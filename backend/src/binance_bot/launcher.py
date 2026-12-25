@@ -7,8 +7,14 @@ import subprocess
 import sys
 import time
 
-from binance_bot.config.settings import load_env_settings
+from binance_bot.config.settings import load_env_settings, mask_url_credentials
 from binance_bot.logging_setup import get_logger, setup_logging
+
+
+def _spawn(cmd: list[str]) -> subprocess.Popen[bytes]:
+    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        return subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    return subprocess.Popen(cmd)
 
 
 def _terminate(proc: subprocess.Popen[bytes] | None, name: str, timeout: float = 8.0) -> None:
@@ -62,35 +68,71 @@ def main() -> None:
         str(env.gateway_port),
     ]
 
-    popen_kwargs: dict[str, int] = {}
-    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    logger.info(
+        "launcher_starting",
+        bus_backend=env.bus_backend,
+        redis_url=mask_url_credentials(env.redis_url),
+        host=env.gateway_host,
+        port=env.gateway_port,
+    )
 
-    logger.info("launcher_starting", bus_backend=env.bus_backend, redis_url=env.redis_url, host=env.gateway_host, port=env.gateway_port)
-    engine_proc = subprocess.Popen(engine_cmd, **popen_kwargs)
-    time.sleep(1.0)
-    gateway_proc = subprocess.Popen(gateway_cmd, **popen_kwargs)
-
-    engine_restarts = 0
+    engine_proc: subprocess.Popen[bytes] | None = None
+    gateway_proc: subprocess.Popen[bytes] | None = None
     max_restarts = 5
+    stable_reset_sec = 600.0
+    engine_restarts = 0
+    gateway_restarts = 0
+    engine_started_at = time.monotonic()
+    gateway_started_at = time.monotonic()
+
+    if env.bus_backend == "memory":
+        # 内存总线模式由网关进程内嵌挂载 TradingEngine，避免双进程隔离失效
+        gateway_proc = _spawn(gateway_cmd)
+    else:
+        engine_proc = _spawn(engine_cmd)
+        engine_started_at = time.monotonic()
+        time.sleep(1.0)
+        gateway_proc = _spawn(gateway_cmd)
+        gateway_started_at = time.monotonic()
 
     try:
         while not stopping:
-            if engine_proc.poll() is not None:
-                code = engine_proc.returncode
-                if engine_restarts >= max_restarts:
-                    logger.error("engine_max_restarts_reached", code=code)
-                    break
-                engine_restarts += 1
-                backoff = min(15, 2 ** engine_restarts)
-                logger.warning("engine_exited_restarting", code=code, attempt=engine_restarts, backoff=backoff)
-                time.sleep(backoff)
-                if not stopping:
-                    engine_proc = subprocess.Popen(engine_cmd, **popen_kwargs)
+            now = time.monotonic()
+            if engine_proc is not None:
+                if engine_proc.poll() is not None:
+                    code = engine_proc.returncode
+                    if engine_restarts >= max_restarts:
+                        logger.error("engine_max_restarts_reached", code=code)
+                        break
+                    engine_restarts += 1
+                    backoff = min(15, 2 ** engine_restarts)
+                    logger.warning("engine_exited_restarting", code=code, attempt=engine_restarts, backoff=backoff)
+                    time.sleep(backoff)
+                    if not stopping:
+                        engine_proc = _spawn(engine_cmd)
+                        engine_started_at = time.monotonic()
+                elif engine_restarts > 0 and (now - engine_started_at) >= stable_reset_sec:
+                    engine_restarts = 0
 
-            if gateway_proc.poll() is not None:
-                logger.warning("gateway_exited", code=gateway_proc.returncode)
-                break
+            if gateway_proc is not None:
+                if gateway_proc.poll() is not None:
+                    code = gateway_proc.returncode
+                    if env.bus_backend == "memory":
+                        logger.warning("gateway_exited", code=code)
+                        break
+                    # Redis 双进程模式下独立拉起网关，不牵连仍在护盘的交易引擎
+                    if gateway_restarts >= max_restarts:
+                        logger.error("gateway_max_restarts_reached", code=code)
+                        break
+                    gateway_restarts += 1
+                    backoff = min(15, 2 ** gateway_restarts)
+                    logger.warning("gateway_exited_restarting", code=code, attempt=gateway_restarts, backoff=backoff)
+                    time.sleep(backoff)
+                    if not stopping:
+                        gateway_proc = _spawn(gateway_cmd)
+                        gateway_started_at = time.monotonic()
+                elif gateway_restarts > 0 and (now - gateway_started_at) >= stable_reset_sec:
+                    gateway_restarts = 0
             time.sleep(0.5)
     finally:
         logger.info("launcher_stopping")

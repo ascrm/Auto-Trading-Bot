@@ -373,6 +373,29 @@ def evaluate_s1_trailing_sl(
     return PositionExitDecision(action="NONE", reason="维持原止损")
 
 
+def _check_derivatives_freshness(
+    bar_close_ms: int,
+    oi_timestamps: list[int] | None,
+    ratio_timestamps: list[int] | None,
+) -> tuple[bool, str]:
+    """校验 OI 与主动买卖比时间戳新鲜度与短窗口连续性。"""
+    max_stale_ms = 30 * 60 * 1000
+    max_gap_ms = 25 * 60 * 1000
+    if oi_timestamps is not None:
+        if len(oi_timestamps) < 4:
+            return False, "OI 历史数据不足"
+        if bar_close_ms - int(oi_timestamps[-1]) > max_stale_ms:
+            return False, "OI 数据已陈旧超过 30 分钟"
+        if int(oi_timestamps[-1]) - int(oi_timestamps[-4]) > max_gap_ms:
+            return False, "OI 数据短窗口断档"
+    if ratio_timestamps is not None:
+        if len(ratio_timestamps) < 3:
+            return False, "主动买卖比数据不足"
+        if bar_close_ms - int(ratio_timestamps[-1]) > max_stale_ms:
+            return False, "主动买卖比数据已陈旧超过 30 分钟"
+    return True, ""
+
+
 def evaluate_s2a_entry(
     symbol: str,
     candles_15m: list[dict],
@@ -381,6 +404,8 @@ def evaluate_s2a_entry(
     funding_rate: float,
     bar_idx: int = -2,
     atr_series: list[float | None] | None = None,
+    oi_timestamps: list[int] | None = None,
+    ratio_timestamps: list[int] | None = None,
 ) -> TradeSignal:
     """策略二 2A：主力建仓轧空加速（15m 做多）。"""
     n = len(candles_15m)
@@ -401,6 +426,11 @@ def evaluate_s2a_entry(
         return _hold_signal("s2a_squeeze_long", symbol, candle_ts, "OI 历史数据不足")
     if len(taker_ratios) < 3:
         return _hold_signal("s2a_squeeze_long", symbol, candle_ts, "主动买卖比数据不足")
+    fresh_ok, fresh_msg = _check_derivatives_freshness(
+        candle_ts + 15 * 60 * 1000, oi_timestamps, ratio_timestamps
+    )
+    if not fresh_ok:
+        return _hold_signal("s2a_squeeze_long", symbol, candle_ts, fresh_msg)
 
     latest_oi = float(oi_values[-1])
     oi_15m_chg = (latest_oi - float(oi_values[-4])) / float(oi_values[-4])
@@ -484,6 +514,8 @@ def evaluate_s2b_entry(
     bar_idx: int = -2,
     atr_series: list[float | None] | None = None,
     min_quote_volume: float = 30_000_000.0,
+    oi_timestamps: list[int] | None = None,
+    ratio_timestamps: list[int] | None = None,
 ) -> TradeSignal:
     """策略二 2B：暴涨山寨币主力撤退确认做空（15m）。"""
     n = len(candles_15m)
@@ -505,6 +537,11 @@ def evaluate_s2b_entry(
         return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, "OI 历史数据不足")
     if len(taker_ratios) < 3:
         return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, "主动买卖比数据不足")
+    fresh_ok, fresh_msg = _check_derivatives_freshness(
+        candle_ts + 15 * 60 * 1000, oi_timestamps, ratio_timestamps
+    )
+    if not fresh_ok:
+        return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, fresh_msg)
 
     h_window = candles_15m[max(0, idx - 95) : idx + 1]
     h_max = max(float(c["high"]) for c in h_window)
@@ -622,6 +659,22 @@ def evaluate_position_exit(
                 action="CLOSE_ALL",
                 reason=f"触发{'止损' if is_loss else '保本/移动止盈'} ({pnl_pct:+.2f}%)",
                 is_stop_loss=is_loss,
+            )
+
+    # 1.5 固定止盈价（takeProfit）触发检查
+    tp = float(position.get("take_profit") or 0.0)
+    if tp > 0:
+        if side == "LONG" and high_check >= tp:
+            pnl_pct = (tp - entry) / entry * 100.0
+            return PositionExitDecision(
+                action="CLOSE_ALL",
+                reason=f"触发固定止盈 ({pnl_pct:+.2f}%)",
+            )
+        if side == "SHORT" and low_check <= tp:
+            pnl_pct = (entry - tp) / entry * 100.0
+            return PositionExitDecision(
+                action="CLOSE_ALL",
+                reason=f"触发固定止盈 ({pnl_pct:+.2f}%)",
             )
 
     init_r = abs(entry - init_sl)

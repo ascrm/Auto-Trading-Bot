@@ -154,6 +154,7 @@ class ExecutionAdapter(Protocol):
         reason: str = "平仓",
         close_ratio: Decimal = ONE,
         side: str | None = None,
+        client_order_id: str | None = None,
     ) -> ExecutionResult: ...
     async def close_all_positions(
         self, price_map: dict[str, Decimal], reason: str = "一键全平"
@@ -167,9 +168,10 @@ class ExecutionAdapter(Protocol):
         symbol: str,
         side: str,
         quantity: Decimal,
-        stop_loss: Decimal,
+        stop_loss: Decimal | None,
         take_profit: Decimal | None = None,
         old_stop_order_id: str | None = None,
+        old_tp_order_id: str | None = None,
     ) -> ProtectionResult: ...
     async def fetch_order_by_client_id(
         self, symbol: str, client_order_id: str

@@ -32,13 +32,22 @@ class InMemoryBus:
 
     async def publish(self, channel: str, payload: dict[str, Any]) -> None:
         queues = list(self._subscribers.get(channel, ()))
+        item = (channel, dict(payload))
         for q in queues:
-            q.put_nowait((channel, dict(payload)))
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
 
     async def subscribe(
         self, channels: tuple[str, ...] | list[str]
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+        queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=256)
         target = list(channels)
         for ch in target:
             self._subscribers.setdefault(ch, set()).add(queue)
@@ -76,12 +85,15 @@ class InMemoryBus:
         self, action: str, payload: dict[str, Any] | None = None, timeout: float = 5.0
     ) -> BusReply:
         cmd = BusCommand.new(action=action, payload=payload)
+        cmd.expires_at_ms = cmd.created_at_ms + int(timeout * 1000) + 2000
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[BusReply] = loop.create_future()
         self._pending_replies[cmd.cmd_id] = fut
         await self._cmd_queue.put(cmd)
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
+        except TimeoutError:
+            raise TimeoutError(f"引擎处理指令超时 ({action}, timeout={timeout:.1f}s)") from None
         finally:
             self._pending_replies.pop(cmd.cmd_id, None)
 
@@ -99,9 +111,19 @@ class InMemoryBus:
                 continue
             except asyncio.CancelledError:
                 raise
+            if cmd.is_expired():
+                await self.reply_command(
+                    BusReply(
+                        cmd_id=cmd.cmd_id,
+                        ok=False,
+                        error_code="COMMAND_EXPIRED",
+                        error_message="指令已超时过期",
+                    )
+                )
+                continue
             try:
                 reply = await handler(cmd)
-            except Exception as exc:  # noqa: BLE001
+            except (RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
                 reply = BusReply(
                     cmd_id=cmd.cmd_id,
                     ok=False,

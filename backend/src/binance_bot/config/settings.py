@@ -8,16 +8,31 @@ import re
 import uuid
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
+from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
+ENV_PATH = PROJECT_ROOT / ".env"
 DATA_DIR = Path(os.getenv("BOT_DATA_DIR") or (PROJECT_ROOT / "data"))
 CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = DATA_DIR / "trading.db"
 MARKET_DIR = DATA_DIR / "market"
 LOG_DIR = DATA_DIR / "logs"
+
+UI_EDITABLE_ENV_KEYS = (
+    "RUN_MODE",
+    "BINANCE_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "BINANCE_API_KEY",
+    "BINANCE_API_SECRET",
+    "BINANCE_TESTNET_API_KEY",
+    "BINANCE_TESTNET_API_SECRET",
+    "NOTIFY_WEBHOOK_URL",
+)
 
 ALLOWED_MODES = ("PAPER", "TESTNET", "LIVE")
 ALLOWED_MARKETS = ("spot", "futures")
@@ -101,7 +116,7 @@ def validate_watchlist_groups(raw_groups: Any) -> list[dict[str, Any]]:
         if isinstance(item, BaseModel):
             item = item.model_dump()
         if not isinstance(item, dict):
-            raise ValueError("分组项格式必须为对象")
+            raise TypeError("分组项格式必须为对象")
 
         raw_id = str(item.get("id") or "").strip()[:48]
         is_default = not default_found and (
@@ -127,7 +142,7 @@ def validate_watchlist_groups(raw_groups: Any) -> list[dict[str, Any]]:
 
         raw_items = item.get("items") or []
         if not isinstance(raw_items, list):
-            raise ValueError("分组币种列表格式必须为数组")
+            raise TypeError("分组币种列表格式必须为数组")
 
         group_items: list[dict[str, str]] = []
         seen_pairs: set[tuple[str, str]] = set()
@@ -135,7 +150,7 @@ def validate_watchlist_groups(raw_groups: Any) -> list[dict[str, Any]]:
             if isinstance(ref, BaseModel):
                 ref = ref.model_dump()
             if not isinstance(ref, dict):
-                raise ValueError("分组币种项格式必须为对象")
+                raise TypeError("分组币种项格式必须为对象")
             sym = to_binance_symbol(ref.get("symbol", ""))
             mkt = normalize_market(ref.get("market", "futures"))
             pair = (sym, mkt)
@@ -172,8 +187,23 @@ def validate_watchlist_groups(raw_groups: Any) -> list[dict[str, Any]]:
     return result
 
 
-def flatten_watchlist_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """按分组顺序展平去重自选币种，兼容行情订阅、策略扫描与回测白名单。"""
+def flatten_watchlist_groups(
+    groups: list[dict[str, Any]],
+    existing_items: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """按分组顺序展平去重自选币种，保留已有条目元数据并兼容行情订阅与回测白名单。"""
+    meta_map: dict[tuple[str, str], dict[str, Any]] = {}
+    if existing_items:
+        for item in existing_items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                sym = to_binance_symbol(item.get("symbol", ""))
+                mkt = normalize_market(item.get("market", "futures"))
+            except ValueError:
+                continue
+            meta_map[(sym, mkt)] = item
+
     result: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for group in groups:
@@ -184,13 +214,20 @@ def flatten_watchlist_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any
             if pair in seen:
                 continue
             seen.add(pair)
+            prev = meta_map.get(pair) or {}
+            raw_tag_ids = prev.get("tagIds")
+            tag_ids = [str(t) for t in raw_tag_ids if str(t).strip()] if isinstance(raw_tag_ids, list) else []
+            try:
+                added_at = int(prev.get("addedAtTs") or 0)
+            except (TypeError, ValueError):
+                added_at = 0
             result.append(
                 {
                     "symbol": sym,
                     "market": mkt,
-                    "label": "",
-                    "tagIds": [],
-                    "addedAtTs": 0,
+                    "label": str(prev.get("label") or "").strip()[:24],
+                    "tagIds": tag_ids,
+                    "addedAtTs": added_at,
                 }
             )
     return result
@@ -249,7 +286,7 @@ def validate_watchlist_tags(raw_tags: Any) -> list[dict[str, Any]]:
         if isinstance(item, BaseModel):
             item = item.model_dump()
         if not isinstance(item, dict):
-            raise ValueError("标签项格式必须为对象")
+            raise TypeError("标签项格式必须为对象")
 
         name = str(item.get("name") or "").strip()
         if not name or len(name) > 12:
@@ -269,8 +306,9 @@ def validate_watchlist_tags(raw_tags: Any) -> list[dict[str, Any]]:
             tag_id = f"tag_{uuid.uuid4().hex[:8]}"
         seen_ids.add(tag_id)
 
+        raw_order = item.get("order")
         try:
-            order_val = int(item.get("order") if item.get("order") is not None else idx)
+            order_val = idx if raw_order is None or isinstance(raw_order, bool) else int(raw_order)
         except (TypeError, ValueError):
             order_val = idx
 
@@ -320,6 +358,25 @@ def mask_secret(secret: str) -> str:
     return f"{raw[:3]}****{raw[-4:]}"
 
 
+def mask_url_credentials(url: str) -> str:
+    """对 URL 中的 user:pass@ 凭据做脱敏掩码。"""
+    raw = str(url or "").strip()
+    if not raw or "@" not in raw:
+        return raw
+    try:
+        parsed = urlsplit(raw)
+        if not parsed.username and not parsed.password:
+            return raw
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port_part = f":{parsed.port}" if parsed.port is not None else ""
+        netloc = f"***@{host}{port_part}"
+        return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    except ValueError:
+        return re.sub(r"://[^/@\s]+@", "://***@", raw)
+
+
 def is_masked_secret(value: str | None) -> bool:
     """判断传入字符串是否为掩码占位符。"""
     if value is None:
@@ -349,7 +406,7 @@ def validate_watchlist(
         if isinstance(item, BaseModel):
             item = item.model_dump()
         if not isinstance(item, dict):
-            raise ValueError("币种列表项格式必须为对象")
+            raise TypeError("币种列表项格式必须为对象")
         sym = to_binance_symbol(item.get("symbol", ""))
         mkt = normalize_market(item.get("market", "futures"))
         label = str(item.get("label") or "").strip()[:24]
@@ -360,7 +417,7 @@ def validate_watchlist(
 
         raw_tag_ids = item.get("tagIds") or []
         if not isinstance(raw_tag_ids, list):
-            raise ValueError("tagIds 格式必须为数组")
+            raise TypeError("tagIds 格式必须为数组")
         tag_ids: list[str] = []
         seen_tags: set[str] = set()
         for tid in raw_tag_ids:
@@ -568,7 +625,7 @@ class BotConfig(BaseModel):
         self.watchlist_tags = validate_watchlist_tags(self.watchlist_tags)
         if self.watchlist_groups is not None:
             self.watchlist_groups = validate_watchlist_groups(self.watchlist_groups)
-            self.watchlist = flatten_watchlist_groups(self.watchlist_groups)
+            self.watchlist = flatten_watchlist_groups(self.watchlist_groups, existing_items=self.watchlist)
         else:
             valid_ids = {t["id"] for t in self.watchlist_tags}
             self.watchlist = validate_watchlist(self.watchlist, valid_tag_ids=valid_ids)
@@ -576,8 +633,14 @@ class BotConfig(BaseModel):
 
 
 def load_env_settings() -> EnvSettings:
-    """加载环境变量与根目录 .env 文件。"""
-    return EnvSettings()
+    """加载环境变量与根目录 .env；页面可编辑项以 .env 持久化值为准。"""
+    overrides: dict[str, Any] = {}
+    if ENV_PATH.exists():
+        file_values = dotenv_values(ENV_PATH, encoding="utf-8")
+        for key in UI_EDITABLE_ENV_KEYS:
+            if key in file_values and file_values[key] is not None:
+                overrides[key.lower()] = file_values[key]
+    return EnvSettings(**overrides)
 
 
 def validate_config(raw: dict[str, Any]) -> BotConfig:
@@ -609,13 +672,13 @@ def save_config(cfg: BotConfig, config_path: Path = CONFIG_PATH) -> None:
 
 
 def update_env_file(updates: dict[str, str], env_path: Path | None = None) -> None:
-    """原子更新根目录 .env 中的指定键，保留未改动行。"""
-    target = env_path or (PROJECT_ROOT / ".env")
+    """原子更新根目录 .env 中的指定键，保留未改动行并同步当前进程环境。"""
+    target = env_path or ENV_PATH
     existing_lines: list[str] = []
     if target.exists():
         existing_lines = target.read_text(encoding="utf-8").splitlines()
 
-    remaining = {k: v for k, v in updates.items()}
+    remaining = dict(updates)
     new_lines: list[str] = []
     for line in existing_lines:
         stripped = line.strip()
@@ -634,3 +697,10 @@ def update_env_file(updates: dict[str, str], env_path: Path | None = None) -> No
     tmp_path = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     os.replace(tmp_path, target)
+
+    if env_path is None:
+        for key, val in updates.items():
+            if val:
+                os.environ[key] = val
+            else:
+                os.environ.pop(key, None)

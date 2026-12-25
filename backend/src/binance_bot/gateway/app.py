@@ -7,13 +7,16 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from binance_bot.bus import create_bus
-from binance_bot.config.settings import MARKET_DIR, load_env_settings
+from binance_bot.config.settings import MARKET_DIR, load_config, load_env_settings
 from binance_bot.data.market_store import MarketDataStore
 from binance_bot.data.repository import TradingRepository
+from binance_bot.engine.trading_engine import TradingEngine
 from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
 from binance_bot.gateway.backtest_worker import BacktestManager
@@ -42,6 +45,9 @@ def create_app() -> FastAPI:
             repo=repo,
             max_workers=2,
         )
+        engine: TradingEngine | None = None
+        if env.bus_backend == "memory":
+            engine = TradingEngine(env=env, bus=bus, repository=repo, config=load_config())
 
         app.state.repo = repo
         app.state.bus = bus
@@ -49,16 +55,21 @@ def create_app() -> FastAPI:
         app.state.market_store = market_store
         app.state.ws_hub = ws_hub
         app.state.backtest_manager = bt_manager
+        app.state.engine = engine
         try:
             await repo.connect()
             await bus.connect()
+            if engine is not None:
+                await engine.start()
             await ws_hub.start()
             logger.info("gateway_started", host=env.gateway_host, port=env.gateway_port, bus=env.bus_backend)
             yield
         finally:
             logger.info("gateway_shutting_down")
-            bt_manager.shutdown()
+            await bt_manager.shutdown()
             await ws_hub.stop()
+            if engine is not None:
+                await engine.shutdown(close_shared=False)
             await rest.close()
             await bus.close()
             await repo.close()
@@ -87,12 +98,34 @@ def create_app() -> FastAPI:
             content={"code": exc.code, "message": exc.message, "detail": exc.detail},
         )
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(_req: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "code": "VALIDATION_ERROR",
+                "message": "请求参数校验失败",
+                "detail": {"errors": exc.errors()},
+            },
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error_handler(_req: Request, exc: StarletteHTTPException) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "code": f"HTTP_{exc.status_code}",
+                "message": str(exc.detail or "请求错误"),
+                "detail": {},
+            },
+        )
+
     @app.exception_handler(Exception)
     async def _generic_error_handler(_req: Request, exc: Exception) -> JSONResponse:
         logger.exception("gateway_unhandled_error", error=str(exc))
         return JSONResponse(
             status_code=500,
-            content={"code": "INTERNAL_ERROR", "message": str(exc), "detail": {}},
+            content={"code": "INTERNAL_ERROR", "message": "服务器内部错误", "detail": {}},
         )
 
     app.include_router(router)

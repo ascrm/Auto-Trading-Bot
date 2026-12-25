@@ -17,8 +17,10 @@ from binance_bot.execution.base import (
     OrderState,
     ProtectionResult,
     dec_to_float,
+    floor_step,
     gen_client_order_id,
     quantize_usdt,
+    round_tick,
 )
 from binance_bot.logging_setup import get_logger
 
@@ -35,13 +37,52 @@ class PaperBroker:
         fee_rate: float = 0.0005,
         slippage_rate: float = 0.0008,
         leverage: int = 3,
+        rest_client: Any | None = None,
     ) -> None:
         self.repo = repository
         self.initial_usdt = D(initial_usdt, "500")
         self.fee_rate = D(fee_rate, "0.0005")
         self.slippage_rate = D(slippage_rate, "0.0008")
         self.leverage = max(1, int(leverage))
+        self.rest = rest_client
         self._logger = get_logger("execution.paper")
+
+    async def _quantize_order(
+        self,
+        symbol: str,
+        qty: Decimal,
+        price: Decimal | None = None,
+        sl: Decimal | None = None,
+        tp: Decimal | None = None,
+    ) -> tuple[Decimal, Decimal | None, Decimal | None, Decimal | None]:
+        """复用已缓存的交易所步长规则对齐数量与价格，离线时安全回退默认精度。"""
+        step = Decimal(0)
+        tick = Decimal(0)
+        if self.rest is not None:
+            rules_cache = getattr(self.rest, "_rules_cache", None)
+            if isinstance(rules_cache, dict) and symbol in rules_cache:
+                rules = rules_cache[symbol]
+                step = D(rules.step_size)
+                tick = D(rules.tick_size)
+        q_qty = floor_step(qty, step)
+        q_price = round_tick(price, tick) if price is not None and D(price) > ZERO else price
+        q_sl = round_tick(sl, tick) if sl is not None and D(sl) > ZERO else sl
+        q_tp = round_tick(tp, tick) if tp is not None and D(tp) > ZERO else tp
+        return q_qty, q_price, q_sl, q_tp
+
+    @staticmethod
+    def _frozen_order_margin(wallet: dict[str, Any]) -> Decimal:
+        total = ZERO
+        for od in (wallet.get("open_orders") or {}).values():
+            frozen_m = D(od.get("frozen_margin"))
+            frozen_f = D(od.get("frozen_fee"))
+            if frozen_m > ZERO or frozen_f > ZERO:
+                total += frozen_m + frozen_f
+            else:
+                od_notional = quantize_usdt(D(od.get("price")) * D(od.get("quantity")))
+                od_lev = Decimal(max(1, int(od.get("leverage") or 3)))
+                total += quantize_usdt(od_notional / od_lev)
+        return total
 
     def update_params(
         self,
@@ -70,6 +111,7 @@ class PaperBroker:
                 amount=self.initial_usdt,
                 balance_after=self.initial_usdt,
                 note="模拟盘初始资金注入",
+                mode="PAPER",
             )
         wallet.setdefault("positions", {})
         wallet.setdefault("open_orders", {})
@@ -128,7 +170,9 @@ class PaperBroker:
         raw_sym = to_binance_symbol(req.symbol)
         norm_side = self._normalize_side(req.side)
         order_type = str(req.order_type or "MARKET").upper()
-        qty = D(req.quantity)
+        qty, q_price, q_sl, q_tp = await self._quantize_order(
+            raw_sym, D(req.quantity), req.price, req.sl_price, req.tp_price
+        )
         if qty <= ZERO or mark_price <= ZERO:
             return ExecutionResult(
                 ok=False,
@@ -155,47 +199,90 @@ class PaperBroker:
                 )
             pos_qty = D(pos["qty"])
             ratio = min(ONE, qty / pos_qty) if pos_qty > ZERO else ONE
-            return await self.close_position(raw_sym, mark_price, req.reason or "减仓平仓", ratio)
+            return await self.close_position(
+                raw_sym,
+                mark_price,
+                req.reason or "减仓平仓",
+                ratio,
+                client_order_id=req.client_order_id,
+            )
 
-        # 限价挂单（待撮合）
-        if order_type == "LIMIT" and req.price is not None and D(req.price) > ZERO:
-            limit_price = D(req.price)
+        # 限价挂单（待撮合，冻结所需保证金与预估手续费）
+        if order_type == "LIMIT" and q_price is not None and D(q_price) > ZERO:
+            limit_price = D(q_price)
             should_fill_now = (norm_side == "LONG" and mark_price <= limit_price) or (
                 norm_side == "SHORT" and mark_price >= limit_price
             )
             if not should_fill_now:
-                order_db_id = await self.repo.create_order(
-                    client_order_id=req.client_order_id,
-                    exchange_order_id=f"PAPER-{req.client_order_id[-8:]}",
-                    symbol=raw_sym,
-                    side=f"OPEN_{norm_side}",
-                    order_type="LIMIT",
-                    price=limit_price,
-                    quantity=qty,
-                    status=OrderState.OPEN.value,
-                    strategy=req.strategy,
-                    reason=req.reason or "限价委托挂单",
-                )
-                wallet = await self._load_wallet()
-                order_id = f"PAPER-{order_db_id}"
-                wallet["open_orders"][order_id] = {
-                    "order_id": order_id,
-                    "client_order_id": req.client_order_id,
-                    "symbol": raw_sym,
-                    "side": norm_side,
-                    "order_type": "LIMIT",
-                    "price": str(limit_price),
-                    "quantity": str(qty),
-                    "filled_qty": "0",
-                    "leverage": max(1, int(req.leverage or self.leverage)),
-                    "stop_loss": str(req.sl_price) if req.sl_price else "",
-                    "take_profit": str(req.tp_price) if req.tp_price else "",
-                    "strategy": req.strategy,
-                    "reason": req.reason,
-                    "meta": req.meta,
-                    "created_at_ms": int(time.time() * 1000),
-                }
-                await self._save_wallet(wallet)
+                lev = max(1, int(req.leverage or self.leverage))
+                notional = quantize_usdt(limit_price * qty)
+                if notional < Decimal(10):
+                    return ExecutionResult(
+                        ok=False,
+                        order_id="",
+                        client_order_id=req.client_order_id,
+                        status=OrderState.FAILED,
+                        symbol=raw_sym,
+                        side=f"OPEN_{norm_side}",
+                        message=f"名义下单额 {notional:.2f} USDT 低于最小限制 10 USDT",
+                    )
+                frozen_margin = quantize_usdt(notional / Decimal(lev))
+                frozen_fee = quantize_usdt(notional * self.fee_rate)
+                async with self.repo.transaction():
+                    wallet = await self._load_wallet()
+                    used_margin = sum((D(p["margin"]) for p in wallet["positions"].values()), ZERO)
+                    frozen_total = self._frozen_order_margin(wallet)
+                    avail = D(wallet["wallet_balance"]) - used_margin - frozen_total
+                    if avail < frozen_margin + frozen_fee:
+                        return ExecutionResult(
+                            ok=False,
+                            order_id="",
+                            client_order_id=req.client_order_id,
+                            status=OrderState.FAILED,
+                            symbol=raw_sym,
+                            side=f"OPEN_{norm_side}",
+                            message=f"可用保证金不足（可用 {avail:.2f}，挂单需冻结 {frozen_margin + frozen_fee:.2f} USDT）",
+                        )
+                    order_db_id = await self.repo.create_order(
+                        client_order_id=req.client_order_id,
+                        exchange_order_id="PAPER",
+                        symbol=raw_sym,
+                        side=f"OPEN_{norm_side}",
+                        order_type="LIMIT",
+                        price=limit_price,
+                        quantity=qty,
+                        status=OrderState.OPEN.value,
+                        strategy=req.strategy,
+                        reason=req.reason or "限价委托挂单",
+                        mode="PAPER",
+                    )
+                    order_id = f"PAPER-{order_db_id}"
+                    await self.repo.update_order_status(
+                        req.client_order_id,
+                        status=OrderState.OPEN.value,
+                        exchange_order_id=order_id,
+                    )
+                    wallet["open_orders"][order_id] = {
+                        "order_id": order_id,
+                        "order_db_id": order_db_id,
+                        "client_order_id": req.client_order_id,
+                        "symbol": raw_sym,
+                        "side": norm_side,
+                        "order_type": "LIMIT",
+                        "price": str(limit_price),
+                        "quantity": str(qty),
+                        "filled_qty": "0",
+                        "leverage": lev,
+                        "frozen_margin": str(frozen_margin),
+                        "frozen_fee": str(frozen_fee),
+                        "stop_loss": str(q_sl) if q_sl else "",
+                        "take_profit": str(q_tp) if q_tp else "",
+                        "strategy": req.strategy,
+                        "reason": req.reason,
+                        "meta": req.meta,
+                        "created_at_ms": int(time.time() * 1000),
+                    }
+                    await self._save_wallet(wallet)
                 return ExecutionResult(
                     ok=True,
                     order_id=order_id,
@@ -209,12 +296,27 @@ class PaperBroker:
                 )
 
         slipped = self._apply_slippage(mark_price, norm_side, is_open=True)
-        if order_type == "LIMIT" and req.price is not None and D(req.price) > ZERO:
-            limit_cap = D(req.price)
+        if order_type == "LIMIT" and q_price is not None and D(q_price) > ZERO:
+            limit_cap = D(q_price)
             fill_price = min(limit_cap, slipped) if norm_side == "LONG" else max(limit_cap, slipped)
         else:
             fill_price = slipped
-        return await self._execute_open_fill(req, raw_sym, norm_side, fill_price, qty)
+        adj_req = OrderRequest(
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            order_type=req.order_type,
+            quantity=qty,
+            price=q_price,
+            tp_price=q_tp,
+            sl_price=q_sl,
+            reduce_only=req.reduce_only,
+            leverage=req.leverage,
+            strategy=req.strategy,
+            reason=req.reason,
+            meta=req.meta,
+        )
+        return await self._execute_open_fill(adj_req, raw_sym, norm_side, fill_price, qty)
 
     async def _execute_open_fill(
         self,
@@ -223,118 +325,160 @@ class PaperBroker:
         norm_side: str,
         fill_price: Decimal,
         qty: Decimal,
+        *,
+        existing_order_db_id: int | None = None,
+        ignore_order_id: str | None = None,
     ) -> ExecutionResult:
-        wallet = await self._load_wallet()
-        positions: dict[str, Any] = wallet["positions"]
-        if raw_sym in positions:
-            return ExecutionResult(
-                ok=False,
-                order_id="",
+        async with self.repo.transaction():
+            wallet = await self._load_wallet()
+            if ignore_order_id:
+                wallet["open_orders"].pop(ignore_order_id, None)
+            positions: dict[str, Any] = wallet["positions"]
+            if raw_sym in positions:
+                if existing_order_db_id is not None:
+                    await self.repo.update_order_status(
+                        req.client_order_id,
+                        status=OrderState.FAILED.value,
+                        reason=f"{raw_sym} 当前已有持仓，限价单取消成交",
+                    )
+                    await self._save_wallet(wallet)
+                return ExecutionResult(
+                    ok=False,
+                    order_id="",
+                    client_order_id=req.client_order_id,
+                    status=OrderState.FAILED,
+                    symbol=raw_sym,
+                    side=f"OPEN_{norm_side}",
+                    message=f"{raw_sym} 当前已有持仓，禁止重复开仓或双向冲突",
+                )
+
+            lev = max(1, int(req.leverage or self.leverage))
+            notional = quantize_usdt(fill_price * qty)
+            if notional < Decimal(10):
+                return ExecutionResult(
+                    ok=False,
+                    order_id="",
+                    client_order_id=req.client_order_id,
+                    status=OrderState.FAILED,
+                    symbol=raw_sym,
+                    side=f"OPEN_{norm_side}",
+                    message=f"名义下单额 {notional:.2f} USDT 低于最小限制 10 USDT",
+                )
+
+            margin = quantize_usdt(notional / Decimal(lev))
+            fee = quantize_usdt(notional * self.fee_rate)
+            wallet_bal = D(wallet["wallet_balance"])
+            used_margin = sum((D(p["margin"]) for p in positions.values()), ZERO)
+            frozen_total = self._frozen_order_margin(wallet)
+            avail = wallet_bal - used_margin - frozen_total
+            if avail < margin + fee:
+                if existing_order_db_id is not None:
+                    await self.repo.update_order_status(
+                        req.client_order_id,
+                        status=OrderState.FAILED.value,
+                        reason=f"可用保证金不足（可用 {avail:.2f}，需 {margin + fee:.2f} USDT）",
+                    )
+                    await self._save_wallet(wallet)
+                return ExecutionResult(
+                    ok=False,
+                    order_id="",
+                    client_order_id=req.client_order_id,
+                    status=OrderState.FAILED,
+                    symbol=raw_sym,
+                    side=f"OPEN_{norm_side}",
+                    message=f"可用保证金不足（可用 {avail:.2f}，需 {margin + fee:.2f} USDT）",
+                )
+
+            now_ms = int(time.time() * 1000)
+            if existing_order_db_id is not None:
+                order_db_id = existing_order_db_id
+                order_id = f"PAPER-{order_db_id}"
+                await self.repo.update_order_status(
+                    req.client_order_id,
+                    status=OrderState.FILLED.value,
+                    exchange_order_id=order_id,
+                    price=fill_price,
+                    filled_qty=qty,
+                    reason="限价委托成交",
+                )
+            else:
+                order_db_id = await self.repo.create_order(
+                    client_order_id=req.client_order_id,
+                    exchange_order_id="PAPER",
+                    symbol=raw_sym,
+                    side=f"OPEN_{norm_side}",
+                    order_type=str(req.order_type or "MARKET").upper(),
+                    price=fill_price,
+                    quantity=qty,
+                    filled_qty=qty,
+                    status=OrderState.FILLED.value,
+                    strategy=req.strategy,
+                    reason=req.reason,
+                    mode="PAPER",
+                    ts_ms=now_ms,
+                )
+                order_id = f"PAPER-{order_db_id}"
+                await self.repo.update_order_status(
+                    req.client_order_id,
+                    status=OrderState.FILLED.value,
+                    exchange_order_id=order_id,
+                )
+
+            await self.repo.add_fill(
+                order_id=order_db_id,
                 client_order_id=req.client_order_id,
-                status=OrderState.FAILED,
                 symbol=raw_sym,
                 side=f"OPEN_{norm_side}",
-                message=f"{raw_sym} 当前已有持仓，禁止重复开仓或双向冲突",
+                price=fill_price,
+                quantity=qty,
+                quote_amount=notional,
+                fee=fee,
+                role="MAKER" if existing_order_db_id is not None else "TAKER",
+                strategy=req.strategy,
+                mode="PAPER",
+                ts_ms=now_ms,
             )
 
-        lev = max(1, int(req.leverage or self.leverage))
-        notional = quantize_usdt(fill_price * qty)
-        if notional < Decimal(10):
+            wallet["wallet_balance"] = str(quantize_usdt(wallet_bal - fee))
+            extra = req.meta or {}
+            sl_val = D(req.sl_price) if req.sl_price else ZERO
+            tp_val = D(req.tp_price) if req.tp_price else ZERO
+            positions[raw_sym] = {
+                "symbol": raw_sym,
+                "side": norm_side,
+                "strategy": req.strategy,
+                "entry_price": str(fill_price),
+                "qty": str(qty),
+                "notional": str(notional),
+                "margin": str(margin),
+                "leverage": lev,
+                "stop_loss": str(sl_val),
+                "init_stop_loss": str(sl_val),
+                "take_profit": str(tp_val),
+                "peak_price": str(fill_price),
+                "trough_price": str(fill_price),
+                "entry_fee_share": str(fee),
+                "opened_at_ms": now_ms,
+                "partial_closed": False,
+                "trailing_activated": False,
+                "trailing_activation": str(D(extra.get("trailing_activation"))),
+                "trailing_callback_pct": str(D(extra.get("trailing_callback_pct"))),
+                "peak_oi": str(D(extra.get("peak_oi"))),
+            }
+            await self._save_wallet(wallet)
             return ExecutionResult(
-                ok=False,
-                order_id="",
+                ok=True,
+                order_id=order_id,
                 client_order_id=req.client_order_id,
-                status=OrderState.FAILED,
+                status=OrderState.FILLED,
                 symbol=raw_sym,
                 side=f"OPEN_{norm_side}",
-                message=f"名义下单额 {notional:.2f} USDT 低于最小限制 10 USDT",
+                price=fill_price,
+                quantity=qty,
+                filled_qty=qty,
+                fee=fee,
+                message="模拟开仓成交",
             )
-
-        margin = quantize_usdt(notional / Decimal(lev))
-        fee = quantize_usdt(notional * self.fee_rate)
-        wallet_bal = D(wallet["wallet_balance"])
-        used_margin = sum((D(p["margin"]) for p in positions.values()), ZERO)
-        avail = wallet_bal - used_margin
-        if avail < margin + fee:
-            return ExecutionResult(
-                ok=False,
-                order_id="",
-                client_order_id=req.client_order_id,
-                status=OrderState.FAILED,
-                symbol=raw_sym,
-                side=f"OPEN_{norm_side}",
-                message=f"可用保证金不足（可用 {avail:.2f}，需 {margin + fee:.2f} USDT）",
-            )
-
-        now_ms = int(time.time() * 1000)
-        order_db_id = await self.repo.create_order(
-            client_order_id=req.client_order_id,
-            exchange_order_id="PAPER",
-            symbol=raw_sym,
-            side=f"OPEN_{norm_side}",
-            order_type=str(req.order_type or "MARKET").upper(),
-            price=fill_price,
-            quantity=qty,
-            filled_qty=qty,
-            status=OrderState.FILLED.value,
-            strategy=req.strategy,
-            reason=req.reason,
-            ts_ms=now_ms,
-        )
-        await self.repo.add_fill(
-            order_id=order_db_id,
-            client_order_id=req.client_order_id,
-            symbol=raw_sym,
-            side=f"OPEN_{norm_side}",
-            price=fill_price,
-            quantity=qty,
-            quote_amount=notional,
-            fee=fee,
-            role="TAKER",
-            strategy=req.strategy,
-            ts_ms=now_ms,
-        )
-
-        wallet["wallet_balance"] = str(quantize_usdt(wallet_bal - fee))
-        extra = req.meta or {}
-        sl_val = D(req.sl_price) if req.sl_price else ZERO
-        tp_val = D(req.tp_price) if req.tp_price else ZERO
-        positions[raw_sym] = {
-            "symbol": raw_sym,
-            "side": norm_side,
-            "strategy": req.strategy,
-            "entry_price": str(fill_price),
-            "qty": str(qty),
-            "notional": str(notional),
-            "margin": str(margin),
-            "leverage": lev,
-            "stop_loss": str(sl_val),
-            "init_stop_loss": str(sl_val),
-            "take_profit": str(tp_val),
-            "peak_price": str(fill_price),
-            "trough_price": str(fill_price),
-            "entry_fee_share": str(fee),
-            "opened_at_ms": now_ms,
-            "partial_closed": False,
-            "trailing_activated": False,
-            "trailing_activation": str(D(extra.get("trailing_activation"))),
-            "trailing_callback_pct": str(D(extra.get("trailing_callback_pct"))),
-            "peak_oi": str(D(extra.get("peak_oi"))),
-        }
-        await self._save_wallet(wallet)
-        return ExecutionResult(
-            ok=True,
-            order_id=f"PAPER-{order_db_id}",
-            client_order_id=req.client_order_id,
-            status=OrderState.FILLED,
-            symbol=raw_sym,
-            side=f"OPEN_{norm_side}",
-            price=fill_price,
-            quantity=qty,
-            filled_qty=qty,
-            fee=fee,
-            message="模拟开仓成交",
-        )
 
     async def cancel_order(self, symbol: str, order_id: str) -> bool:
         _ = symbol
@@ -386,13 +530,13 @@ class PaperBroker:
             )
             if not triggered:
                 continue
-            wallet = await self._load_wallet()
-            wallet["open_orders"].pop(oid, None)
-            await self._save_wallet(wallet)
             raw_cid = str(od["client_order_id"])
-            fill_cid = f"f_{raw_cid}"[:36] if len(raw_cid) >= 36 else f"{raw_cid}f"
+            db_id = od.get("order_db_id")
+            if db_id is None:
+                existing_od = await self.repo.get_order_by_client_id(raw_cid)
+                db_id = int(existing_od["id"]) if existing_od else 0
             req = OrderRequest(
-                client_order_id=fill_cid,
+                client_order_id=raw_cid,
                 symbol=sym,
                 side=side,
                 order_type="LIMIT",
@@ -405,13 +549,14 @@ class PaperBroker:
                 reason=str(od.get("reason") or "限价委托成交"),
                 meta=od.get("meta") if isinstance(od.get("meta"), dict) else {},
             )
-            res = await self._execute_open_fill(req, sym, side, limit_price, D(od["quantity"]))
-            await self.repo.update_order_status(
-                str(od["client_order_id"]),
-                status=OrderState.FILLED.value if res.ok else OrderState.FAILED.value,
-                filled_qty=res.filled_qty,
-                price=limit_price,
-                reason=res.message,
+            res = await self._execute_open_fill(
+                req,
+                sym,
+                side,
+                limit_price,
+                D(od["quantity"]),
+                existing_order_db_id=int(db_id) if db_id else None,
+                ignore_order_id=oid,
             )
             results.append(res)
         return results
@@ -423,129 +568,166 @@ class PaperBroker:
         reason: str = "平仓",
         close_ratio: Decimal = ONE,
         side: str | None = None,
+        client_order_id: str | None = None,
     ) -> ExecutionResult:
+        if client_order_id:
+            existing = await self.repo.get_order_by_client_id(client_order_id)
+            if existing is not None:
+                st = OrderState(str(existing["status"]))
+                return ExecutionResult(
+                    ok=st not in (OrderState.FAILED, OrderState.CANCELED),
+                    order_id=str(existing["exchange_order_id"] or existing["id"]),
+                    client_order_id=client_order_id,
+                    status=st,
+                    symbol=str(existing["symbol"]),
+                    side=str(existing["side"]),
+                    price=D(existing["price"]),
+                    quantity=D(existing["quantity"]),
+                    filled_qty=D(existing["filled_qty"]),
+                    message="幂等命中已存在平仓订单",
+                )
+
         raw_sym = to_binance_symbol(symbol)
-        wallet = await self._load_wallet()
-        pos = wallet["positions"].get(raw_sym)
-        if not pos:
-            return ExecutionResult(
-                ok=False,
-                order_id="",
-                client_order_id="",
-                status=OrderState.FAILED,
-                symbol=raw_sym,
-                side=side or "",
-                message=f"{raw_sym} 当前无持仓可平",
+        async with self.repo.transaction():
+            wallet = await self._load_wallet()
+            pos = wallet["positions"].get(raw_sym)
+            if not pos:
+                return ExecutionResult(
+                    ok=False,
+                    order_id="",
+                    client_order_id=client_order_id or "",
+                    status=OrderState.FAILED,
+                    symbol=raw_sym,
+                    side=side or "",
+                    message=f"{raw_sym} 当前无持仓可平",
+                )
+            if mark_price <= ZERO:
+                return ExecutionResult(
+                    ok=False,
+                    order_id="",
+                    client_order_id=client_order_id or "",
+                    status=OrderState.FAILED,
+                    symbol=raw_sym,
+                    side=str(pos["side"]),
+                    message="平仓价格无效",
+                )
+
+            pos_side = str(pos["side"]).upper()
+            if side and str(side).upper() in ("LONG", "SHORT") and str(side).upper() != pos_side:
+                return ExecutionResult(
+                    ok=False,
+                    order_id="",
+                    client_order_id=client_order_id or "",
+                    status=OrderState.FAILED,
+                    symbol=raw_sym,
+                    side=pos_side,
+                    message=f"持仓方向不匹配: 当前为 {pos_side}，请求平 {side}",
+                )
+
+            ratio = max(Decimal("0.05"), min(ONE, D(close_ratio, "1")))
+            entry = D(pos["entry_price"])
+            full_qty = D(pos["qty"])
+            close_qty = full_qty if ratio >= Decimal("0.999") else (full_qty * ratio)
+            actual_ratio = close_qty / full_qty if full_qty > ZERO else ONE
+
+            fill_price = self._apply_slippage(mark_price, pos_side, is_open=False)
+            gross_notional = quantize_usdt(close_qty * fill_price)
+            fee = quantize_usdt(gross_notional * self.fee_rate)
+            gross_pnl = quantize_usdt(
+                (fill_price - entry) * close_qty if pos_side == "LONG" else (entry - fill_price) * close_qty
             )
-        if mark_price <= ZERO:
-            return ExecutionResult(
-                ok=False,
-                order_id="",
-                client_order_id="",
-                status=OrderState.FAILED,
+            entry_fee_part = quantize_usdt(D(pos.get("entry_fee_share")) * actual_ratio)
+            fee_total = quantize_usdt(fee + entry_fee_part)
+            net_pnl = quantize_usdt(gross_pnl - fee_total)
+            margin_part = quantize_usdt(D(pos.get("margin")) * actual_ratio)
+            return_pct = (net_pnl / margin_part * Decimal(100)) if margin_part > ZERO else ZERO
+
+            wallet_bal = D(wallet["wallet_balance"])
+            wallet["wallet_balance"] = str(quantize_usdt(wallet_bal + gross_pnl - fee))
+
+            strategy = str(pos.get("strategy") or "")
+            open_ts_ms = int(pos.get("opened_at_ms") or int(time.time() * 1000))
+            now_ms = int(time.time() * 1000)
+
+            if ratio >= Decimal("0.999"):
+                wallet["positions"].pop(raw_sym, None)
+                side_label = f"CLOSE_{pos_side}"
+            else:
+                remain_ratio = ONE - actual_ratio
+                pos["qty"] = str(full_qty - close_qty)
+                pos["margin"] = str(quantize_usdt(D(pos["margin"]) * remain_ratio))
+                pos["notional"] = str(quantize_usdt(D(pos["notional"]) * remain_ratio))
+                pos["entry_fee_share"] = str(quantize_usdt(D(pos["entry_fee_share"]) - entry_fee_part))
+                pos["partial_closed"] = True
+                wallet["positions"][raw_sym] = pos
+                side_label = f"PARTIAL_{pos_side}"
+
+            await self._save_wallet(wallet)
+            cid = client_order_id or gen_client_order_id(strategy or "cls", "cls")
+            order_db_id = await self.repo.create_order(
+                client_order_id=cid,
+                exchange_order_id="PAPER",
                 symbol=raw_sym,
-                side=str(pos["side"]),
-                message="平仓价格无效",
+                side=side_label,
+                order_type="MARKET",
+                price=fill_price,
+                quantity=close_qty,
+                filled_qty=close_qty,
+                status=OrderState.FILLED.value,
+                reduce_only=True,
+                strategy=strategy,
+                reason=reason,
+                mode="PAPER",
+                ts_ms=now_ms,
             )
-
-        ratio = max(Decimal("0.05"), min(ONE, D(close_ratio, "1")))
-        pos_side = str(pos["side"]).upper()
-        entry = D(pos["entry_price"])
-        full_qty = D(pos["qty"])
-        close_qty = full_qty if ratio >= Decimal("0.999") else (full_qty * ratio)
-        actual_ratio = close_qty / full_qty if full_qty > ZERO else ONE
-
-        fill_price = self._apply_slippage(mark_price, pos_side, is_open=False)
-        gross_notional = quantize_usdt(close_qty * fill_price)
-        fee = quantize_usdt(gross_notional * self.fee_rate)
-        gross_pnl = quantize_usdt(
-            (fill_price - entry) * close_qty if pos_side == "LONG" else (entry - fill_price) * close_qty
-        )
-        entry_fee_part = quantize_usdt(D(pos.get("entry_fee_share")) * actual_ratio)
-        fee_total = quantize_usdt(fee + entry_fee_part)
-        net_pnl = quantize_usdt(gross_pnl - fee_total)
-        margin_part = quantize_usdt(D(pos.get("margin")) * actual_ratio)
-        return_pct = (net_pnl / margin_part * Decimal(100)) if margin_part > ZERO else ZERO
-
-        wallet_bal = D(wallet["wallet_balance"])
-        wallet["wallet_balance"] = str(quantize_usdt(wallet_bal + gross_pnl - fee))
-
-        strategy = str(pos.get("strategy") or "")
-        open_ts_ms = int(pos.get("opened_at_ms") or int(time.time() * 1000))
-        now_ms = int(time.time() * 1000)
-
-        if ratio >= Decimal("0.999"):
-            wallet["positions"].pop(raw_sym, None)
-            side_label = f"CLOSE_{pos_side}"
-        else:
-            remain_ratio = ONE - actual_ratio
-            pos["qty"] = str(full_qty - close_qty)
-            pos["margin"] = str(quantize_usdt(D(pos["margin"]) * remain_ratio))
-            pos["notional"] = str(quantize_usdt(D(pos["notional"]) * remain_ratio))
-            pos["entry_fee_share"] = str(quantize_usdt(D(pos["entry_fee_share"]) - entry_fee_part))
-            pos["partial_closed"] = True
-            wallet["positions"][raw_sym] = pos
-            side_label = f"PARTIAL_{pos_side}"
-
-        await self._save_wallet(wallet)
-        cid = gen_client_order_id(strategy or "cls", "cls")
-        order_db_id = await self.repo.create_order(
-            client_order_id=cid,
-            exchange_order_id="PAPER",
-            symbol=raw_sym,
-            side=side_label,
-            order_type="MARKET",
-            price=fill_price,
-            quantity=close_qty,
-            filled_qty=close_qty,
-            status=OrderState.FILLED.value,
-            reduce_only=True,
-            strategy=strategy,
-            reason=reason,
-            ts_ms=now_ms,
-        )
-        await self.repo.add_fill(
-            order_id=order_db_id,
-            client_order_id=cid,
-            symbol=raw_sym,
-            side=side_label,
-            price=fill_price,
-            quantity=close_qty,
-            quote_amount=gross_notional,
-            fee=fee,
-            role="TAKER",
-            strategy=strategy,
-            ts_ms=now_ms,
-        )
-        await self.repo.add_closed_pnl(
-            symbol=raw_sym,
-            side=pos_side,
-            strategy=strategy,
-            open_ts_ms=open_ts_ms,
-            close_ts_ms=now_ms,
-            entry_price=entry,
-            exit_price=fill_price,
-            quantity=close_qty,
-            gross_pnl=gross_pnl,
-            fee_total=fee_total,
-            net_pnl=net_pnl,
-            return_pct=return_pct,
-            close_reason=reason,
-        )
-        return ExecutionResult(
-            ok=True,
-            order_id=f"PAPER-{order_db_id}",
-            client_order_id=cid,
-            status=OrderState.FILLED,
-            symbol=raw_sym,
-            side=side_label,
-            price=fill_price,
-            quantity=close_qty,
-            filled_qty=close_qty,
-            fee=fee,
-            pnl=net_pnl,
-            message=reason,
-        )
+            order_id = f"PAPER-{order_db_id}"
+            await self.repo.update_order_status(
+                cid, status=OrderState.FILLED.value, exchange_order_id=order_id
+            )
+            await self.repo.add_fill(
+                order_id=order_db_id,
+                client_order_id=cid,
+                symbol=raw_sym,
+                side=side_label,
+                price=fill_price,
+                quantity=close_qty,
+                quote_amount=gross_notional,
+                fee=fee,
+                role="TAKER",
+                strategy=strategy,
+                mode="PAPER",
+                ts_ms=now_ms,
+            )
+            await self.repo.add_closed_pnl(
+                symbol=raw_sym,
+                side=pos_side,
+                strategy=strategy,
+                open_ts_ms=open_ts_ms,
+                close_ts_ms=now_ms,
+                entry_price=entry,
+                exit_price=fill_price,
+                quantity=close_qty,
+                gross_pnl=gross_pnl,
+                fee_total=fee_total,
+                net_pnl=net_pnl,
+                return_pct=return_pct,
+                close_reason=reason,
+                mode="PAPER",
+            )
+            return ExecutionResult(
+                ok=True,
+                order_id=order_id,
+                client_order_id=cid,
+                status=OrderState.FILLED,
+                symbol=raw_sym,
+                side=side_label,
+                price=fill_price,
+                quantity=close_qty,
+                filled_qty=close_qty,
+                fee=fee,
+                pnl=net_pnl,
+                message=reason,
+            )
 
     async def close_all_positions(
         self, price_map: dict[str, Decimal], reason: str = "一键全平"
@@ -575,42 +757,53 @@ class PaperBroker:
     ) -> Decimal:
         """为模拟盘持仓结算一次资金费率并记录到 funding_fees 表。"""
         raw_sym = to_binance_symbol(symbol)
-        wallet = await self._load_wallet()
-        pos = wallet["positions"].get(raw_sym)
-        if not pos:
-            return ZERO
-        qty = D(pos["qty"])
-        side = str(pos["side"]).upper()
-        notional = quantize_usdt(qty * mark_price)
-        raw_fee = quantize_usdt(notional * funding_rate)
-        delta = -raw_fee if side == "LONG" else raw_fee
-        wallet["wallet_balance"] = str(quantize_usdt(D(wallet["wallet_balance"]) + delta))
-        await self._save_wallet(wallet)
-        await self.repo.add_funding_fee(
-            symbol=raw_sym,
-            side=side,
-            notional=notional,
-            funding_rate=funding_rate,
-            amount=delta,
-            ts_ms=ts_ms,
-        )
-        return delta
+        async with self.repo.transaction():
+            wallet = await self._load_wallet()
+            pos = wallet["positions"].get(raw_sym)
+            if not pos:
+                return ZERO
+            qty = D(pos["qty"])
+            side = str(pos["side"]).upper()
+            notional = quantize_usdt(qty * mark_price)
+            raw_fee = quantize_usdt(notional * funding_rate)
+            delta = -raw_fee if side == "LONG" else raw_fee
+            wallet["wallet_balance"] = str(quantize_usdt(D(wallet["wallet_balance"]) + delta))
+            await self._save_wallet(wallet)
+            await self.repo.add_funding_fee(
+                symbol=raw_sym,
+                side=side,
+                notional=notional,
+                funding_rate=funding_rate,
+                amount=delta,
+                mode="PAPER",
+                ts_ms=ts_ms,
+            )
+            return delta
 
     async def set_protection_orders(
         self,
         symbol: str,
         side: str,
         quantity: Decimal,
-        stop_loss: Decimal,
+        stop_loss: Decimal | None,
         take_profit: Decimal | None = None,
         old_stop_order_id: str | None = None,
+        old_tp_order_id: str | None = None,
     ) -> ProtectionResult:
-        _ = (side, quantity, old_stop_order_id)
-        updates: dict[str, Any] = {"stop_loss": str(stop_loss)}
+        _ = (side, quantity, old_stop_order_id, old_tp_order_id)
+        updates: dict[str, Any] = {}
+        if stop_loss is not None:
+            updates["stop_loss"] = str(stop_loss)
         if take_profit is not None:
             updates["take_profit"] = str(take_profit)
-        await self.update_position_fields(symbol, updates)
-        return ProtectionResult(ok=True, stop_order_id="PAPER-SL", stop_price=stop_loss)
+        if updates:
+            await self.update_position_fields(symbol, updates)
+        return ProtectionResult(
+            ok=True,
+            stop_order_id="PAPER-SL" if stop_loss and D(stop_loss) > ZERO else "",
+            take_profit_order_id="PAPER-TP" if take_profit and D(take_profit) > ZERO else "",
+            stop_price=stop_loss,
+        )
 
     async def fetch_account_snapshot(
         self, price_map: dict[str, Decimal], *, force: bool = False
@@ -664,7 +857,9 @@ class PaperBroker:
                 "entry_price": float(entry),
                 "qty": float(qty),
                 "margin": float(margin),
+                "liquidation_price": float(liq_price),
                 "stop_loss": float(sl_val),
+                "take_profit": float(tp_val),
                 "init_stop_loss": float(D(pos.get("init_stop_loss") or sl_val)),
                 "peak_price": float(D(pos.get("peak_price") or entry)),
                 "trough_price": float(D(pos.get("trough_price") or entry)),
@@ -694,12 +889,13 @@ class PaperBroker:
                 }
             )
 
+        frozen_margin = self._frozen_order_margin(wallet)
         total_equity = quantize_usdt(wallet_bal + total_upnl)
-        available = max(ZERO, quantize_usdt(wallet_bal - used_margin))
+        available = max(ZERO, quantize_usdt(wallet_bal - used_margin - frozen_margin))
         return {
             "wallet_balance": wallet_bal,
             "available_balance": available,
-            "used_margin": used_margin,
+            "used_margin": quantize_usdt(used_margin + frozen_margin),
             "unrealized_pnl": total_upnl,
             "total_equity": total_equity,
             "positions": positions_out,
@@ -709,13 +905,14 @@ class PaperBroker:
 
     async def reset(self, initial_usdt: float) -> None:
         self.initial_usdt = D(initial_usdt, "500")
-        await self.repo.reset_paper_ledger(self.initial_usdt)
-        wallet = {
-            "wallet_balance": str(quantize_usdt(self.initial_usdt)),
-            "positions": {},
-            "open_orders": {},
-        }
-        await self._save_wallet(wallet)
+        async with self.repo.transaction():
+            await self.repo.reset_paper_ledger(self.initial_usdt)
+            wallet = {
+                "wallet_balance": str(quantize_usdt(self.initial_usdt)),
+                "positions": {},
+                "open_orders": {},
+            }
+            await self._save_wallet(wallet)
 
     async def close(self) -> None:
         self._logger.debug("paper_broker_closed")

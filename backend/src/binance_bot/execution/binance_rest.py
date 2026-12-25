@@ -231,7 +231,7 @@ class BinanceRestClient:
             last_ts = int(batch[-1]["ts"])
             if last_ts <= cursor or len(batch) < batch_limit:
                 break
-            cursor = last_ts + step_ms
+            cursor = (last_ts + 1) if timeframe == "1M" else (last_ts + step_ms)
             await asyncio.sleep(0.03)
         return [result_map[k] for k in sorted(result_map)]
 
