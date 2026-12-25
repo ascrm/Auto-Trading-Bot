@@ -127,9 +127,13 @@ class BinanceRestClient:
             sym = str(item.get("symbol") or "").upper()
             if not sym:
                 continue
+            contract_type = str(item.get("contractType") or "").upper()
             if (
                 str(item.get("status") or "").upper() == "TRADING"
-                and str(item.get("contractType") or "").upper() == "PERPETUAL"
+                and (
+                    contract_type in ("PERPETUAL", "TRADIFI_PERPETUAL", "PRE_IPO")
+                    or contract_type.endswith("_PERPETUAL")
+                )
                 and str(item.get("quoteAsset") or "").upper() == "USDT"
             ):
                 futures_meta[sym] = {

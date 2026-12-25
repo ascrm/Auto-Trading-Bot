@@ -296,7 +296,7 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
     return [
         {
             "id": "s1_donchian",
-            "name": "策略一 · 唐奇安通道突破 (1h)",
+            "name": "顺势突破追踪",
             "timeframe": "1h",
             "markets": ["futures", "spot"],
             "summary": "顺大势、做突破：在 EMA200 同侧放量突破前 20 根高低点（DC20）且 ADX14>20 时入场，用 DC10+ATR 动态追踪止盈。",
@@ -315,14 +315,14 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
         },
         {
             "id": "s2_oi_funding",
-            "name": "策略二 · OI+资金费率异动 (15m)",
+            "name": "主力资金异动",
             "timeframe": "15m",
             "markets": ["futures"],
             "summary": "盯合约资金异动：2A 捕捉 OI 激增+买盘占优的轧空做多，2B 捕捉暴涨>=25% 后滞涨撤退确认做空。",
             "paramsSchema": [
                 {"key": "days", "label": "回测天数", "type": "select", "options": [3, 7, 14, 28], "default": 7},
-                {"key": "enable2a", "label": "2A 轧空做多", "type": "boolean", "default": True},
-                {"key": "enable2b", "label": "2B 撤退做空", "type": "boolean", "default": True},
+                {"key": "enable2a", "label": "主力轧空（做多）", "type": "boolean", "default": True},
+                {"key": "enable2b", "label": "高位撤退（做空）", "type": "boolean", "default": True},
             ],
             "terms": [
                 {"term": "OI", "desc": "未平仓合约量，飙升代表新资金押注进场，回落代表主力撤退"},

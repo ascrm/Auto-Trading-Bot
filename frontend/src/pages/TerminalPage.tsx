@@ -31,6 +31,7 @@ import {
   placeOrder,
   updatePositionProtection,
 } from "@/api/endpoints";
+import { getBacktestStrategyName } from "@/components/backtest/strategyMeta";
 import {
   KLineChart,
   type ChartPriceLine,
@@ -904,22 +905,30 @@ function StrategyControlPane({ isLocked }: { isLocked: boolean }) {
       <div className="divide-y divide-line-subtle rounded-md border border-line bg-canvas/40">
         {strategies.map((st) => {
           const disableEnable = !st.enabled && isLocked;
+          const displayName = getBacktestStrategyName(st.id, st.name);
           return (
             <div
               key={st.id}
               className="flex items-center justify-between gap-2 px-2.5 py-2.5"
             >
-              <span className="truncate text-xs font-medium text-ink">{st.name}</span>
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <span className="truncate text-xs font-medium text-ink" title={displayName}>
+                  {displayName}
+                </span>
+                {st.detail ? (
+                  <span className="truncate text-[11px] text-muted">{st.detail}</span>
+                ) : null}
+              </div>
               <Switch
                 checked={st.enabled}
                 disabled={disableEnable}
-                aria-label={`切换 ${st.name}`}
+                aria-label={`切换 ${displayName}`}
                 onCheckedChange={(checked) => {
                   void controlStrategy({
                     action: checked ? "START" : "PAUSE",
                     strategyId: st.id,
                   })
-                    .then(() => toast.info(`${st.name} 已${checked ? "开启" : "暂停"}`))
+                    .then(() => toast.info(`${displayName} 已${checked ? "开启" : "暂停"}`))
                     .catch((e: unknown) =>
                       toast.error(e instanceof Error ? e.message : "切换失败")
                     );

@@ -54,7 +54,7 @@ export function resolveS2SubFlags(
   }
 }
 
-export function getBacktestStrategyName(id: string): string {
+export function getBacktestStrategyName(id: string, fallback?: string): string {
   switch (id) {
     case "s1_donchian":
       return BACKTEST_STRATEGY_META.s1_donchian.name;
@@ -66,6 +66,6 @@ export function getBacktestStrategyName(id: string): string {
     case "s2b_exhaustion_short":
       return "主力资金异动 · 撤退做空";
     default:
-      return id || "未知策略";
+      return fallback || id || "未知策略";
   }
 }

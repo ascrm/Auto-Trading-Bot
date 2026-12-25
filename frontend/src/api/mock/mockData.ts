@@ -383,26 +383,26 @@ export function createMockSnapshot(): TradingSnapshot {
     strategies: [
       {
         id: "s1_donchian",
-        name: "策略一 · 唐奇安通道突破 (1h)",
+        name: "顺势突破追踪",
         enabled: true,
         running: true,
-        detail: "候选池 15 币",
+        detail: "1h · 候选池 15 币",
         lastScanTs: now - 420_000,
       },
       {
         id: "s2a_squeeze_long",
-        name: "策略二 2A · 轧空加速做多 (15m)",
+        name: "主力资金异动 · 轧空做多",
         enabled: true,
         running: true,
-        detail: "异动池 30 币",
+        detail: "15m · 异动池 30 币",
         lastScanTs: now - 180_000,
       },
       {
         id: "s2b_exhaustion_short",
-        name: "策略二 2B · 滞涨撤退做空 (15m)",
+        name: "主力资金异动 · 撤退做空",
         enabled: true,
         running: true,
-        detail: "异动池 30 币",
+        detail: "15m · 异动池 30 币",
         lastScanTs: now - 180_000,
       },
     ],
@@ -426,7 +426,7 @@ export function createMockSnapshot(): TradingSnapshot {
 export const MOCK_STRATEGIES: BacktestStrategyMeta[] = [
   {
     id: "s1_donchian",
-    name: "策略一 · 唐奇安通道突破 (1h)",
+    name: "顺势突破追踪",
     timeframe: "1h",
     markets: ["futures", "spot"],
     summary: "顺大势、做突破：在 EMA200 同侧放量突破前 20 根高低点（DC20）且 ADX14>20 时入场，用 DC10+ATR 动态追踪止盈。",
@@ -446,14 +446,14 @@ export const MOCK_STRATEGIES: BacktestStrategyMeta[] = [
   },
   {
     id: "s2_oi_funding",
-    name: "策略二 · OI+资金费率异动 (15m)",
+    name: "主力资金异动",
     timeframe: "15m",
     markets: ["futures"],
     summary: "盯合约主力资金异动：2A 抓 OI 激增+买盘占优的轧空做多，2B 抓暴涨 ≥25% 后滞涨撤退确认做空。",
     paramsSchema: [
       { key: "days", label: "回测天数", type: "select", options: [3, 7, 14, 28], default: 7 },
-      { key: "enable2a", label: "2A 轧空做多", type: "boolean", default: true },
-      { key: "enable2b", label: "2B 撤退做空", type: "boolean", default: true },
+      { key: "enable2a", label: "主力轧空（做多）", type: "boolean", default: true },
+      { key: "enable2b", label: "高位撤退（做空）", type: "boolean", default: true },
     ],
     terms: [
       { term: "OI（未平仓合约量）", desc: "市场上压在合约里没平仓的总资金，飙升说明新资金涌入" },
