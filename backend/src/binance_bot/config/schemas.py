@@ -267,6 +267,78 @@ class BacktestStrategyMeta(CamelModel):
     terms: list[dict[str, str]]
 
 
+class S1BacktestParams(CamelModel):
+    emaPeriod: int = Field(default=200, ge=20, le=500)
+    dcEntryPeriod: int = Field(default=20, ge=5, le=200)
+    dcExitPeriod: int = Field(default=10, ge=2, le=100)
+    atrPeriod: int = Field(default=14, ge=5, le=100)
+    adxPeriod: int = Field(default=14, ge=5, le=100)
+    adxThreshold: float = Field(default=20.0, ge=0.0, le=60.0)
+    volMaPeriod: int = Field(default=20, ge=5, le=200)
+    volMultiplier: float = Field(default=1.2, ge=0.0, le=10.0)
+    maxStretchAtr: float = Field(default=8.0, ge=0.0, le=30.0)
+    initSlAtrMult: float = Field(default=2.0, ge=0.5, le=10.0)
+    minSlPct: float = Field(default=1.5, ge=0.1, le=10.0)
+    maxSlPct: float = Field(default=5.0, ge=0.5, le=20.0)
+    breakevenR: float = Field(default=1.5, ge=0.0, le=10.0)
+    trailingAtrMult: float = Field(default=2.5, ge=0.5, le=10.0)
+    cooldownHours: float = Field(default=4.0, ge=0.0, le=72.0)
+
+    @model_validator(mode="after")
+    def _validate_sl_bounds(self) -> S1BacktestParams:
+        if self.minSlPct >= self.maxSlPct:
+            raise ValueError("最小止损(%) 必须小于 最大止损(%)")
+        return self
+
+
+class S2BacktestParams(CamelModel):
+    atrPeriod: int = Field(default=14, ge=5, le=100)
+    minQuoteVolume24h: float = Field(default=30_000_000.0, ge=0.0, le=10_000_000_000.0)
+    s2aOi15mMinPct: float = Field(default=5.0, ge=0.0, le=100.0)
+    s2aOi1hMinPct: float = Field(default=10.0, ge=0.0, le=200.0)
+    s2aGainMinPct: float = Field(default=1.5, ge=0.0, le=50.0)
+    s2aGainMaxPct: float = Field(default=5.0, ge=0.5, le=100.0)
+    s2aBreakoutLookback: int = Field(default=12, ge=2, le=96)
+    s2aTakerRatioMin: float = Field(default=1.30, ge=0.1, le=10.0)
+    s2aFundingMaxPct: float = Field(default=0.01, ge=-1.0, le=2.0)
+    s2aSlAtrMult: float = Field(default=1.5, ge=0.5, le=10.0)
+    s2aMinSlPct: float = Field(default=1.2, ge=0.1, le=10.0)
+    s2aMaxSlPct: float = Field(default=3.5, ge=0.5, le=20.0)
+    s2aTrailingActPct: float = Field(default=3.0, ge=0.0, le=50.0)
+    s2aTrailingCallbackPct: float = Field(default=1.8, ge=0.1, le=20.0)
+    s2aOiExitDropPct: float = Field(default=4.0, ge=0.0, le=50.0)
+    s2aOiExitMinProfitPct: float = Field(default=1.0, ge=0.0, le=50.0)
+    s2aMaxHoldHours: float = Field(default=4.0, ge=0.0, le=168.0)
+    s2aTimeStopMinProfitPct: float = Field(default=0.5, ge=-10.0, le=20.0)
+    s2bChange24hMinPct: float = Field(default=25.0, ge=0.0, le=300.0)
+    s2bStallBars: int = Field(default=2, ge=1, le=24)
+    s2bBreakLowLookback: int = Field(default=4, ge=1, le=48)
+    s2bDropMinPct: float = Field(default=3.0, ge=0.0, le=50.0)
+    s2bDropMaxPct: float = Field(default=8.0, ge=0.5, le=80.0)
+    s2bOiDropMinPct: float = Field(default=3.0, ge=0.0, le=50.0)
+    s2bTakerRatioMax: float = Field(default=0.80, ge=0.05, le=5.0)
+    s2bFundingMinPct: float = Field(default=-0.10, ge=-5.0, le=1.0)
+    s2bSlAtrMult: float = Field(default=2.0, ge=0.5, le=10.0)
+    s2bMaxSlPct: float = Field(default=4.0, ge=0.5, le=20.0)
+    s2bPartialR: float = Field(default=2.0, ge=0.5, le=10.0)
+    s2bPartialRatioPct: float = Field(default=50.0, ge=10.0, le=90.0)
+    s2bTrailingActPct: float = Field(default=6.0, ge=0.0, le=50.0)
+    s2bTrailingCallbackPct: float = Field(default=2.5, ge=0.1, le=20.0)
+    s2bMaxHoldHours: float = Field(default=12.0, ge=0.0, le=168.0)
+    s2bTimeStopMinProfitPct: float = Field(default=1.0, ge=-10.0, le=20.0)
+    s2bCooldownHours: float = Field(default=12.0, ge=0.0, le=168.0)
+
+    @model_validator(mode="after")
+    def _validate_ranges(self) -> S2BacktestParams:
+        if self.s2aGainMinPct >= self.s2aGainMaxPct:
+            raise ValueError("2A 15m 最小涨幅(%) 必须小于 最大涨幅(%)")
+        if self.s2aMinSlPct >= self.s2aMaxSlPct:
+            raise ValueError("2A 最小止损(%) 必须小于 最大止损(%)")
+        if self.s2bDropMinPct >= self.s2bDropMaxPct:
+            raise ValueError("2B 最小回落(%) 必须小于 最大回落(%)")
+        return self
+
+
 class BacktestRunRequest(CamelModel):
     strategy: str = "s1_donchian"
     symbol: str = "ETHUSDT"
@@ -279,9 +351,18 @@ class BacktestRunRequest(CamelModel):
     initialUsdt: float = Field(default=500.0, ge=10.0)
     feeRate: float | None = Field(default=None, ge=0.0, le=0.02)
     slippageRate: float | None = Field(default=None, ge=0.0, le=0.02)
+    leverage: int | None = Field(default=None, ge=1, le=10)
+    riskPerTradePct: float | None = Field(default=None, ge=0.2, le=10.0)
+    maxNotionalEquityRatio: float | None = Field(default=None, ge=0.1, le=3.0)
+    enableDrawdownGuard: bool = True
+    dailyMaxLossPct: float | None = Field(default=None, ge=1.0, le=30.0)
+    maxDrawdownPct: float | None = Field(default=None, ge=5.0, le=60.0)
+    shortFundingBlockPct: float = Field(default=-0.20, ge=-5.0, le=0.0)
     enableShort: bool = True
     enable2a: bool = True
     enable2b: bool = True
+    s1Params: S1BacktestParams | None = None
+    s2Params: S2BacktestParams | None = None
     asyncMode: bool = False
 
 

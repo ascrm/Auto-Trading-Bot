@@ -25,6 +25,62 @@ export interface BacktestStrategyMeta {
   terms: BacktestStrategyTerm[];
 }
 
+export interface S1BacktestParams {
+  emaPeriod: number;
+  dcEntryPeriod: number;
+  dcExitPeriod: number;
+  atrPeriod: number;
+  adxPeriod: number;
+  adxThreshold: number;
+  volMaPeriod: number;
+  volMultiplier: number;
+  maxStretchAtr: number;
+  initSlAtrMult: number;
+  minSlPct: number;
+  maxSlPct: number;
+  breakevenR: number;
+  trailingAtrMult: number;
+  cooldownHours: number;
+}
+
+export interface S2BacktestParams {
+  atrPeriod: number;
+  minQuoteVolume24h: number;
+  s2aOi15mMinPct: number;
+  s2aOi1hMinPct: number;
+  s2aGainMinPct: number;
+  s2aGainMaxPct: number;
+  s2aBreakoutLookback: number;
+  s2aTakerRatioMin: number;
+  s2aFundingMaxPct: number;
+  s2aSlAtrMult: number;
+  s2aMinSlPct: number;
+  s2aMaxSlPct: number;
+  s2aTrailingActPct: number;
+  s2aTrailingCallbackPct: number;
+  s2aOiExitDropPct: number;
+  s2aOiExitMinProfitPct: number;
+  s2aMaxHoldHours: number;
+  s2aTimeStopMinProfitPct: number;
+  s2bChange24hMinPct: number;
+  s2bStallBars: number;
+  s2bBreakLowLookback: number;
+  s2bDropMinPct: number;
+  s2bDropMaxPct: number;
+  s2bOiDropMinPct: number;
+  s2bTakerRatioMax: number;
+  s2bFundingMinPct: number;
+  s2bSlAtrMult: number;
+  s2bMaxSlPct: number;
+  s2bPartialR: number;
+  s2bPartialRatioPct: number;
+  s2bTrailingActPct: number;
+  s2bTrailingCallbackPct: number;
+  s2bMaxHoldHours: number;
+  s2bTimeStopMinProfitPct: number;
+  s2bCooldownHours: number;
+}
+
 export interface BacktestConfig {
   strategy: string;
   symbol: string;
@@ -35,9 +91,18 @@ export interface BacktestConfig {
   initialUsdt: number;
   feeRate?: number;
   slippageRate?: number;
+  leverage?: number;
+  riskPerTradePct?: number;
+  maxNotionalEquityRatio?: number;
+  enableDrawdownGuard?: boolean;
+  dailyMaxLossPct?: number;
+  maxDrawdownPct?: number;
+  shortFundingBlockPct?: number;
   enableShort: boolean;
   enable2a: boolean;
   enable2b: boolean;
+  s1Params?: Partial<S1BacktestParams>;
+  s2Params?: Partial<S2BacktestParams>;
   startTs?: number;
   endTs?: number;
 }

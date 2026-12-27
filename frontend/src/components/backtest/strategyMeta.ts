@@ -1,6 +1,92 @@
+import type { S1BacktestParams, S2BacktestParams } from "@/types/backtest";
+
 export type BacktestStrategyId = "s1_donchian" | "s2_oi_funding";
 
 export type S1RangeMode = "7d" | "30d" | "90d" | "custom" | "limit";
+export type S2RangeMode = "3" | "7" | "14" | "28" | "custom";
+
+export const DEFAULT_RISK_PARAMS = {
+  initialUsdt: 500,
+  feeRatePct: 0.05,
+  slippageRatePct: 0.08,
+  leverage: 3,
+  riskPerTradePct: 2.0,
+  maxNotionalEquityRatio: 0.8,
+  enableDrawdownGuard: true,
+  dailyMaxLossPct: 6.0,
+  maxDrawdownPct: 20.0,
+  shortFundingBlockPct: -0.2,
+} as const;
+
+export const DEFAULT_S1_PARAMS: S1BacktestParams = {
+  emaPeriod: 200,
+  dcEntryPeriod: 20,
+  dcExitPeriod: 10,
+  atrPeriod: 14,
+  adxPeriod: 14,
+  adxThreshold: 20,
+  volMaPeriod: 20,
+  volMultiplier: 1.2,
+  maxStretchAtr: 8.0,
+  initSlAtrMult: 2.0,
+  minSlPct: 1.5,
+  maxSlPct: 5.0,
+  breakevenR: 1.5,
+  trailingAtrMult: 2.5,
+  cooldownHours: 4.0,
+};
+
+export const DEFAULT_S2_PARAMS: S2BacktestParams = {
+  atrPeriod: 14,
+  minQuoteVolume24h: 30_000_000,
+  s2aOi15mMinPct: 5.0,
+  s2aOi1hMinPct: 10.0,
+  s2aGainMinPct: 1.5,
+  s2aGainMaxPct: 5.0,
+  s2aBreakoutLookback: 12,
+  s2aTakerRatioMin: 1.3,
+  s2aFundingMaxPct: 0.01,
+  s2aSlAtrMult: 1.5,
+  s2aMinSlPct: 1.2,
+  s2aMaxSlPct: 3.5,
+  s2aTrailingActPct: 3.0,
+  s2aTrailingCallbackPct: 1.8,
+  s2aOiExitDropPct: 4.0,
+  s2aOiExitMinProfitPct: 1.0,
+  s2aMaxHoldHours: 4.0,
+  s2aTimeStopMinProfitPct: 0.5,
+  s2bChange24hMinPct: 25.0,
+  s2bStallBars: 2,
+  s2bBreakLowLookback: 4,
+  s2bDropMinPct: 3.0,
+  s2bDropMaxPct: 8.0,
+  s2bOiDropMinPct: 3.0,
+  s2bTakerRatioMax: 0.8,
+  s2bFundingMinPct: -0.1,
+  s2bSlAtrMult: 2.0,
+  s2bMaxSlPct: 4.0,
+  s2bPartialR: 2.0,
+  s2bPartialRatioPct: 50.0,
+  s2bTrailingActPct: 6.0,
+  s2bTrailingCallbackPct: 2.5,
+  s2bMaxHoldHours: 12.0,
+  s2bTimeStopMinProfitPct: 1.0,
+  s2bCooldownHours: 12.0,
+};
+
+export function mergeS1Params(raw?: Partial<S1BacktestParams>): S1BacktestParams {
+  return {
+    ...DEFAULT_S1_PARAMS,
+    ...(raw ?? {}),
+  };
+}
+
+export function mergeS2Params(raw?: Partial<S2BacktestParams>): S2BacktestParams {
+  return {
+    ...DEFAULT_S2_PARAMS,
+    ...(raw ?? {}),
+  };
+}
 
 export interface BacktestStrategyDisplayMeta {
   name: string;

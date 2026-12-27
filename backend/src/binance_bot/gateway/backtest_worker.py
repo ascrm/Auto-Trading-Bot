@@ -12,6 +12,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from redis.exceptions import RedisError
 from binance_bot.bus.base import PUB_BACKTEST, BusAdapter
 from binance_bot.config.settings import BotConfig, normalize_market, normalize_symbol, to_binance_symbol
 from binance_bot.core.backtest import simulate_s1_backtest, simulate_s2_backtest
+from binance_bot.core.strategy import S1Params, S2Params
 from binance_bot.data.market_store import TIMEFRAME_MS, MarketDataStore
 from binance_bot.data.repository import TradingRepository
 from binance_bot.execution.binance_rest import BinanceRestClient
@@ -31,6 +33,132 @@ from binance_bot.logging_setup import get_logger
 
 class _BacktestCanceledError(Exception):
     """子进程协作取消信号。"""
+
+
+def _to_s1_params(raw: dict[str, Any] | None) -> S1Params:
+    if not raw:
+        return S1Params()
+    d = S1Params()
+    return S1Params(
+        ema_period=int(raw.get("emaPeriod", d.ema_period)),
+        dc_entry_period=int(raw.get("dcEntryPeriod", d.dc_entry_period)),
+        dc_exit_period=int(raw.get("dcExitPeriod", d.dc_exit_period)),
+        atr_period=int(raw.get("atrPeriod", d.atr_period)),
+        adx_period=int(raw.get("adxPeriod", d.adx_period)),
+        adx_threshold=float(raw.get("adxThreshold", d.adx_threshold)),
+        vol_ma_period=int(raw.get("volMaPeriod", d.vol_ma_period)),
+        vol_multiplier=float(raw.get("volMultiplier", d.vol_multiplier)),
+        max_stretch_atr=float(raw.get("maxStretchAtr", d.max_stretch_atr)),
+        init_sl_atr_mult=float(raw.get("initSlAtrMult", d.init_sl_atr_mult)),
+        min_sl_pct=float(raw.get("minSlPct", d.min_sl_pct)),
+        max_sl_pct=float(raw.get("maxSlPct", d.max_sl_pct)),
+        breakeven_r=float(raw.get("breakevenR", d.breakeven_r)),
+        trailing_atr_mult=float(raw.get("trailingAtrMult", d.trailing_atr_mult)),
+        cooldown_hours=float(raw.get("cooldownHours", d.cooldown_hours)),
+    )
+
+
+def _s1_params_to_camel(p: S1Params) -> dict[str, Any]:
+    return {
+        "emaPeriod": p.ema_period,
+        "dcEntryPeriod": p.dc_entry_period,
+        "dcExitPeriod": p.dc_exit_period,
+        "atrPeriod": p.atr_period,
+        "adxPeriod": p.adx_period,
+        "adxThreshold": p.adx_threshold,
+        "volMaPeriod": p.vol_ma_period,
+        "volMultiplier": p.vol_multiplier,
+        "maxStretchAtr": p.max_stretch_atr,
+        "initSlAtrMult": p.init_sl_atr_mult,
+        "minSlPct": p.min_sl_pct,
+        "maxSlPct": p.max_sl_pct,
+        "breakevenR": p.breakeven_r,
+        "trailingAtrMult": p.trailing_atr_mult,
+        "cooldownHours": p.cooldown_hours,
+    }
+
+
+def _to_s2_params(raw: dict[str, Any] | None, fallback_min_vol: float) -> S2Params:
+    d = S2Params(min_quote_volume_24h=float(fallback_min_vol))
+    if not raw:
+        return d
+    return S2Params(
+        atr_period=int(raw.get("atrPeriod", d.atr_period)),
+        min_quote_volume_24h=float(raw.get("minQuoteVolume24h", d.min_quote_volume_24h)),
+        s2a_oi_15m_min_pct=float(raw.get("s2aOi15mMinPct", d.s2a_oi_15m_min_pct)),
+        s2a_oi_1h_min_pct=float(raw.get("s2aOi1hMinPct", d.s2a_oi_1h_min_pct)),
+        s2a_gain_min_pct=float(raw.get("s2aGainMinPct", d.s2a_gain_min_pct)),
+        s2a_gain_max_pct=float(raw.get("s2aGainMaxPct", d.s2a_gain_max_pct)),
+        s2a_breakout_lookback=int(raw.get("s2aBreakoutLookback", d.s2a_breakout_lookback)),
+        s2a_taker_ratio_min=float(raw.get("s2aTakerRatioMin", d.s2a_taker_ratio_min)),
+        s2a_funding_max_pct=float(raw.get("s2aFundingMaxPct", d.s2a_funding_max_pct)),
+        s2a_sl_atr_mult=float(raw.get("s2aSlAtrMult", d.s2a_sl_atr_mult)),
+        s2a_min_sl_pct=float(raw.get("s2aMinSlPct", d.s2a_min_sl_pct)),
+        s2a_max_sl_pct=float(raw.get("s2aMaxSlPct", d.s2a_max_sl_pct)),
+        s2a_trailing_act_pct=float(raw.get("s2aTrailingActPct", d.s2a_trailing_act_pct)),
+        s2a_trailing_callback_pct=float(raw.get("s2aTrailingCallbackPct", d.s2a_trailing_callback_pct)),
+        s2a_oi_exit_drop_pct=float(raw.get("s2aOiExitDropPct", d.s2a_oi_exit_drop_pct)),
+        s2a_oi_exit_min_profit_pct=float(raw.get("s2aOiExitMinProfitPct", d.s2a_oi_exit_min_profit_pct)),
+        s2a_max_hold_hours=float(raw.get("s2aMaxHoldHours", d.s2a_max_hold_hours)),
+        s2a_time_stop_min_profit_pct=float(raw.get("s2aTimeStopMinProfitPct", d.s2a_time_stop_min_profit_pct)),
+        s2b_change_24h_min_pct=float(raw.get("s2bChange24hMinPct", d.s2b_change_24h_min_pct)),
+        s2b_stall_bars=int(raw.get("s2bStallBars", d.s2b_stall_bars)),
+        s2b_break_low_lookback=int(raw.get("s2bBreakLowLookback", d.s2b_break_low_lookback)),
+        s2b_drop_min_pct=float(raw.get("s2bDropMinPct", d.s2b_drop_min_pct)),
+        s2b_drop_max_pct=float(raw.get("s2bDropMaxPct", d.s2b_drop_max_pct)),
+        s2b_oi_drop_min_pct=float(raw.get("s2bOiDropMinPct", d.s2b_oi_drop_min_pct)),
+        s2b_taker_ratio_max=float(raw.get("s2bTakerRatioMax", d.s2b_taker_ratio_max)),
+        s2b_funding_min_pct=float(raw.get("s2bFundingMinPct", d.s2b_funding_min_pct)),
+        s2b_sl_atr_mult=float(raw.get("s2bSlAtrMult", d.s2b_sl_atr_mult)),
+        s2b_max_sl_pct=float(raw.get("s2bMaxSlPct", d.s2b_max_sl_pct)),
+        s2b_partial_r=float(raw.get("s2bPartialR", d.s2b_partial_r)),
+        s2b_partial_ratio_pct=float(raw.get("s2bPartialRatioPct", d.s2b_partial_ratio_pct)),
+        s2b_trailing_act_pct=float(raw.get("s2bTrailingActPct", d.s2b_trailing_act_pct)),
+        s2b_trailing_callback_pct=float(raw.get("s2bTrailingCallbackPct", d.s2b_trailing_callback_pct)),
+        s2b_max_hold_hours=float(raw.get("s2bMaxHoldHours", d.s2b_max_hold_hours)),
+        s2b_time_stop_min_profit_pct=float(raw.get("s2bTimeStopMinProfitPct", d.s2b_time_stop_min_profit_pct)),
+        s2b_cooldown_hours=float(raw.get("s2bCooldownHours", d.s2b_cooldown_hours)),
+    )
+
+
+def _s2_params_to_camel(p: S2Params) -> dict[str, Any]:
+    return {
+        "atrPeriod": p.atr_period,
+        "minQuoteVolume24h": p.min_quote_volume_24h,
+        "s2aOi15mMinPct": p.s2a_oi_15m_min_pct,
+        "s2aOi1hMinPct": p.s2a_oi_1h_min_pct,
+        "s2aGainMinPct": p.s2a_gain_min_pct,
+        "s2aGainMaxPct": p.s2a_gain_max_pct,
+        "s2aBreakoutLookback": p.s2a_breakout_lookback,
+        "s2aTakerRatioMin": p.s2a_taker_ratio_min,
+        "s2aFundingMaxPct": p.s2a_funding_max_pct,
+        "s2aSlAtrMult": p.s2a_sl_atr_mult,
+        "s2aMinSlPct": p.s2a_min_sl_pct,
+        "s2aMaxSlPct": p.s2a_max_sl_pct,
+        "s2aTrailingActPct": p.s2a_trailing_act_pct,
+        "s2aTrailingCallbackPct": p.s2a_trailing_callback_pct,
+        "s2aOiExitDropPct": p.s2a_oi_exit_drop_pct,
+        "s2aOiExitMinProfitPct": p.s2a_oi_exit_min_profit_pct,
+        "s2aMaxHoldHours": p.s2a_max_hold_hours,
+        "s2aTimeStopMinProfitPct": p.s2a_time_stop_min_profit_pct,
+        "s2bChange24hMinPct": p.s2b_change_24h_min_pct,
+        "s2bStallBars": p.s2b_stall_bars,
+        "s2bBreakLowLookback": p.s2b_break_low_lookback,
+        "s2bDropMinPct": p.s2b_drop_min_pct,
+        "s2bDropMaxPct": p.s2b_drop_max_pct,
+        "s2bOiDropMinPct": p.s2b_oi_drop_min_pct,
+        "s2bTakerRatioMax": p.s2b_taker_ratio_max,
+        "s2bFundingMinPct": p.s2b_funding_min_pct,
+        "s2bSlAtrMult": p.s2b_sl_atr_mult,
+        "s2bMaxSlPct": p.s2b_max_sl_pct,
+        "s2bPartialR": p.s2b_partial_r,
+        "s2bPartialRatioPct": p.s2b_partial_ratio_pct,
+        "s2bTrailingActPct": p.s2b_trailing_act_pct,
+        "s2bTrailingCallbackPct": p.s2b_trailing_callback_pct,
+        "s2bMaxHoldHours": p.s2b_max_hold_hours,
+        "s2bTimeStopMinProfitPct": p.s2b_time_stop_min_profit_pct,
+        "s2bCooldownHours": p.s2b_cooldown_hours,
+    }
 
 
 def _compute_advanced_stats(
@@ -199,6 +327,14 @@ def _execute_backtest_core(
     end_ms = int(payload["end_ms"])
     initial_usdt = float(payload["initial_usdt"])
     enable_short = bool(payload.get("enable_short", True))
+    enable_drawdown_guard = bool(payload.get("enable_drawdown_guard", True))
+    short_funding_block_rate = float(payload.get("short_funding_block_rate", -0.002))
+    raw_s1 = payload.get("s1_params")
+    raw_s2 = payload.get("s2_params")
+    s1_params = S1Params(**raw_s1) if isinstance(raw_s1, dict) else S1Params()
+    s2_params = S2Params(**raw_s2) if isinstance(raw_s2, dict) else S2Params(
+        min_quote_volume_24h=cfg.s2_min_quote_volume
+    )
 
     try:
         store = MarketDataStore(market_dir=market_dir)
@@ -231,6 +367,10 @@ def _execute_backtest_core(
                 progress_cb=_on_progress,
                 funding_hist=funding_hist,
                 cancel_check=is_canceled,
+                market=market,
+                enable_drawdown_guard=enable_drawdown_guard,
+                short_funding_block_rate=short_funding_block_rate,
+                s1_params=s1_params,
             )
         else:
             oi_hist, ratio_hist, fund_hist = store.load_derivatives(
@@ -247,6 +387,9 @@ def _execute_backtest_core(
                 cfg=cfg,
                 progress_cb=_on_progress,
                 cancel_check=is_canceled,
+                enable_drawdown_guard=enable_drawdown_guard,
+                short_funding_block_rate=short_funding_block_rate,
+                s2_params=s2_params,
             )
 
         emit_progress(92, "计算高级绩效指标", "RUNNING")
@@ -522,24 +665,67 @@ class BacktestManager:
         market = "futures" if exec_strategy != "s1_donchian" else normalize_market(str(req.get("market") or "futures"))
         timeframe = "15m" if exec_strategy != "s1_donchian" else str(req.get("timeframe") or "1h")
         initial_usdt = float(req.get("initialUsdt") or base_cfg.paper_initial_usdt)
+        is_spot = market == "spot"
 
-        cfg = base_cfg.model_copy(
-            update={
-                "fee_rate": float(req["feeRate"]) if req.get("feeRate") is not None else base_cfg.fee_rate,
-                "slippage_rate": float(req["slippageRate"]) if req.get("slippageRate") is not None else base_cfg.slippage_rate,
-            }
+        s1_params = _to_s1_params(req.get("s1Params") if isinstance(req.get("s1Params"), dict) else None)
+        s2_params = _to_s2_params(
+            req.get("s2Params") if isinstance(req.get("s2Params"), dict) else None,
+            fallback_min_vol=base_cfg.s2_min_quote_volume,
         )
+
+        eff_leverage = 1 if is_spot else int(req["leverage"]) if req.get("leverage") is not None else base_cfg.leverage
+        eff_ratio = (
+            float(req["maxNotionalEquityRatio"])
+            if req.get("maxNotionalEquityRatio") is not None
+            else base_cfg.max_notional_equity_ratio
+        )
+        if is_spot:
+            eff_ratio = min(eff_ratio, 1.0)
+        eff_enable_short = False if is_spot else bool(req.get("enableShort", base_cfg.s1_enable_short))
+        enable_drawdown_guard = bool(req.get("enableDrawdownGuard", True))
+        short_funding_block_pct = float(
+            req["shortFundingBlockPct"] if req.get("shortFundingBlockPct") is not None else -0.20
+        )
+
+        cfg_updates: dict[str, Any] = {
+            "fee_rate": float(req["feeRate"]) if req.get("feeRate") is not None else base_cfg.fee_rate,
+            "slippage_rate": float(req["slippageRate"]) if req.get("slippageRate") is not None else base_cfg.slippage_rate,
+            "leverage": eff_leverage,
+            "risk_per_trade_pct": (
+                float(req["riskPerTradePct"])
+                if req.get("riskPerTradePct") is not None
+                else base_cfg.risk_per_trade_pct
+            ),
+            "max_notional_equity_ratio": eff_ratio,
+            "daily_max_loss_pct": (
+                float(req["dailyMaxLossPct"])
+                if req.get("dailyMaxLossPct") is not None
+                else base_cfg.daily_max_loss_pct
+            ),
+            "max_drawdown_pct": (
+                float(req["maxDrawdownPct"])
+                if req.get("maxDrawdownPct") is not None
+                else base_cfg.max_drawdown_pct
+            ),
+            "s2_min_quote_volume": s2_params.min_quote_volume_24h,
+        }
+        cfg = base_cfg.model_copy(update=cfg_updates)
+
+        if req.get("startTs") is not None and req.get("endTs") is not None:
+            if int(req["startTs"]) >= int(req["endTs"]):
+                raise ValueError("回测开始时间必须早于结束时间")
 
         end_ms = int(req.get("endTs") or int(time.time() * 1000))
         if exec_strategy == "s1_donchian":
             limit = max(220, min(int(req.get("limit") or 720), 5000))
             step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
-            # 指定 startTs 时前置补拉 205 根预热 K 线，避免吞掉用户选择的起始区间
-            start_ms = (
-                int(req["startTs"]) - 205 * step_ms
-                if req.get("startTs")
-                else (end_ms - limit * step_ms)
-            )
+            warmup_bars = s1_params.warmup_bars + 5
+            # 指定 startTs 时按动态指标预热长度前置补拉 K 线，避免吞掉用户选择的起始区间
+            if req.get("startTs"):
+                start_ms = int(req["startTs"]) - warmup_bars * step_ms
+            else:
+                eff_limit = min(5000, max(limit, warmup_bars + 15))
+                start_ms = end_ms - eff_limit * step_ms
             await self._publish_progress(job_id, 5, "增量同步历史 K 线")
             await self.store.sync_klines(self.rest, symbol, timeframe, start_ms, end_ms, market=market)
             if market == "futures":
@@ -550,13 +736,41 @@ class BacktestManager:
         else:
             days = max(2, min(int(req.get("days") or 7), 28))
             eval_start_ms = int(req["startTs"]) if req.get("startTs") else (end_ms - days * 86_400_000)
-            start_ms = eval_start_ms - 86_400_000
+            s2_warmup_bars = max(
+                96,
+                s2_params.atr_period + 2,
+                s2_params.s2a_breakout_lookback + 2,
+                s2_params.s2b_break_low_lookback + 2,
+                s2_params.s2b_stall_bars + 2,
+            )
+            start_ms = eval_start_ms - s2_warmup_bars * 900_000
             deriv_start = eval_start_ms - 2 * 3_600_000
             await self._publish_progress(job_id, 5, "增量同步 15m K 线与衍生品数据")
             await self.store.sync_klines(self.rest, symbol, "15m", start_ms, end_ms, market="futures")
             await self.store.sync_derivatives(self.rest, symbol, deriv_start, end_ms)
 
-        req_meta = {**req, "subStrategy": exec_strategy} if canonical_strategy == "s2_oi_funding" else req
+        req_meta: dict[str, Any] = {
+            **req,
+            "market": market,
+            "timeframe": timeframe,
+            "initialUsdt": initial_usdt,
+            "feeRate": cfg.fee_rate,
+            "slippageRate": cfg.slippage_rate,
+            "leverage": cfg.leverage,
+            "riskPerTradePct": cfg.risk_per_trade_pct,
+            "maxNotionalEquityRatio": cfg.max_notional_equity_ratio,
+            "enableDrawdownGuard": enable_drawdown_guard,
+            "dailyMaxLossPct": cfg.daily_max_loss_pct,
+            "maxDrawdownPct": cfg.max_drawdown_pct,
+            "shortFundingBlockPct": short_funding_block_pct,
+            "enableShort": eff_enable_short,
+        }
+        if canonical_strategy == "s2_oi_funding":
+            req_meta["subStrategy"] = exec_strategy
+            req_meta["s2Params"] = _s2_params_to_camel(s2_params)
+        else:
+            req_meta["s1Params"] = _s1_params_to_camel(s1_params)
+
         payload = {
             "job_id": job_id,
             "run_id": run_id,
@@ -571,7 +785,11 @@ class BacktestManager:
             "start_ms": start_ms,
             "end_ms": end_ms,
             "initial_usdt": initial_usdt,
-            "enable_short": bool(req.get("enableShort", cfg.s1_enable_short)),
+            "enable_short": eff_enable_short,
+            "enable_drawdown_guard": enable_drawdown_guard,
+            "short_funding_block_rate": short_funding_block_pct / 100.0,
+            "s1_params": asdict(s1_params),
+            "s2_params": asdict(s2_params),
             "request_meta": req_meta,
         }
         self._jobs[job_id] = (None, cancel_file, cancel_ev)

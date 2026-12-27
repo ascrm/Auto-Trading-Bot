@@ -20,14 +20,21 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { z } from "zod";
 import {
-  cancelBacktest,
-  fetchBacktestDetail,
-  fetchBacktestHistory,
-  fetchBacktestStrategies,
-  runBacktest,
-} from "@/api/endpoints";
+  BacktestParamsSections,
+  RISK_FIELD_KEYS,
+  S1_FIELD_KEYS,
+  S2_FIELD_KEYS,
+  backtestFormSchema,
+  buildDefaultBacktestFormValues,
+  buildDefaultRiskFormPatch,
+  buildDefaultS1FormPatch,
+  buildDefaultS2FormPatch,
+  calcS1WarmupBars,
+  extractS1Params,
+  extractS2Params,
+  type BacktestFormValues,
+} from "@/components/backtest/BacktestParamsSections";
 import { BacktestHistoryDrawer } from "@/components/backtest/BacktestHistoryDrawer";
 import {
   BACKTEST_STRATEGY_META,
@@ -36,7 +43,15 @@ import {
   resolveS2SubFlags,
   type BacktestStrategyId,
   type S1RangeMode,
+  type S2RangeMode,
 } from "@/components/backtest/strategyMeta";
+import {
+  cancelBacktest,
+  fetchBacktestDetail,
+  fetchBacktestHistory,
+  fetchBacktestStrategies,
+  runBacktest,
+} from "@/api/endpoints";
 import {
   BacktestCharts,
   type BacktestDiagnosticTab,
@@ -66,7 +81,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { eventBus } from "@/services/eventBus";
 import { useBacktestStore } from "@/stores/useBacktestStore";
@@ -139,78 +153,6 @@ const S1_RANGE_DAYS: Record<"7d" | "30d" | "90d", number> = {
   "90d": 90,
 };
 
-const ADVANCED_FIELD_KEYS: Array<keyof BacktestFormValues> = [
-  "initialUsdt",
-  "feeRatePct",
-  "slippageRatePct",
-  "enable2a",
-  "enable2b",
-];
-
-const backtestFormSchema = z
-  .object({
-    strategy: z.enum(["s1_donchian", "s2_oi_funding"]),
-    symbol: z.string().trim().min(3, "请从自选池中选择有效交易对"),
-    market: z.enum(["futures", "spot"]),
-    timeframe: z.enum(["15m", "1h", "4h", "1d"]),
-    limit: z.coerce
-      .number({ invalid_type_error: "请输入有效数字" })
-      .int("K 线根数须为整数")
-      .min(220, "K 线根数须在 220–5000 之间")
-      .max(5000, "K 线根数须在 220–5000 之间"),
-    days: z.coerce
-      .number({ invalid_type_error: "请输入有效数字" })
-      .int("回测天数须为整数")
-      .min(2, "回测天数须在 2–28 之间")
-      .max(28, "回测天数须在 2–28 之间"),
-    initialUsdt: z.coerce
-      .number({ invalid_type_error: "请输入有效金额" })
-      .min(10, "初始资金至少 10 USDT"),
-    feeRatePct: z.coerce
-      .number({ invalid_type_error: "请输入有效数字" })
-      .min(0, "手续费率须在 0–2% 之间")
-      .max(2, "手续费率须在 0–2% 之间"),
-    slippageRatePct: z.coerce
-      .number({ invalid_type_error: "请输入有效数字" })
-      .min(0, "滑点率须在 0–2% 之间")
-      .max(2, "滑点率须在 0–2% 之间"),
-    enableShort: z.boolean(),
-    enable2a: z.boolean(),
-    enable2b: z.boolean(),
-    startDate: z.string().optional(),
-    endDate: z.string().optional(),
-  })
-  .superRefine((data, ctx) => {
-    const wlItems = useWatchlistStore.getState().items;
-    const normSym = normalizeBinanceSymbol(data.symbol);
-    const effectiveMarket: MarketType =
-      data.strategy === "s2_oi_funding" ? "futures" : data.market;
-    const hit = wlItems.some(
-      (item) =>
-        normalizeBinanceSymbol(item.symbol) === normSym &&
-        item.market === effectiveMarket
-    );
-    if (!hit) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["symbol"],
-        message:
-          data.strategy === "s2_oi_funding"
-            ? "仅限选择自选池中的永续合约币种"
-            : "仅限选择自选池中的币种，请先前往盘面添加自选",
-      });
-    }
-    if (data.strategy === "s2_oi_funding" && !data.enable2a && !data.enable2b) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["enable2a"],
-        message: "请至少开启一个交易方向",
-      });
-    }
-  });
-
-type BacktestFormValues = z.infer<typeof backtestFormSchema>;
-
 function tradeRowKey(row: BacktestTradeRecord, index: number): string {
   return `${row.ts}-${row.side}-${row.price}-${row.amount}-${index}`;
 }
@@ -258,8 +200,10 @@ export function BacktestPage() {
   const selectedTradeTs = useBacktestStore((s) => s.selectedTradeTs);
   const lastConfig = useBacktestStore((s) => s.lastConfig);
   const advancedOpen = useBacktestStore((s) => s.advancedOpen);
+  const strategyParamsOpen = useBacktestStore((s) => s.strategyParamsOpen);
   const panelCollapsed = useBacktestStore((s) => s.panelCollapsed);
   const s1RangeMode = useBacktestStore((s) => s.s1RangeMode);
+  const s2RangeMode = useBacktestStore((s) => s.s2RangeMode);
   const storedStartDate = useBacktestStore((s) => s.startDate);
   const storedEndDate = useBacktestStore((s) => s.endDate);
 
@@ -267,6 +211,7 @@ export function BacktestPage() {
   const setSelectedTrade = useBacktestStore((s) => s.setSelectedTrade);
   const setLastConfig = useBacktestStore((s) => s.setLastConfig);
   const setAdvancedOpen = useBacktestStore((s) => s.setAdvancedOpen);
+  const setStrategyParamsOpen = useBacktestStore((s) => s.setStrategyParamsOpen);
   const setPanelCollapsed = useBacktestStore((s) => s.setPanelCollapsed);
   const setRangeDraft = useBacktestStore((s) => s.setRangeDraft);
 
@@ -304,44 +249,22 @@ export function BacktestPage() {
 
   const form = useForm<BacktestFormValues>({
     resolver: zodResolver(backtestFormSchema),
-    defaultValues: {
-      strategy:
-        lastConfig?.strategy === "s2_oi_funding" ? "s2_oi_funding" : "s1_donchian",
-      symbol: (lastConfig?.symbol as string | undefined) ?? "ETHUSDT",
-      market: (lastConfig?.market as MarketType | undefined) ?? "futures",
-      timeframe:
-        lastConfig?.timeframe === "15m" ||
-        lastConfig?.timeframe === "1h" ||
-        lastConfig?.timeframe === "4h" ||
-        lastConfig?.timeframe === "1d"
-          ? lastConfig.timeframe
-          : "1h",
-      limit: lastConfig?.limit ?? 720,
-      days: lastConfig?.days ?? 7,
-      initialUsdt: lastConfig?.initialUsdt ?? 500,
-      feeRatePct: Number(toDec(lastConfig?.feeRate ?? 0.0005).mul(100).toFixed(4)),
-      slippageRatePct: Number(toDec(lastConfig?.slippageRate ?? 0.0003).mul(100).toFixed(4)),
-      enableShort: lastConfig?.enableShort ?? true,
-      enable2a: lastConfig?.enable2a ?? true,
-      enable2b: lastConfig?.enable2b ?? true,
-      startDate: storedStartDate,
-      endDate: storedEndDate,
-    },
+    defaultValues: buildDefaultBacktestFormValues(
+      lastConfig,
+      storedStartDate,
+      storedEndDate
+    ),
   });
 
-  const watchStrategy = form.watch("strategy");
-  const watchSymbol = form.watch("symbol");
-  const watchMarket = form.watch("market");
-  const watchInitialUsdt = form.watch("initialUsdt");
-  const watchFeeRatePct = form.watch("feeRatePct");
-  const watchSlippageRatePct = form.watch("slippageRatePct");
-  const watchEnableShort = form.watch("enableShort");
-  const watchEnable2a = form.watch("enable2a");
-  const watchEnable2b = form.watch("enable2b");
-  const watchStartDate = form.watch("startDate") ?? "";
-  const watchEndDate = form.watch("endDate") ?? "";
+  const allValues = form.watch();
+  const watchStrategy = allValues.strategy;
+  const watchSymbol = allValues.symbol;
+  const watchMarket = allValues.market;
+  const watchStartDate = allValues.startDate ?? "";
+  const watchEndDate = allValues.endDate ?? "";
 
   const isS2 = watchStrategy === "s2_oi_funding";
+  const isSpot = !isS2 && watchMarket === "spot";
 
   const s1TimeframeOptions = useMemo<S1Timeframe[]>(() => {
     const allowed: S1Timeframe[] = ["15m", "1h", "4h", "1d"];
@@ -498,49 +421,6 @@ export function BacktestPage() {
     };
   }, [klineHandle, equityHandle, eqBySec, klineCloseBySec]);
 
-  const hasCustomAdvanced = useMemo(() => {
-    const baseChanged =
-      Number(watchInitialUsdt) !== 500 ||
-      Number(watchFeeRatePct) !== 0.05 ||
-      Number(watchSlippageRatePct) !== 0.03;
-    const dirChanged = isS2 ? !watchEnable2a || !watchEnable2b : !watchEnableShort;
-    return baseChanged || dirChanged;
-  }, [
-    watchInitialUsdt,
-    watchFeeRatePct,
-    watchSlippageRatePct,
-    isS2,
-    watchEnableShort,
-    watchEnable2a,
-    watchEnable2b,
-  ]);
-
-  const advancedSummary = useMemo(() => {
-    const capital = `${Number(watchInitialUsdt) || 500} USDT`;
-    const feeStr = `${Number(watchFeeRatePct || 0).toFixed(2)}%`;
-    const slipStr = `${Number(watchSlippageRatePct || 0).toFixed(2)}%`;
-    if (isS2) {
-      const dirLabel =
-        watchEnable2a && watchEnable2b
-          ? "轧空+撤退"
-          : watchEnable2a
-            ? "仅轧空做多"
-            : watchEnable2b
-              ? "仅撤退做空"
-              : "未开启方向";
-      return `${capital} · ${dirLabel} · 费率 ${feeStr}`;
-    }
-    return `${capital} · ${watchEnableShort ? "允许做空" : "仅做多"} · 费率 ${feeStr} · 滑点 ${slipStr}`;
-  }, [
-    watchInitialUsdt,
-    watchFeeRatePct,
-    watchSlippageRatePct,
-    isS2,
-    watchEnableShort,
-    watchEnable2a,
-    watchEnable2b,
-  ]);
-
   const enabledIndicatorCount = useMemo(
     () =>
       INDICATOR_OPTIONS.reduce(
@@ -554,9 +434,11 @@ export function BacktestPage() {
     const keys = Object.keys(errors) as Array<keyof BacktestFormValues>;
     const firstKey = keys[0];
     if (!firstKey) return;
-    const hasAdvError = keys.some((k) => ADVANCED_FIELD_KEYS.includes(k));
-    if (hasAdvError) {
+    if (keys.some((k) => RISK_FIELD_KEYS.includes(k))) {
       setAdvancedOpen(true);
+    }
+    if (keys.some((k) => S1_FIELD_KEYS.includes(k) || S2_FIELD_KEYS.includes(k))) {
+      setStrategyParamsOpen(true);
     }
     const msg = errors[firstKey]?.message;
     toast.error(typeof msg === "string" ? msg : "回测参数校验未通过，请检查标红字段");
@@ -565,9 +447,35 @@ export function BacktestPage() {
     });
   };
 
+  const handleResetRisk = useCallback(() => {
+    const patch = buildDefaultRiskFormPatch(null);
+    for (const [k, v] of Object.entries(patch)) {
+      form.setValue(k as keyof BacktestFormValues, v as never, { shouldValidate: true });
+    }
+    toast.info("已恢复默认仓位与风控参数");
+  }, [form]);
+
+  const handleResetStrategy = useCallback(() => {
+    const patch = isS2 ? buildDefaultS2FormPatch() : buildDefaultS1FormPatch();
+    for (const [k, v] of Object.entries(patch)) {
+      form.setValue(k as keyof BacktestFormValues, v as never, { shouldValidate: true });
+    }
+    toast.info(isS2 ? "已恢复主力资金异动默认参数" : "已恢复顺势突破追踪默认参数");
+  }, [form, isS2]);
+
+  const handleResetAll = useCallback(() => {
+    const riskPatch = buildDefaultRiskFormPatch(null);
+    const stratPatch = isS2 ? buildDefaultS2FormPatch() : buildDefaultS1FormPatch();
+    for (const [k, v] of Object.entries({ ...riskPatch, ...stratPatch })) {
+      form.setValue(k as keyof BacktestFormValues, v as never, { shouldValidate: true });
+    }
+    toast.info("已恢复当前策略全部默认参数");
+  }, [form, isS2]);
+
   const handleSubmit = form.handleSubmit(async (values) => {
     const effectiveMarket: MarketType =
       values.strategy === "s2_oi_funding" ? "futures" : values.market;
+    const isSpotSubmit = effectiveMarket === "spot";
     const normSym = normalizeBinanceSymbol(values.symbol);
     const inWatchlist = useWatchlistStore
       .getState()
@@ -591,10 +499,10 @@ export function BacktestPage() {
     if (values.strategy === "s1_donchian") {
       if (s1RangeMode === "7d" || s1RangeMode === "30d" || s1RangeMode === "90d") {
         const rangeDays = S1_RANGE_DAYS[s1RangeMode];
-        // 额外增加 200 根 K 线用于 EMA200 预热
+        const warmupBars = calcS1WarmupBars(values);
         limit = Math.min(
           5000,
-          Math.max(220, Math.ceil((rangeDays * 86_400_000) / INTERVAL_MS_MAP[effectiveTf]) + 200)
+          Math.max(220, Math.ceil((rangeDays * 86_400_000) / INTERVAL_MS_MAP[effectiveTf]) + warmupBars)
         );
       } else if (s1RangeMode === "custom") {
         if (!values.startDate || !values.endDate) {
@@ -608,6 +516,17 @@ export function BacktestPage() {
           return;
         }
         limit = 720;
+      }
+    } else if (s2RangeMode === "custom") {
+      if (!values.startDate || !values.endDate) {
+        toast.error("请选择完整的自定义起止日期");
+        return;
+      }
+      startTs = new Date(`${values.startDate}T00:00:00`).getTime();
+      endTs = new Date(`${values.endDate}T23:59:59.999`).getTime();
+      if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || startTs >= endTs) {
+        toast.error("开始日期必须早于结束日期");
+        return;
       }
     }
 
@@ -624,15 +543,28 @@ export function BacktestPage() {
       initialUsdt: values.initialUsdt,
       feeRate: toDec(values.feeRatePct).div(100).toNumber(),
       slippageRate: toDec(values.slippageRatePct).div(100).toNumber(),
-      enableShort: values.enableShort,
+      leverage: isSpotSubmit ? 1 : values.leverage,
+      riskPerTradePct: values.riskPerTradePct,
+      maxNotionalEquityRatio: isSpotSubmit
+        ? Math.min(values.maxNotionalEquityRatio, 1.0)
+        : values.maxNotionalEquityRatio,
+      enableDrawdownGuard: values.enableDrawdownGuard,
+      dailyMaxLossPct: values.dailyMaxLossPct,
+      maxDrawdownPct: values.maxDrawdownPct,
+      shortFundingBlockPct: values.shortFundingBlockPct,
+      enableShort: isSpotSubmit ? false : values.enableShort,
       enable2a: values.enable2a,
       enable2b: values.enable2b,
+      ...(values.strategy === "s2_oi_funding"
+        ? { s2Params: extractS2Params(values) }
+        : { s1Params: extractS1Params(values) }),
       startTs,
       endTs,
     };
     setLastConfig(payload);
     setRangeDraft({
       s1RangeMode,
+      s2RangeMode,
       startDate: values.startDate ?? "",
       endDate: values.endDate ?? "",
     });
@@ -705,41 +637,53 @@ export function BacktestPage() {
             ? tfRaw
             : "1h";
 
-      const feeRateDec = toDec(cfg.feeRate ?? 0.0005);
-      const slippageRateDec = toDec(cfg.slippageRate ?? 0.0003);
+      const nextValues = buildDefaultBacktestFormValues(
+        {
+          ...cfg,
+          strategy: strat,
+          symbol: chosen ? normalizeBinanceSymbol(chosen.symbol) : "",
+          market: chosen ? chosen.market : targetMarket,
+          timeframe: tf,
+          enable2a: subFlags.enable2a,
+          enable2b: subFlags.enable2b,
+        },
+        "",
+        ""
+      );
+      form.reset(nextValues);
 
-      form.reset({
-        strategy: strat,
-        symbol: chosen ? normalizeBinanceSymbol(chosen.symbol) : "",
-        market: chosen ? chosen.market : targetMarket,
-        timeframe: tf,
-        limit: cfg.limit ?? 720,
-        days: cfg.days ?? 7,
-        initialUsdt: cfg.initialUsdt ?? 500,
-        feeRatePct: Number(feeRateDec.mul(100).toFixed(4)),
-        slippageRatePct: Number(slippageRateDec.mul(100).toFixed(4)),
-        enableShort: cfg.enableShort ?? true,
-        enable2a: subFlags.enable2a,
-        enable2b: subFlags.enable2b,
-        startDate: "",
-        endDate: "",
-      });
+      const nextS2Mode: S2RangeMode =
+        cfg.days === 3 || cfg.days === 7 || cfg.days === 14 || cfg.days === 28
+          ? (String(cfg.days) as S2RangeMode)
+          : "7";
       if (strat === "s1_donchian") {
         setRangeDraft({ s1RangeMode: "limit", startDate: "", endDate: "" });
+      } else {
+        setRangeDraft({ s2RangeMode: nextS2Mode, startDate: "", endDate: "" });
       }
       setLastConfig({
         strategy: strat,
-        symbol: chosen ? normalizeBinanceSymbol(chosen.symbol) : "",
-        market: chosen ? chosen.market : targetMarket,
-        timeframe: tf,
-        limit: cfg.limit ?? 720,
-        days: cfg.days ?? 7,
-        initialUsdt: cfg.initialUsdt ?? 500,
-        feeRate: feeRateDec.toNumber(),
-        slippageRate: slippageRateDec.toNumber(),
-        enableShort: cfg.enableShort ?? true,
-        enable2a: subFlags.enable2a,
-        enable2b: subFlags.enable2b,
+        symbol: nextValues.symbol,
+        market: nextValues.market,
+        timeframe: nextValues.timeframe,
+        limit: nextValues.limit,
+        days: nextValues.days,
+        initialUsdt: nextValues.initialUsdt,
+        feeRate: toDec(nextValues.feeRatePct).div(100).toNumber(),
+        slippageRate: toDec(nextValues.slippageRatePct).div(100).toNumber(),
+        leverage: nextValues.leverage,
+        riskPerTradePct: nextValues.riskPerTradePct,
+        maxNotionalEquityRatio: nextValues.maxNotionalEquityRatio,
+        enableDrawdownGuard: nextValues.enableDrawdownGuard,
+        dailyMaxLossPct: nextValues.dailyMaxLossPct,
+        maxDrawdownPct: nextValues.maxDrawdownPct,
+        shortFundingBlockPct: nextValues.shortFundingBlockPct,
+        enableShort: nextValues.enableShort,
+        enable2a: nextValues.enable2a,
+        enable2b: nextValues.enable2b,
+        ...(strat === "s2_oi_funding"
+          ? { s2Params: extractS2Params(nextValues) }
+          : { s1Params: extractS1Params(nextValues) }),
       });
       setHistoryOpen(false);
       if (exists || !chosen) {
@@ -845,7 +789,7 @@ export function BacktestPage() {
       <aside
         className={cn(
           "flex shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-150",
-          panelCollapsed ? "w-10" : "w-[288px]"
+          panelCollapsed ? "w-10" : "w-[320px]"
         )}
       >
         <div
@@ -857,18 +801,32 @@ export function BacktestPage() {
           {!panelCollapsed ? (
             <span className="text-sm font-semibold text-ink">回测配置</span>
           ) : null}
-          <Button
-            size="icon"
-            variant="ghost"
-            onClick={() => setPanelCollapsed(!panelCollapsed)}
-            title={panelCollapsed ? "展开参数栏" : "收起参数栏"}
-          >
-            {panelCollapsed ? (
-              <ChevronRight className="h-4 w-4" />
-            ) : (
-              <ChevronLeft className="h-4 w-4" />
-            )}
-          </Button>
+          <div className="flex items-center gap-0.5">
+            {!panelCollapsed ? (
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                disabled={isRunning}
+                onClick={handleResetAll}
+                title="恢复当前策略全部默认参数"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </Button>
+            ) : null}
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => setPanelCollapsed(!panelCollapsed)}
+              title={panelCollapsed ? "展开参数栏" : "收起参数栏"}
+            >
+              {panelCollapsed ? (
+                <ChevronRight className="h-4 w-4" />
+              ) : (
+                <ChevronLeft className="h-4 w-4" />
+              )}
+            </Button>
+          </div>
         </div>
 
         {panelCollapsed ? (
@@ -961,36 +919,53 @@ export function BacktestPage() {
 
               {/* 周期与范围 */}
               {isS2 ? (
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-medium text-muted">回测范围</label>
                     <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted">
                       固定 15m
                     </span>
                   </div>
-                  <Controller
-                    control={form.control}
-                    name="days"
-                    render={({ field }) => (
-                      <div className={cn(isRunning && "pointer-events-none opacity-50")}>
-                        <SegmentedControl<string>
-                          fullWidth
-                          size="sm"
-                          aria-label="主力资金异动回测天数"
-                          value={String(field.value)}
-                          onValueChange={(v) => {
-                            if (!isRunning) field.onChange(Number(v));
-                          }}
-                          options={[
-                            { value: "3", label: "3天" },
-                            { value: "7", label: "7天" },
-                            { value: "14", label: "14天" },
-                            { value: "28", label: "28天" },
-                          ]}
-                        />
-                      </div>
-                    )}
-                  />
+                  <div className={cn(isRunning && "pointer-events-none opacity-50")}>
+                    <SegmentedControl<S2RangeMode>
+                      fullWidth
+                      size="sm"
+                      aria-label="主力资金异动回测范围"
+                      value={s2RangeMode}
+                      onValueChange={(v) => {
+                        if (isRunning) return;
+                        setRangeDraft({ s2RangeMode: v });
+                        if (v !== "custom") {
+                          form.setValue("days", Number(v));
+                        }
+                      }}
+                      options={[
+                        { value: "3", label: "3天" },
+                        { value: "7", label: "7天" },
+                        { value: "14", label: "14天" },
+                        { value: "28", label: "28天" },
+                        { value: "custom", label: "自定" },
+                      ]}
+                    />
+                  </div>
+                  {s2RangeMode === "custom" ? (
+                    <div className="space-y-1">
+                      <DateRangePicker
+                        size="sm"
+                        disabled={isRunning}
+                        placeholder="选择起止日期"
+                        value={{ start: watchStartDate, end: watchEndDate }}
+                        onChange={(next) => {
+                          form.setValue("startDate", next.start);
+                          form.setValue("endDate", next.end);
+                          setRangeDraft({ startDate: next.start, endDate: next.end });
+                        }}
+                      />
+                      <p className="text-[10px] leading-snug text-muted">
+                        币安 5m OI/买卖比仅保留近 30 天，更早区间依赖本地缓存
+                      </p>
+                    </div>
+                  ) : null}
                   {errors.days?.message ? (
                     <p className="text-[11px] text-down">{errors.days.message}</p>
                   ) : null}
@@ -1086,162 +1061,20 @@ export function BacktestPage() {
                 </div>
               )}
 
-              {/* 高级参数（默认折叠，无外框） */}
-              <div className="space-y-2 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setAdvancedOpen(!advancedOpen)}
-                  className="flex w-full items-center justify-between gap-2 text-left transition-colors hover:text-ink"
-                >
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-ink">
-                    {advancedOpen ? (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5" />
-                    )}
-                    高级参数
-                    {hasCustomAdvanced ? (
-                      <span className="h-1.5 w-1.5 rounded-full bg-accent" title="已修改默认参数" />
-                    ) : null}
-                  </span>
-                </button>
-
-                {!advancedOpen ? (
-                  <p className="num pl-5 text-[11px] leading-relaxed text-muted">{advancedSummary}</p>
-                ) : (
-                  <div className="space-y-3 pt-1">
-                    {isS2 ? (
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs text-ink">主力轧空（做多）</span>
-                          <Controller
-                            control={form.control}
-                            name="enable2a"
-                            render={({ field }) => (
-                              <Switch
-                                checked={field.value}
-                                disabled={isRunning}
-                                onCheckedChange={field.onChange}
-                              />
-                            )}
-                          />
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs text-ink">高位撤退（做空）</span>
-                          <Controller
-                            control={form.control}
-                            name="enable2b"
-                            render={({ field }) => (
-                              <Switch
-                                checked={field.value}
-                                disabled={isRunning}
-                                onCheckedChange={field.onChange}
-                              />
-                            )}
-                          />
-                        </div>
-                        {errors.enable2a?.message ? (
-                          <p className="text-[11px] text-down">{errors.enable2a.message}</p>
-                        ) : null}
-                      </div>
-                    ) : (
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs text-ink">允许顺势做空</span>
-                        <Controller
-                          control={form.control}
-                          name="enableShort"
-                          render={({ field }) => (
-                            <Switch
-                              checked={field.value}
-                              disabled={isRunning}
-                              onCheckedChange={field.onChange}
-                            />
-                          )}
-                        />
-                      </div>
-                    )}
-
-                    <div className="space-y-1">
-                      <label className="text-xs font-medium text-muted">初始资金</label>
-                      <Controller
-                        control={form.control}
-                        name="initialUsdt"
-                        render={({ field }) => (
-                          <NumberInput
-                            size="sm"
-                            unit="USDT"
-                            min={10}
-                            step={50}
-                            disabled={isRunning}
-                            value={field.value}
-                            onValueChange={field.onChange}
-                            onBlur={field.onBlur}
-                            name={field.name}
-                            invalid={Boolean(errors.initialUsdt)}
-                          />
-                        )}
-                      />
-                      {errors.initialUsdt?.message ? (
-                        <p className="text-[11px] text-down">{errors.initialUsdt.message}</p>
-                      ) : null}
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <label className="text-xs font-medium text-muted">手续费率</label>
-                        <Controller
-                          control={form.control}
-                          name="feeRatePct"
-                          render={({ field }) => (
-                            <NumberInput
-                              size="sm"
-                              unit="%"
-                              min={0}
-                              max={2}
-                              step={0.01}
-                              disabled={isRunning}
-                              value={field.value}
-                              onValueChange={field.onChange}
-                              onBlur={field.onBlur}
-                              name={field.name}
-                              invalid={Boolean(errors.feeRatePct)}
-                            />
-                          )}
-                        />
-                        {errors.feeRatePct?.message ? (
-                          <p className="text-[11px] text-down">{errors.feeRatePct.message}</p>
-                        ) : null}
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="text-xs font-medium text-muted">滑点率</label>
-                        <Controller
-                          control={form.control}
-                          name="slippageRatePct"
-                          render={({ field }) => (
-                            <NumberInput
-                              size="sm"
-                              unit="%"
-                              min={0}
-                              max={2}
-                              step={0.01}
-                              disabled={isRunning}
-                              value={field.value}
-                              onValueChange={field.onChange}
-                              onBlur={field.onBlur}
-                              name={field.name}
-                              invalid={Boolean(errors.slippageRatePct)}
-                            />
-                          )}
-                        />
-                        {errors.slippageRatePct?.message ? (
-                          <p className="text-[11px] text-down">{errors.slippageRatePct.message}</p>
-                        ) : null}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
+              <BacktestParamsSections
+                control={form.control}
+                errors={errors}
+                values={allValues}
+                isS2={isS2}
+                isSpot={isSpot}
+                isRunning={isRunning}
+                riskOpen={advancedOpen}
+                strategyOpen={strategyParamsOpen}
+                onToggleRisk={() => setAdvancedOpen(!advancedOpen)}
+                onToggleStrategy={() => setStrategyParamsOpen(!strategyParamsOpen)}
+                onResetRisk={handleResetRisk}
+                onResetStrategy={handleResetStrategy}
+              />
             </div>
 
             {/* 底部固定执行区 */}

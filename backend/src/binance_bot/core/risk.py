@@ -73,6 +73,7 @@ def check_funding_rate_filter(
     funding_rate: float | None,
     next_funding_ms: int | None,
     now_ms: int,
+    extreme_negative_rate: float = -0.002,
 ) -> tuple[bool, str]:
     """极端负资金费率做空拦截阀。"""
     if str(side).upper() != "SHORT" or funding_rate is None:
@@ -81,8 +82,12 @@ def check_funding_rate_filter(
         return True, "资金费率检查通过"
 
     rate = _dec(funding_rate)
-    if rate < Decimal("-0.002"):
-        return False, f"预测资金费率 {float(rate * _HUNDRED):.4f}%<-0.20%，禁止做空"
+    block_rate = _dec(extreme_negative_rate, "-0.002")
+    if rate < block_rate:
+        return (
+            False,
+            f"预测资金费率 {float(rate * _HUNDRED):.4f}%<{float(block_rate * _HUNDRED):.2f}%，禁止做空",
+        )
 
     if rate < Decimal("-0.001") and next_funding_ms:
         remain_ms = int(next_funding_ms) - int(now_ms)
@@ -171,6 +176,7 @@ def check_entry_risk(
     cooldowns: dict[str, int] | None = None,
     funding_rate: float | None = None,
     next_funding_ms: int | None = None,
+    extreme_negative_rate: float = -0.002,
 ) -> tuple[bool, float, float, str]:
     """开仓前置综合风控审批。"""
     if risk_state.get("system_halted"):
@@ -202,7 +208,13 @@ def check_entry_risk(
             f"已达全账户并发持仓上限 ({cfg.max_concurrent_positions} 仓)",
         )
 
-    ok_fund, fund_msg = check_funding_rate_filter(side, funding_rate, next_funding_ms, now_ms)
+    ok_fund, fund_msg = check_funding_rate_filter(
+        side,
+        funding_rate,
+        next_funding_ms,
+        now_ms,
+        extreme_negative_rate=extreme_negative_rate,
+    )
     if not ok_fund:
         return False, 0.0, 0.0, fund_msg
 

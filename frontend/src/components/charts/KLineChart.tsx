@@ -24,7 +24,7 @@ import {
   getChartTheme,
   type ChartTheme,
 } from "@/utils/chartTheme";
-import { formatPrice, formatVolume } from "@/utils/format";
+import { formatPrice, formatVolume, getPricePrecision } from "@/utils/format";
 import {
   calcBollingerBands,
   calcDonchian,
@@ -88,6 +88,19 @@ interface KLineChartProps {
   onChartReady?: (handle: KLineChartHandle | null) => void;
 }
 
+function buildPriceFormat(precision: number): {
+  type: "price";
+  precision: number;
+  minMove: number;
+} {
+  const p = Math.max(0, Math.min(10, Math.floor(precision)));
+  return {
+    type: "price",
+    precision: p,
+    minMove: Number((10 ** -p).toFixed(p)),
+  };
+}
+
 function formatMarkerText(side: string): string {
   switch (side.toUpperCase()) {
     case "OPEN_LONG":
@@ -143,11 +156,29 @@ export function KLineChart({
   const onChartReadyRef = useRef(onChartReady);
   const themeRef = useRef<ChartTheme>(getChartTheme());
   const lastFitTargetRef = useRef<string>("");
+  const pricePrecisionRef = useRef<number>(2);
 
   symbolRef.current = symbol;
   intervalRef.current = interval;
   indicatorsRef.current = indicators;
   onChartReadyRef.current = onChartReady;
+
+  const applyPricePrecision = useCallback((refPrice: number | null | undefined) => {
+    const nextPrecision = getPricePrecision(refPrice);
+    if (nextPrecision === pricePrecisionRef.current) return;
+    pricePrecisionRef.current = nextPrecision;
+    const fmt = buildPriceFormat(nextPrecision);
+    candleSeriesRef.current?.applyOptions({ priceFormat: fmt });
+    for (const overlay of Object.values(overlaySeriesRef.current)) {
+      overlay?.applyOptions({ priceFormat: fmt });
+    }
+    const macdGroup = macdSeriesRef.current;
+    if (macdGroup) {
+      macdGroup.hist.applyOptions({ priceFormat: fmt });
+      macdGroup.dif.applyOptions({ priceFormat: fmt });
+      macdGroup.dea.applyOptions({ priceFormat: fmt });
+    }
+  }, []);
 
   const renderLegend = useCallback((bar: KLineBar | null) => {
     const symNode = legendSymbolRef.current;
@@ -297,6 +328,7 @@ export function KLineChart({
       candleSeriesRef.current = null;
       volSeriesRef.current = null;
       chartRef.current = null;
+      pricePrecisionRef.current = 2;
       chart.remove();
     };
   }, [renderLegend]);
@@ -323,6 +355,11 @@ export function KLineChart({
     });
     barsBySecRef.current = nextMap;
     const tail = bars.length > 0 ? bars[bars.length - 1] : null;
+    const refBar =
+      tail && tail.close > 0
+        ? tail
+        : [...bars].reverse().find((b) => b.close > 0) ?? null;
+    applyPricePrecision(refBar?.close);
     latestBarRef.current = tail;
     latestBarSecRef.current = tail ? toUtcSec(tail.ts) : 0;
     renderLegend(latestBarRef.current);
@@ -340,7 +377,7 @@ export function KLineChart({
       lastFitTargetRef.current = fitKey;
       chart.timeScale().fitContent();
     }
-  }, [bars, symbol, market, interval, renderLegend]);
+  }, [bars, symbol, market, interval, renderLegend, applyPricePrecision]);
 
   // 2) 成交量显隐切换（不重建 K 线与副图）
   useEffect(() => {
@@ -380,6 +417,7 @@ export function KLineChart({
         color,
         lineWidth,
         lineStyle: style,
+        priceFormat: buildPriceFormat(pricePrecisionRef.current),
         priceLineVisible: false,
         lastValueVisible: false,
         crosshairMarkerVisible: false,
@@ -423,21 +461,34 @@ export function KLineChart({
         macdSeriesRef.current.dif.setData(macd.dif);
         macdSeriesRef.current.dea.setData(macd.dea);
       } else {
+        const macdPriceFormat = buildPriceFormat(pricePrecisionRef.current);
         const histS = chart.addSeries(
           HistogramSeries,
-          { priceLineVisible: false, lastValueVisible: false },
+          { priceFormat: macdPriceFormat, priceLineVisible: false, lastValueVisible: false },
           1
         );
         histS.setData(macd.hist);
         const difS = chart.addSeries(
           LineSeries,
-          { color: theme.warn, lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+          {
+            color: theme.warn,
+            lineWidth: 1,
+            priceFormat: macdPriceFormat,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          },
           1
         );
         difS.setData(macd.dif);
         const deaS = chart.addSeries(
           LineSeries,
-          { color: theme.accent, lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+          {
+            color: theme.accent,
+            lineWidth: 1,
+            priceFormat: macdPriceFormat,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          },
           1
         );
         deaS.setData(macd.dea);
@@ -551,6 +602,7 @@ export function KLineChart({
       }
 
       barsBySecRef.current.set(t, evt.bar);
+      applyPricePrecision(evt.bar.close);
       latestBarRef.current = evt.bar;
       latestBarSecRef.current = t;
       renderLegend(evt.bar);
@@ -611,7 +663,7 @@ export function KLineChart({
         // 忽略图表切换瞬间的乱序时间戳异常
       }
     });
-  }, [live, symbol, market, interval, renderLegend]);
+  }, [live, symbol, market, interval, renderLegend, applyPricePrecision]);
 
   return (
     <div className="relative h-full w-full min-h-[180px] overflow-hidden">

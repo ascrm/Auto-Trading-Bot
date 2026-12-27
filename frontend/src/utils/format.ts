@@ -19,6 +19,13 @@ function priceDecimalPlaces(d: Decimal): number {
   return Math.min(10, Math.max(6, Math.max(0, -d.e - 1) + 4));
 }
 
+export function getPricePrecision(val: number | string | null | undefined): number {
+  if (val === null || val === undefined || val === "") return 2;
+  const d = toDec(val, "NaN");
+  if (!d.isFinite() || d.lte(0)) return 2;
+  return priceDecimalPlaces(d);
+}
+
 export function formatPriceRaw(val: number | string | null | undefined): string {
   if (val === null || val === undefined || val === "") return "--";
   const d = toDec(val, "NaN");

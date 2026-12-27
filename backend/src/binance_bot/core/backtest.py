@@ -5,8 +5,8 @@ from datetime import UTC, datetime
 from binance_bot.config import BotConfig
 from binance_bot.core.risk import calc_position_sizing, check_funding_rate_filter, evaluate_drawdown_guards
 from binance_bot.core.strategy import (
-    S1_COOLDOWN_MS,
-    S2B_COOLDOWN_MS,
+    S1Params,
+    S2Params,
     calc_atr,
     compute_chart_indicators,
     evaluate_position_exit,
@@ -40,12 +40,16 @@ def _short_reject_label(reason: str) -> str:
         return "15m涨幅不符"
     if "近 12 根新高" in reason:
         return "未破3h新高"
+    if "根新高" in reason:
+        return "未破新高"
     if "主动买卖比" in reason:
         return "买卖比不达标"
     if "24h 涨幅/成交额" in reason:
         return "24h涨幅/量不足"
     if "前 4 根低点" in reason:
         return "未破4根低点"
+    if "根低点" in reason:
+        return "未破低点"
     if "回落" in reason:
         return "高点回落不符"
     if "资金费率" in reason:
@@ -157,16 +161,46 @@ def simulate_s1_backtest(
     progress_cb: Callable[[float], None] | None = None,
     funding_hist: list[dict] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    *,
+    market: str = "futures",
+    enable_drawdown_guard: bool = True,
+    short_funding_block_rate: float = -0.002,
+    s1_params: S1Params | None = None,
 ) -> dict:
     """策略一历史回测：与实盘共用唐奇安指标、以损定仓、滑点手续费、资金费率与两级回撤风控。"""
     if initial_usdt < 10.0:
         raise ValueError("初始资金不能低于 10 USDT")
-    if len(candles) < 210:
-        raise ValueError("策略一回测至少需要 210 根历史 K 线预热 EMA200")
+    p = s1_params or S1Params()
+    start_idx = p.warmup_bars
+    if len(candles) < start_idx + 10:
+        raise ValueError(f"策略一回测至少需要 {start_idx + 10} 根历史 K 线预热指标")
 
-    ind = compute_chart_indicators(candles)
+    is_spot = str(market or "futures").lower() == "spot"
+    eff_enable_short = False if is_spot else enable_short
+    eff_cfg = (
+        cfg.model_copy(
+            update={
+                "leverage": 1,
+                "max_notional_equity_ratio": min(float(cfg.max_notional_equity_ratio), 1.0),
+            }
+        )
+        if is_spot
+        else cfg
+    )
+    cooldown_ms = int(round(max(0.0, p.cooldown_hours) * 3_600_000))
+
+    ind = compute_chart_indicators(
+        candles,
+        ema_period=p.ema_period,
+        dc_entry_period=p.dc_entry_period,
+        dc_exit_period=p.dc_exit_period,
+        atr_period=p.atr_period,
+        adx_period=p.adx_period,
+        vol_ma_period=p.vol_ma_period,
+    )
     fund_sorted = sorted(funding_hist or [], key=lambda x: int(x["ts"]))
     fund_ptr = 0
+    cur_funding_rate: float | None = None
     step_ms = int(candles[1]["ts"]) - int(candles[0]["ts"]) if len(candles) > 1 else 3_600_000
     step_ms = max(60_000, step_ms)
 
@@ -188,10 +222,9 @@ def simulate_s1_backtest(
     closed_pnls: list[float] = []
     equity_curve: list[dict] = []
 
-    start_idx = 200
     end_idx = len(candles) - 1
-    fee_rate = float(cfg.fee_rate)
-    slip = float(cfg.slippage_rate)
+    fee_rate = float(eff_cfg.fee_rate)
+    slip = float(eff_cfg.slippage_rate)
 
     def _close_pos(bar_ts: int, raw_price: float, reason: str, is_sl: bool, *, is_liq: bool = False) -> None:
         nonlocal cash, pos, total_fees
@@ -226,8 +259,8 @@ def simulate_s1_backtest(
                 "reason": reason,
             }
         )
-        if is_sl:
-            cooldowns[f"s1:{symbol}:{pos['side']}"] = bar_ts + S1_COOLDOWN_MS
+        if is_sl and cooldown_ms > 0:
+            cooldowns[f"s1:{symbol}:{pos['side']}"] = bar_ts + cooldown_ms
         pos = None
 
     total_steps = max(1, end_idx - start_idx + 1)
@@ -243,18 +276,23 @@ def simulate_s1_backtest(
         low = float(bar["low"])
         close = float(bar["close"])
 
-        while fund_ptr < len(fund_sorted) and int(fund_sorted[fund_ptr]["ts"]) <= bar_close_ts:
-            f_rate = float(fund_sorted[fund_ptr]["rate"])
-            if pos is not None:
-                fee_amt = float(pos["qty"]) * close * f_rate
-                delta = -fee_amt if pos["side"] == "LONG" else fee_amt
-                cash += delta
-                funding_pnl += delta
-            fund_ptr += 1
+        if not is_spot:
+            while fund_ptr < len(fund_sorted) and int(fund_sorted[fund_ptr]["ts"]) <= bar_close_ts:
+                f_rate = float(fund_sorted[fund_ptr]["rate"])
+                cur_funding_rate = f_rate
+                if pos is not None:
+                    fee_amt = float(pos["qty"]) * close * f_rate
+                    delta = -fee_amt if pos["side"] == "LONG" else fee_amt
+                    cash += delta
+                    funding_pnl += delta
+                fund_ptr += 1
 
         if pos is not None:
-            liq_px = _isolated_liq_price(float(pos["entry_price"]), pos["side"], int(cfg.leverage))
-            hit_liq = (pos["side"] == "LONG" and low <= liq_px) or (pos["side"] == "SHORT" and high >= liq_px)
+            hit_liq = False
+            liq_px = 0.0
+            if not is_spot:
+                liq_px = _isolated_liq_price(float(pos["entry_price"]), pos["side"], int(eff_cfg.leverage))
+                hit_liq = (pos["side"] == "LONG" and low <= liq_px) or (pos["side"] == "SHORT" and high >= liq_px)
             if hit_liq:
                 _close_pos(ts, liq_px, "触发逐仓强平", True, is_liq=True)
             else:
@@ -270,34 +308,51 @@ def simulate_s1_backtest(
                 else:
                     pos["peak_price"] = max(float(pos["peak_price"]), high)
                     pos["trough_price"] = min(float(pos["trough_price"]), low)
-                    dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=i, indicators=ind)
+                    dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=i, indicators=ind, params=p)
                     if dec.action == "UPDATE_SL" and dec.new_sl is not None:
                         pos["stop_loss"] = dec.new_sl
 
         equity = cash + _unrealized_pnl(pos, close)
-        risk_state = evaluate_drawdown_guards(cfg, risk_state, equity, _utc_date(ts))
-        if risk_state["kill_switch_triggered"]:
-            if pos is not None:
-                _close_pos(ts, close, "触发峰值最大回撤熔断全平", False)
-            risk_state["system_halted"] = True
-            equity = cash
+        if enable_drawdown_guard:
+            risk_state = evaluate_drawdown_guards(eff_cfg, risk_state, equity, _utc_date(ts))
+            if risk_state["kill_switch_triggered"]:
+                if pos is not None:
+                    _close_pos(ts, close, "触发峰值最大回撤熔断全平", False)
+                risk_state["system_halted"] = True
+                equity = cash
 
         if (
             pos is None
             and not risk_state["system_halted"]
             and not risk_state["daily_breaker_active"]
         ):
-            sig = evaluate_s1_entry(symbol, candles, enable_short=enable_short, bar_idx=i, indicators=ind)
+            sig = evaluate_s1_entry(
+                symbol,
+                candles,
+                enable_short=eff_enable_short,
+                bar_idx=i,
+                indicators=ind,
+                params=p,
+            )
             if sig.action in ("OPEN_LONG", "OPEN_SHORT"):
                 side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
                 cd_key = f"s1:{symbol}:{side}"
-                if ts >= int(cooldowns.get(cd_key) or 0):
+                ok_fund = True
+                if not is_spot:
+                    ok_fund, _ = check_funding_rate_filter(
+                        side,
+                        cur_funding_rate,
+                        None,
+                        bar_close_ts,
+                        extreme_negative_rate=short_funding_block_rate,
+                    )
+                if ts >= int(cooldowns.get(cd_key) or 0) and ok_fund:
                     fill_price = _apply_slippage(sig.entry_price, side, True, slip)
                     ok, notional, margin, _ = calc_position_sizing(
                         total_equity=equity,
                         entry_price=fill_price,
                         stop_loss_price=sig.stop_loss,
-                        cfg=cfg,
+                        cfg=eff_cfg,
                         available_margin=cash,
                     )
                     if ok:
@@ -384,17 +439,30 @@ def simulate_s2_backtest(
     cfg: BotConfig,
     progress_cb: Callable[[float], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    *,
+    enable_drawdown_guard: bool = True,
+    short_funding_block_rate: float = -0.002,
+    s2_params: S2Params | None = None,
 ) -> dict:
     """策略二历史回测：严格按时间戳向前对齐 OI、主动买卖比与资金费率结算。"""
     if initial_usdt < 10.0:
         raise ValueError("初始资金不能低于 10 USDT")
-    if len(candles_15m) < 120:
-        raise ValueError("策略二回测至少需要 120 根 15m 历史 K 线")
+    p = s2_params or S2Params()
+    start_idx = max(
+        96,
+        p.atr_period + 2,
+        p.s2a_breakout_lookback + 2,
+        p.s2b_break_low_lookback + 2,
+        p.s2b_stall_bars + 2,
+    )
+    if len(candles_15m) < start_idx + 24:
+        raise ValueError(f"策略二回测至少需要 {start_idx + 24} 根 15m 历史 K 线")
 
+    s2b_cooldown_ms = int(round(max(0.0, p.s2b_cooldown_hours) * 3_600_000))
     oi_sorted = sorted(oi_hist, key=lambda x: int(x["ts"]))
     ratio_sorted = sorted(taker_ratio_hist, key=lambda x: int(x["ts"]))
     fund_sorted = sorted(funding_hist, key=lambda x: int(x["ts"]))
-    atr_series = calc_atr(candles_15m, 14)
+    atr_series = calc_atr(candles_15m, p.atr_period)
 
     cash = float(initial_usdt)
     pos: dict | None = None
@@ -422,7 +490,6 @@ def simulate_s2_backtest(
     fund_ptr = 0
     cur_funding_rate = 0.0
 
-    start_idx = 96
     end_idx = len(candles_15m) - 1
     fee_rate = float(cfg.fee_rate)
     slip = float(cfg.slippage_rate)
@@ -476,8 +543,8 @@ def simulate_s2_backtest(
             }
         )
         if ratio >= 0.999:
-            if is_sl and pos["strategy"] == "s2b_exhaustion_short":
-                cooldowns[f"s2b:{symbol}:SHORT"] = bar_ts + S2B_COOLDOWN_MS
+            if is_sl and pos["strategy"] == "s2b_exhaustion_short" and s2b_cooldown_ms > 0:
+                cooldowns[f"s2b:{symbol}:SHORT"] = bar_ts + s2b_cooldown_ms
             pos = None
         else:
             pos["qty"] = full_qty - close_qty
@@ -538,6 +605,7 @@ def simulate_s2_backtest(
                 current_oi=latest_oi,
                 bar_high=high,
                 bar_low=low,
+                s2_params=p,
             )
             if dec.action == "CLOSE_ALL":
                 if dec.reason.startswith("触发") and float(pos["stop_loss"]) > 0:
@@ -558,13 +626,13 @@ def simulate_s2_backtest(
                     exit_raw = close
                 _close_part(ts, exit_raw, 1.0, dec.reason, dec.is_stop_loss)
             elif dec.action == "PARTIAL_CLOSE_50":
-                target_px = float(pos["entry_price"]) - 2.0 * abs(
+                target_px = float(pos["entry_price"]) - p.s2b_partial_r * abs(
                     float(pos["entry_price"]) - float(pos["init_stop_loss"])
                 )
                 exit_raw = max(low, min(high, min(bar_open, target_px)))
                 if dec.new_sl is not None:
                     pos["stop_loss"] = dec.new_sl
-                _close_part(ts, exit_raw, 0.5, dec.reason, False)
+                _close_part(ts, exit_raw, dec.close_ratio, dec.reason, False)
                 if pos is not None:
                     pos["trough_price"] = min(float(pos["trough_price"]), low)
                     act = float(pos.get("trailing_activation") or 0.0)
@@ -586,12 +654,13 @@ def simulate_s2_backtest(
                     pos["trailing_activated"] = True
 
         equity = cash + _unrealized_pnl(pos, close)
-        risk_state = evaluate_drawdown_guards(cfg, risk_state, equity, _utc_date(ts))
-        if risk_state["kill_switch_triggered"]:
-            if pos is not None:
-                _close_part(ts, close, 1.0, "触发峰值最大回撤熔断全平", False)
-            risk_state["system_halted"] = True
-            equity = cash
+        if enable_drawdown_guard:
+            risk_state = evaluate_drawdown_guards(cfg, risk_state, equity, _utc_date(ts))
+            if risk_state["kill_switch_triggered"]:
+                if pos is not None:
+                    _close_part(ts, close, 1.0, "触发峰值最大回撤熔断全平", False)
+                risk_state["system_halted"] = True
+                equity = cash
 
         if (
             pos is None
@@ -601,7 +670,14 @@ def simulate_s2_backtest(
             sig = None
             if run_2a:
                 cand = evaluate_s2a_entry(
-                    symbol, candles_15m, oi_vals, ratio_vals, cur_funding_rate, bar_idx=i, atr_series=atr_series
+                    symbol,
+                    candles_15m,
+                    oi_vals,
+                    ratio_vals,
+                    cur_funding_rate,
+                    bar_idx=i,
+                    atr_series=atr_series,
+                    params=p,
                 )
                 if cand.action == "OPEN_LONG":
                     sig = cand
@@ -623,7 +699,8 @@ def simulate_s2_backtest(
                     qvol_24h,
                     bar_idx=i,
                     atr_series=atr_series,
-                    min_quote_volume=cfg.s2_min_quote_volume,
+                    min_quote_volume=p.min_quote_volume_24h,
+                    params=p,
                 )
                 if cand.action == "OPEN_SHORT":
                     sig = cand
@@ -634,7 +711,13 @@ def simulate_s2_backtest(
                 side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
                 cd_key = f"s2b:{symbol}:SHORT"
                 ok_cd = (sig.strategy != "s2b_exhaustion_short") or (ts >= int(cooldowns.get(cd_key) or 0))
-                ok_fund, _ = check_funding_rate_filter(side, cur_funding_rate, None, bar_close_ts)
+                ok_fund, _ = check_funding_rate_filter(
+                    side,
+                    cur_funding_rate,
+                    None,
+                    bar_close_ts,
+                    extreme_negative_rate=short_funding_block_rate,
+                )
                 if ok_cd and ok_fund:
                     fill_price = _apply_slippage(sig.entry_price, side, True, slip)
                     ok, notional, margin, _ = calc_position_sizing(
