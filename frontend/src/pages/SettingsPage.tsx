@@ -20,6 +20,7 @@ import {
   fetchSettings,
   fetchTradingSnapshot,
   testConnection,
+  testLlmConnection,
   updateSettings,
 } from "@/api/endpoints";
 import { Badge } from "@/components/ui/badge";
@@ -47,7 +48,7 @@ import { wsClient } from "@/services/wsClient";
 import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore, type MockDisconnectMode } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
-import type { SettingsResponse, TestConnectionResponse } from "@/types/ledger";
+import type { SettingsResponse, TestConnectionResponse, TestLlmResponse } from "@/types/ledger";
 import type { TradingMode } from "@/types/trading";
 import { cn } from "@/utils/cn";
 import { formatFullTime } from "@/utils/format";
@@ -64,6 +65,14 @@ const settingsSchema = z.object({
   testnetApiKey: z.string(),
   testnetApiSecret: z.string(),
   notifyWebhookUrl: z.string(),
+  optLlmBaseUrl: z.string(),
+  optLlmApiKey: z.string(),
+  optLlmModel: z.string(),
+  optLlmTimeoutSec: z.coerce
+    .number({ invalid_type_error: "请输入数字" })
+    .int("须为整数")
+    .min(10, "超时范围 10–300 秒")
+    .max(300, "超时范围 10–300 秒"),
   paper_initial_usdt: z.coerce
     .number({ invalid_type_error: "请输入数字" })
     .min(10, "模拟盘初始本金至少 10 USDT"),
@@ -141,6 +150,10 @@ const FIELD_SECTION_MAP: Partial<Record<keyof SettingsFormValues, SectionId>> = 
   apiSecret: "account",
   testnetApiKey: "account",
   testnetApiSecret: "account",
+  optLlmBaseUrl: "account",
+  optLlmApiKey: "account",
+  optLlmModel: "account",
+  optLlmTimeoutSec: "account",
   notifyWebhookUrl: "notify",
 };
 
@@ -199,6 +212,10 @@ function buildFormValues(data: SettingsResponse): SettingsFormValues {
     testnetApiKey: data.testnetApiKeyMasked,
     testnetApiSecret: data.testnetApiSecretMasked,
     notifyWebhookUrl: data.notifyWebhookUrlMasked,
+    optLlmBaseUrl: data.optLlmBaseUrl ?? "",
+    optLlmApiKey: data.optLlmApiKeyMasked ?? "",
+    optLlmModel: data.optLlmModel ?? "deepseek-chat",
+    optLlmTimeoutSec: data.optLlmTimeoutSec ?? 90,
     paper_initial_usdt: c.paper_initial_usdt,
     leverage: c.leverage,
     risk_per_trade_pct: c.risk_per_trade_pct,
@@ -240,6 +257,8 @@ export function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestConnectionResponse | null>(null);
+  const [testingLlm, setTestingLlm] = useState(false);
+  const [llmTestResult, setLlmTestResult] = useState<TestLlmResponse | null>(null);
   const [endpointErrors, setEndpointErrors] = useState<{ rest?: string; ws?: string }>({});
 
   const mockMode = useSystemStore((s) => s.mockMode);
@@ -274,6 +293,10 @@ export function SettingsPage() {
       testnetApiKey: "",
       testnetApiSecret: "",
       notifyWebhookUrl: "",
+      optLlmBaseUrl: "",
+      optLlmApiKey: "",
+      optLlmModel: "deepseek-chat",
+      optLlmTimeoutSec: 90,
       paper_initial_usdt: 500,
       leverage: 3,
       risk_per_trade_pct: 2,
@@ -346,7 +369,11 @@ export function SettingsPage() {
       dirtyFields.apiSecret ||
       dirtyFields.testnetApiKey ||
       dirtyFields.testnetApiSecret ||
-      dirtyFields.notifyWebhookUrl
+      dirtyFields.notifyWebhookUrl ||
+      dirtyFields.optLlmBaseUrl ||
+      dirtyFields.optLlmApiKey ||
+      dirtyFields.optLlmModel ||
+      dirtyFields.optLlmTimeoutSec
   );
   const errors = form.formState.errors;
 
@@ -411,6 +438,10 @@ export function SettingsPage() {
         testnetApiKey: secretToSend(values.testnetApiKey),
         testnetApiSecret: secretToSend(values.testnetApiSecret),
         notifyWebhookUrl: secretToSend(values.notifyWebhookUrl),
+        optLlmBaseUrl: values.optLlmBaseUrl.trim(),
+        optLlmApiKey: secretToSend(values.optLlmApiKey),
+        optLlmModel: values.optLlmModel.trim() || "deepseek-chat",
+        optLlmTimeoutSec: values.optLlmTimeoutSec,
         config: {
           mode: values.mode,
           paper_initial_usdt: values.paper_initial_usdt,
@@ -476,6 +507,23 @@ export function SettingsPage() {
       toast.error(err instanceof Error ? err.message : "测试连接失败");
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleTestLlm = async () => {
+    setTestingLlm(true);
+    try {
+      const res = await testLlmConnection();
+      setLlmTestResult(res);
+      if (res.ok) {
+        toast.success(res.message);
+      } else {
+        toast.warning(res.message);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "测试 AI 模型失败");
+    } finally {
+      setTestingLlm(false);
     }
   };
 
@@ -910,6 +958,67 @@ export function SettingsPage() {
                     <div className="mt-4 space-y-6">
                       {/* 小节 1：网络与前端网关 */}
                       <div className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-xs font-semibold text-muted">AI 优化诊断模型（OpenAI 兼容，密钥仅存 .env）</h3>
+                          <Button type="button" variant="secondary" size="xs" loading={testingLlm} onClick={handleTestLlm}>
+                            {!testingLlm ? <Wifi className="h-3 w-3" /> : null}
+                            测试 AI 模型
+                          </Button>
+                        </div>
+                        <div className="grid gap-3 md:grid-cols-2">
+                          <div className="space-y-1.5">
+                            <label className="text-xs font-medium text-muted">API Base URL</label>
+                            <Input
+                              placeholder="https://api.deepseek.com/v1"
+                              className="num"
+                              {...form.register("optLlmBaseUrl")}
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-xs font-medium text-muted">API Key（脱敏回显，留空保留）</label>
+                            <Input
+                              passwordToggle
+                              placeholder="未配置"
+                              className="num"
+                              {...form.register("optLlmApiKey")}
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-xs font-medium text-muted">模型名称</label>
+                            <Input
+                              placeholder="deepseek-chat / deepseek-reasoner"
+                              className="num"
+                              {...form.register("optLlmModel")}
+                            />
+                          </div>
+                          <FormField label="请求超时 (秒)" error={errors.optLlmTimeoutSec?.message}>
+                            <Controller
+                              control={form.control}
+                              name="optLlmTimeoutSec"
+                              render={({ field }) => (
+                                <NumberInput
+                                  value={field.value}
+                                  onValueChange={(val) => field.onChange(val)}
+                                  min={10}
+                                  max={300}
+                                  integer
+                                  unit="秒"
+                                />
+                              )}
+                            />
+                          </FormField>
+                        </div>
+                        {llmTestResult ? (
+                          <div className="flex flex-wrap items-center gap-2 rounded border border-line bg-elevated/40 px-3 py-2 text-xs">
+                            <Badge variant={llmTestResult.ok ? "up" : "down"}>
+                              {llmTestResult.ok ? "AI 连通正常" : "AI 连接异常"}
+                            </Badge>
+                            <span className="num text-muted">{llmTestResult.message}</span>
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div className="space-y-3 border-t border-line-subtle pt-4">
                         <h3 className="text-xs font-semibold text-muted">网络与前端网关</h3>
                         <div className="max-w-md space-y-1.5">
                           <label className="text-xs font-medium text-muted">HTTP 代理地址</label>
@@ -1093,7 +1202,12 @@ export function SettingsPage() {
               <>
                 {/* 常用区：去框化策略开关列表 */}
                 <section className="space-y-2">
-                  <h3 className="text-xs font-semibold text-muted">策略运行开关</h3>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-muted">策略运行开关</h3>
+                    <span className="num text-[11px] text-muted">
+                      当前 S1 参数包：{settingsQuery.data?.config?.active_s1_profile_id || "默认 S1Params"}
+                    </span>
+                  </div>
                   <div className="divide-y divide-line-subtle">
                     {switchRow("enable_s1_donchian", "顺势突破追踪")}
                     {switchRow("s1_enable_short", "允许顺势做空", {

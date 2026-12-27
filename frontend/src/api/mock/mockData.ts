@@ -476,6 +476,7 @@ export const MOCK_STRATEGIES: BacktestStrategyMeta[] = [
     markets: ["futures"],
     summary: "盯合约主力资金异动：2A 抓 OI 激增+买盘占优的轧空做多，2B 抓暴涨 ≥25% 后滞涨撤退确认做空。",
     paramsSchema: [
+      { key: "timeframe", label: "周期", type: "select", options: ["5m", "15m", "1h", "4h"], default: "15m" },
       { key: "days", label: "回测天数", type: "select", options: [3, 7, 14, 28], default: 7 },
       { key: "enable2a", label: "主力轧空（做多）", type: "boolean", default: true },
       { key: "enable2b", label: "高位撤退（做空）", type: "boolean", default: true },
@@ -536,7 +537,8 @@ export const MOCK_STRATEGIES: BacktestStrategyMeta[] = [
 
 export function generateMockBacktestResult(cfg: Partial<BacktestConfig>): BacktestResult {
   const symbol = (cfg.symbol || "ETHUSDT").replace("/", "").toUpperCase();
-  const interval: KLineInterval = cfg.strategy === "s2_oi_funding" ? "15m" : (cfg.timeframe || "1h");
+  const interval: KLineInterval =
+    cfg.timeframe || (cfg.strategy === "s2_oi_funding" ? "15m" : "1h");
   const initialUsdt = Number(cfg.initialUsdt || 500);
   const barCount = Math.min(5000, Math.max(220, Number(cfg.limit || 720)));
   const klines = generateMockKLines(symbol, interval, barCount);

@@ -104,6 +104,7 @@ export interface BotConfigDTO {
   s2_min_quote_volume: number;
   include_watchlist_in_scan: boolean;
   s1_pool: string[];
+  active_s1_profile_id?: string | null;
   poll_interval_sec: number;
   notify_on_fill: boolean;
   notify_on_stop_loss: boolean;
@@ -121,6 +122,10 @@ export interface SettingsResponse {
   testnetApiSecretMasked: string;
   proxy: string;
   notifyWebhookUrlMasked: string;
+  optLlmBaseUrl?: string;
+  optLlmApiKeyMasked?: string;
+  optLlmModel?: string;
+  optLlmTimeoutSec?: number;
   redisUrl: string;
   gatewayHost: string;
   gatewayPort: number;
@@ -138,6 +143,10 @@ export interface SettingsUpdateRequest {
   testnetApiSecret?: string;
   proxy?: string;
   notifyWebhookUrl?: string;
+  optLlmBaseUrl?: string;
+  optLlmApiKey?: string;
+  optLlmModel?: string;
+  optLlmTimeoutSec?: number;
 }
 
 export interface TestConnectionResponse {
@@ -148,4 +157,12 @@ export interface TestConnectionResponse {
   apiAuthOk: boolean | null;
   webhookOk: boolean | null;
   messages: string[];
+}
+
+export interface TestLlmResponse {
+  ok: boolean;
+  baseUrl: string;
+  model: string;
+  rttMs: number | null;
+  message: string;
 }

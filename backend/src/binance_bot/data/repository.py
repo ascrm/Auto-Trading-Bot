@@ -14,7 +14,14 @@ from typing import Any
 
 import aiosqlite
 
-from binance_bot.config.settings import DB_PATH
+from binance_bot.config.settings import (
+    DB_PATH,
+    flatten_watchlist_groups,
+    migrate_watchlist_to_groups,
+    validate_watchlist,
+    validate_watchlist_groups,
+    validate_watchlist_tags,
+)
 
 NumericValue = Decimal | float | int | str
 
@@ -83,6 +90,11 @@ class TradingRepository:
             self._conn = None
             await conn.close()
             raise
+
+    @property
+    def is_connected(self) -> bool:
+        """返回当前 SQLite 连接是否已建立。"""
+        return self._conn is not None
 
     async def close(self) -> None:
         """关闭数据库连接并重置事务上下文（幂等）。"""
@@ -273,6 +285,179 @@ class TradingRepository:
                 result_json TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS watchlist_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watchlist_group_items (
+                group_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                market TEXT NOT NULL DEFAULT 'futures',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (group_id, symbol, market)
+            );
+
+            CREATE TABLE IF NOT EXISTS watchlist_items (
+                symbol TEXT NOT NULL,
+                market TEXT NOT NULL DEFAULT 'futures',
+                label TEXT NOT NULL DEFAULT '',
+                tag_ids_json TEXT NOT NULL DEFAULT '[]',
+                added_at_ts INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (symbol, market)
+            );
+
+            CREATE TABLE IF NOT EXISTS watchlist_tags (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT 'blue',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS opt_sessions (
+                session_id TEXT PRIMARY KEY,
+                strategy TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                symbols_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                dataset_fingerprint TEXT NOT NULL,
+                dev_start_ms INTEGER NOT NULL,
+                dev_end_ms INTEGER NOT NULL,
+                holdout_end_ms INTEGER NOT NULL,
+                current_round INTEGER NOT NULL DEFAULT 0,
+                max_rounds INTEGER NOT NULL DEFAULT 4,
+                best_trial_id TEXT NOT NULL DEFAULT '',
+                best_score REAL,
+                gate_result_json TEXT NOT NULL DEFAULT '{}',
+                promoted_profile_id TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS opt_rounds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                round_index INTEGER NOT NULL,
+                search_space_json TEXT NOT NULL,
+                best_trial_id TEXT NOT NULL DEFAULT '',
+                best_score REAL,
+                oos_return_pct REAL,
+                oos_max_dd_pct REAL,
+                plateau_score REAL,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                UNIQUE(session_id, round_index)
+            );
+
+            CREATE TABLE IF NOT EXISTS opt_trials (
+                trial_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                round_index INTEGER NOT NULL,
+                trial_kind TEXT NOT NULL,
+                parent_trial_id TEXT NOT NULL DEFAULT '',
+                params_json TEXT NOT NULL,
+                is_metrics_json TEXT NOT NULL,
+                oos_metrics_json TEXT NOT NULL,
+                cost_json TEXT NOT NULL,
+                stress_json TEXT NOT NULL,
+                regime_json TEXT NOT NULL,
+                symbol_json TEXT NOT NULL,
+                neighborhood_json TEXT NOT NULL DEFAULT '{}',
+                equity_curve_json TEXT NOT NULL DEFAULT '[]',
+                single_score REAL,
+                plateau_score REAL,
+                composite_score REAL,
+                passed_hard_gate INTEGER NOT NULL DEFAULT 0,
+                reject_reasons_json TEXT NOT NULL DEFAULT '[]',
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS opt_wfa_folds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trial_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                fold_index INTEGER NOT NULL,
+                is_start_ms INTEGER NOT NULL,
+                is_end_ms INTEGER NOT NULL,
+                oos_start_ms INTEGER NOT NULL,
+                oos_end_ms INTEGER NOT NULL,
+                is_return_pct REAL NOT NULL,
+                oos_return_pct REAL NOT NULL,
+                oos_max_dd_pct REAL NOT NULL,
+                oos_trades INTEGER NOT NULL,
+                oos_profit_factor REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS opt_trades (
+                trade_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                trial_id TEXT NOT NULL,
+                split TEXT NOT NULL,
+                fold_index INTEGER NOT NULL DEFAULT 0,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                regime TEXT NOT NULL,
+                entry_ts INTEGER NOT NULL,
+                exit_ts INTEGER NOT NULL,
+                hold_hours REAL NOT NULL,
+                entry_price REAL NOT NULL,
+                exit_price REAL NOT NULL,
+                qty REAL NOT NULL,
+                notional REAL NOT NULL,
+                fee_usdt REAL NOT NULL,
+                slippage_usdt REAL NOT NULL,
+                funding_usdt REAL NOT NULL,
+                gross_pnl REAL NOT NULL,
+                net_pnl REAL NOT NULL,
+                r_multiple REAL NOT NULL,
+                entry_atr_pct REAL NOT NULL,
+                entry_adx REAL NOT NULL,
+                stretch_atr REAL NOT NULL,
+                entry_reason TEXT NOT NULL,
+                exit_reason TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS opt_ai_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                round_index INTEGER NOT NULL,
+                attempt INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                prompt_summary_json TEXT NOT NULL,
+                tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                raw_response TEXT NOT NULL,
+                parsed_decision_json TEXT NOT NULL DEFAULT '{}',
+                validation_errors_json TEXT NOT NULL DEFAULT '[]',
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS opt_holdout_audits (
+                dataset_fingerprint TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                symbols_json TEXT NOT NULL,
+                dev_end_ms INTEGER NOT NULL,
+                holdout_end_ms INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                candidate_trial_id TEXT NOT NULL DEFAULT '',
+                candidate_params_json TEXT NOT NULL DEFAULT '{}',
+                holdout_metrics_json TEXT NOT NULL DEFAULT '{}',
+                holdout_stress_json TEXT NOT NULL DEFAULT '{}',
+                holdout_equity_json TEXT NOT NULL DEFAULT '[]',
+                passed INTEGER NOT NULL DEFAULT 0,
+                reject_reasons_json TEXT NOT NULL DEFAULT '[]',
+                created_at_ms INTEGER NOT NULL,
+                unsealed_at_ms INTEGER
+            );
             """
         )
 
@@ -316,6 +501,30 @@ class TradingRepository:
                 ON logs (level, ts_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_backtest_created
                 ON backtest_runs (created_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_watchlist_groups_order
+                ON watchlist_groups (sort_order ASC);
+            CREATE INDEX IF NOT EXISTS idx_watchlist_group_items_group_order
+                ON watchlist_group_items (group_id, sort_order ASC);
+            CREATE INDEX IF NOT EXISTS idx_watchlist_items_order
+                ON watchlist_items (sort_order ASC);
+            CREATE INDEX IF NOT EXISTS idx_watchlist_tags_order
+                ON watchlist_tags (sort_order ASC);
+            CREATE INDEX IF NOT EXISTS idx_opt_sessions_created
+                ON opt_sessions (created_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_opt_rounds_session
+                ON opt_rounds (session_id, round_index);
+            CREATE INDEX IF NOT EXISTS idx_opt_trials_session_round
+                ON opt_trials (session_id, round_index);
+            CREATE INDEX IF NOT EXISTS idx_opt_wfa_folds_trial
+                ON opt_wfa_folds (trial_id, fold_index);
+            CREATE INDEX IF NOT EXISTS idx_opt_trades_trial_split_pnl
+                ON opt_trades (trial_id, split, net_pnl);
+            CREATE INDEX IF NOT EXISTS idx_opt_trades_session_split
+                ON opt_trades (session_id, split);
+            CREATE INDEX IF NOT EXISTS idx_opt_ai_decisions_session
+                ON opt_ai_decisions (session_id, round_index, attempt);
+            CREATE INDEX IF NOT EXISTS idx_opt_holdout_strategy
+                ON opt_holdout_audits (strategy, status);
             """
         )
 
@@ -1101,3 +1310,239 @@ class TradingRepository:
             eq_deleted += max(0, int(eq_ds_cur.rowcount or 0))
 
         return {"logs_deleted": logs_deleted, "equity_deleted": eq_deleted}
+
+    async def _read_watchlist_state(
+        self, conn: aiosqlite.Connection
+    ) -> dict[str, list[dict[str, Any]]] | None:
+        groups_cur = await conn.execute(
+            """
+            SELECT id, name, is_default, sort_order
+            FROM watchlist_groups
+            ORDER BY sort_order ASC, id ASC
+            """
+        )
+        group_rows = await groups_cur.fetchall()
+        # 内置默认「合约」分组始终存在，表空即可精确判定为尚未初始化/迁移
+        if not group_rows:
+            return None
+
+        gi_cur = await conn.execute(
+            """
+            SELECT group_id, symbol, market, sort_order
+            FROM watchlist_group_items
+            ORDER BY group_id ASC, sort_order ASC
+            """
+        )
+        group_items_map: dict[str, list[dict[str, str]]] = {}
+        for row in await gi_cur.fetchall():
+            gid = str(row["group_id"])
+            group_items_map.setdefault(gid, []).append(
+                {
+                    "symbol": str(row["symbol"]),
+                    "market": str(row["market"]),
+                }
+            )
+
+        groups = [
+            {
+                "id": str(row["id"]),
+                "name": str(row["name"]),
+                "isDefault": bool(row["is_default"]),
+                "items": group_items_map.get(str(row["id"]), []),
+            }
+            for row in group_rows
+        ]
+
+        tags_cur = await conn.execute(
+            """
+            SELECT id, name, color, sort_order
+            FROM watchlist_tags
+            ORDER BY sort_order ASC, id ASC
+            """
+        )
+        tags = [
+            {
+                "id": str(row["id"]),
+                "name": str(row["name"]),
+                "color": str(row["color"]),
+                "order": int(row["sort_order"]),
+            }
+            for row in await tags_cur.fetchall()
+        ]
+
+        items_cur = await conn.execute(
+            """
+            SELECT symbol, market, label, tag_ids_json, added_at_ts, sort_order
+            FROM watchlist_items
+            ORDER BY sort_order ASC, symbol ASC
+            """
+        )
+        raw_items: list[dict[str, Any]] = []
+        for row in await items_cur.fetchall():
+            try:
+                parsed_tags = json.loads(str(row["tag_ids_json"]))
+            except (TypeError, ValueError):
+                parsed_tags = []
+            tag_ids = [str(t) for t in parsed_tags if str(t).strip()] if isinstance(parsed_tags, list) else []
+            raw_items.append(
+                {
+                    "symbol": str(row["symbol"]),
+                    "market": str(row["market"]),
+                    "label": str(row["label"]),
+                    "tagIds": tag_ids,
+                    "addedAtTs": int(row["added_at_ts"]),
+                }
+            )
+
+        items = flatten_watchlist_groups(groups, existing_items=raw_items)
+        return {"items": items, "tags": tags, "groups": groups}
+
+    async def _write_watchlist_rows(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        items: list[dict[str, Any]],
+        tags: list[dict[str, Any]],
+        groups: list[dict[str, Any]],
+    ) -> None:
+        now = _now_ms()
+        await conn.execute("DELETE FROM watchlist_group_items")
+        await conn.execute("DELETE FROM watchlist_groups")
+        await conn.execute("DELETE FROM watchlist_items")
+        await conn.execute("DELETE FROM watchlist_tags")
+
+        if groups:
+            await conn.executemany(
+                """
+                INSERT INTO watchlist_groups (id, name, is_default, sort_order, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(group["id"]),
+                        str(group["name"]),
+                        1 if group.get("isDefault") else 0,
+                        idx,
+                        now,
+                    )
+                    for idx, group in enumerate(groups)
+                ],
+            )
+            group_item_rows = [
+                (
+                    str(group["id"]),
+                    str(ref["symbol"]),
+                    str(ref["market"]),
+                    item_idx,
+                )
+                for group in groups
+                for item_idx, ref in enumerate(group.get("items") or [])
+            ]
+            if group_item_rows:
+                await conn.executemany(
+                    """
+                    INSERT INTO watchlist_group_items (group_id, symbol, market, sort_order)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    group_item_rows,
+                )
+
+        if items:
+            await conn.executemany(
+                """
+                INSERT INTO watchlist_items (
+                    symbol, market, label, tag_ids_json, added_at_ts, sort_order, updated_at_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(item["symbol"]),
+                        str(item["market"]),
+                        str(item.get("label") or ""),
+                        json.dumps(item.get("tagIds") or [], ensure_ascii=False),
+                        int(item.get("addedAtTs") or 0),
+                        idx,
+                        now,
+                    )
+                    for idx, item in enumerate(items)
+                ],
+            )
+
+        if tags:
+            await conn.executemany(
+                """
+                INSERT INTO watchlist_tags (id, name, color, sort_order, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(tag["id"]),
+                        str(tag["name"]),
+                        str(tag.get("color") or "blue"),
+                        idx,
+                        now,
+                    )
+                    for idx, tag in enumerate(tags)
+                ],
+            )
+
+    async def get_watchlist_state(self) -> dict[str, list[dict[str, Any]]] | None:
+        """从数据库读取自选分组、分组内币种与元数据；未初始化时返回 None。"""
+        return await self._read_watchlist_state(self._require_conn())
+
+    async def save_watchlist_state(
+        self,
+        *,
+        items: list[dict[str, Any]],
+        tags: list[dict[str, Any]],
+        groups: list[dict[str, Any]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """校验并在单个原子事务中全量替换自选分组、分组下币种、元数据与标签。"""
+        norm_tags = validate_watchlist_tags(tags)
+        norm_groups = validate_watchlist_groups(groups)
+        norm_items = flatten_watchlist_groups(norm_groups, existing_items=items)
+        async with self._write_scope() as conn:
+            await self._write_watchlist_rows(
+                conn,
+                items=norm_items,
+                tags=norm_tags,
+                groups=norm_groups,
+            )
+        return {"items": norm_items, "tags": norm_tags, "groups": norm_groups}
+
+    async def ensure_watchlist_seeded(
+        self,
+        *,
+        fallback_items: list[dict[str, Any]] | None = None,
+        fallback_tags: list[dict[str, Any]] | None = None,
+        fallback_groups: list[dict[str, Any]] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """若自选表为空，则在写锁内将配置数据迁移落库（双检避免多进程重复初始化）。"""
+        existing = await self.get_watchlist_state()
+        if existing is not None:
+            return existing
+
+        async with self._write_scope() as conn:
+            existing = await self._read_watchlist_state(conn)
+            if existing is not None:
+                return existing
+
+            norm_tags = validate_watchlist_tags(fallback_tags or [])
+            if fallback_groups is not None:
+                norm_groups = validate_watchlist_groups(fallback_groups)
+                norm_items = flatten_watchlist_groups(
+                    norm_groups, existing_items=fallback_items or []
+                )
+            else:
+                valid_tag_ids = {t["id"] for t in norm_tags}
+                norm_items = validate_watchlist(fallback_items, valid_tag_ids=valid_tag_ids)
+                norm_groups = migrate_watchlist_to_groups(norm_items, norm_tags)
+
+            await self._write_watchlist_rows(
+                conn,
+                items=norm_items,
+                tags=norm_tags,
+                groups=norm_groups,
+            )
+            return {"items": norm_items, "tags": norm_tags, "groups": norm_groups}

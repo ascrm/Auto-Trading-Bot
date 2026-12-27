@@ -345,7 +345,7 @@ class BacktestRunRequest(CamelModel):
     market: Literal["spot", "futures"] = "futures"
     timeframe: Literal["1m", "5m", "15m", "1h", "4h", "1d"] = "1h"
     limit: int = Field(default=720, ge=220, le=5000)
-    days: int = Field(default=7, ge=2, le=28)
+    days: int = Field(default=7, ge=2, le=180)
     startTs: int | None = None
     endTs: int | None = None
     initialUsdt: float = Field(default=500.0, ge=10.0)
@@ -390,6 +390,9 @@ class BacktestMetricsDTO(CamelModel):
     endTime: str
     oiPoints: int | None = None
     ratioPoints: int | None = None
+    calmarRatio: float | None = None
+    payoffRatio: float | None = None
+    expectancyR: float | None = None
 
 
 class BacktestMarkerDTO(CamelModel):
@@ -471,6 +474,10 @@ class SettingsResponse(CamelModel):
     testnetApiSecretMasked: str = ""
     proxy: str = ""
     notifyWebhookUrlMasked: str = ""
+    optLlmBaseUrl: str = ""
+    optLlmApiKeyMasked: str = ""
+    optLlmModel: str = "deepseek-chat"
+    optLlmTimeoutSec: int = 90
     redisUrl: str = ""
     gatewayHost: str = "127.0.0.1"
     gatewayPort: int = 8000
@@ -488,6 +495,10 @@ class SettingsUpdateRequest(CamelModel):
     testnetApiSecret: str | None = None
     proxy: str | None = None
     notifyWebhookUrl: str | None = None
+    optLlmBaseUrl: str | None = None
+    optLlmApiKey: str | None = None
+    optLlmModel: str | None = None
+    optLlmTimeoutSec: int | None = Field(default=None, ge=10, le=300)
 
 
 class TestConnectionResponse(CamelModel):

@@ -41,6 +41,7 @@ from binance_bot.core.risk import check_entry_risk, check_funding_rate_filter, e
 from binance_bot.core.strategy import (
     S1_COOLDOWN_MS,
     S2B_COOLDOWN_MS,
+    S1Params,
     evaluate_position_exit,
     evaluate_s1_entry,
     evaluate_s1_trailing_sl,
@@ -48,9 +49,11 @@ from binance_bot.core.strategy import (
     evaluate_s2b_entry,
 )
 from binance_bot.data.repository import TradingRepository
+from binance_bot.engine.drift_monitor import PerformanceDriftMonitor
 from binance_bot.engine.health_monitor import HealthMonitor
 from binance_bot.engine.notifier import AlertNotifier
 from binance_bot.engine.reconciler import PositionReconciler
+from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
 from binance_bot.execution.base import (
     ONE,
     ZERO,
@@ -102,6 +105,10 @@ class TradingEngine:
         self.user_data_ws: BinanceUserDataWS | None = None
         self.reconciler: PositionReconciler | None = None
         self.health_monitor: HealthMonitor | None = None
+        self.profile_store = StrategyProfileStore()
+        self._s1_params: S1Params = S1Params()
+        self._s1_baseline: dict[str, Any] = {}
+        self.drift_monitor: PerformanceDriftMonitor | None = None
 
         self.running = False
         self._stop_event = asyncio.Event()
@@ -268,6 +275,17 @@ class TradingEngine:
 
         saved_run = await self.repo.get_state("engine_running")
         self.running = bool(saved_run) and not bool(self.risk_state.get("system_halted"))
+
+    async def _sync_watchlist_from_repo(self) -> None:
+        """从数据库同步自选币种与分组；首次启动表为空时自动从配置迁移落库。"""
+        wl = await self.repo.ensure_watchlist_seeded(
+            fallback_items=self.config.watchlist,
+            fallback_tags=self.config.watchlist_tags,
+            fallback_groups=self.config.watchlist_groups,
+        )
+        self.config.watchlist = wl["items"]
+        self.config.watchlist_tags = wl["tags"]
+        self.config.watchlist_groups = wl["groups"]
 
     async def _save_risk_state(self) -> None:
         if self.risk_state == self._last_saved_risk_state:
@@ -683,11 +701,58 @@ class TradingEngine:
     async def _on_user_status(self, status: str) -> None:
         self.ws_private_state = status
 
+    async def _load_active_s1_profile(self) -> None:
+        """加载并 SHA256 验签激活的 S1 参数包；未配置或校验失败时安全回退默认 S1Params。"""
+        profile_id = (self.config.active_s1_profile_id or "").strip()
+        if not profile_id:
+            self._s1_params = S1Params()
+            self._s1_baseline = {}
+            if self.drift_monitor is not None:
+                self.drift_monitor.update_baseline({})
+            return
+        try:
+            doc = await asyncio.to_thread(self.profile_store.load_and_verify_profile, profile_id)
+            raw_p = doc.get("params") or {}
+            self._s1_params = S1Params(**raw_p)
+            self._s1_baseline = dict(doc.get("oosBaseline") or {})
+            if self.drift_monitor is not None:
+                self.drift_monitor.update_baseline(self._s1_baseline)
+            await self._emit_log("INFO", f"已校验并加载策略一参数包: {profile_id}")
+        except ProfileTamperedError as exc:
+            self._s1_params = S1Params()
+            self._s1_baseline = {}
+            self.config.enable_s1_donchian = False
+            await self._emit_risk_alert("PROFILE_TAMPERED", "CRITICAL", f"参数包防篡改校验失败，已停用 S1：{exc}")
+        except Exception as exc:
+            self._s1_params = S1Params()
+            self._s1_baseline = {}
+            self._logger.warning("load_s1_profile_failed", profile_id=profile_id, error=str(exc))
+
+    async def _pause_strategy_for_drift(self, strategy_id: str) -> None:
+        if strategy_id == "s1_donchian" and self.config.enable_s1_donchian:
+            self.config.enable_s1_donchian = False
+            await asyncio.to_thread(save_config, self.config)
+            await self._emit_log("RISK", "实盘退化触发 L3，已自动暂停 s1_donchian 开新仓（保留已有仓位保护单）")
+            await self._publish_account_snapshot(force=True)
+
     async def start(self) -> None:
         """初始化所有异步资源并启动后台协程组。"""
         await self.repo.connect()
         await self.bus.connect()
         await self._load_persisted_state()
+        await self._sync_watchlist_from_repo()
+        await self._load_active_s1_profile()
+
+        self.drift_monitor = PerformanceDriftMonitor(
+            mode=self.mode,
+            strategy="s1_donchian",
+            repo=self.repo,
+            bus=self.bus,
+            baseline=self._s1_baseline,
+            on_alert=lambda code, _lvl, msg: self._send_alert(f"退化告警 {code}", msg),
+            on_pause_strategy=self._pause_strategy_for_drift,
+        )
+        await self.drift_monitor.load_state()
 
         if isinstance(self.broker, BinanceBroker):
             await self.broker.initialize_account()
@@ -741,6 +806,8 @@ class TradingEngine:
             asyncio.create_task(self._scanner_loop(), name="engine-scanner"),
             asyncio.create_task(self.health_monitor.run_loop(), name="engine-health"),
         ]
+        if self.drift_monitor is not None:
+            self._tasks.append(asyncio.create_task(self.drift_monitor.run_loop(), name="engine-drift"))
         if self.reconciler is not None:
             self._tasks.append(asyncio.create_task(self.reconciler.run_loop(), name="engine-reconciler"))
 
@@ -932,7 +999,8 @@ class TradingEngine:
                         await self._emit_log("ORDER", f"平仓 {sym} {pos['side']} @ {res.price} ({dec.reason})", symbol=sym)
                         if dec.is_stop_loss:
                             if pos["strategy"] == "s1_donchian":
-                                await self._record_cooldown("s1", sym, pos["side"], S1_COOLDOWN_MS)
+                                s1_cd_ms = int(round(max(0.0, self._s1_params.cooldown_hours) * 3_600_000)) or S1_COOLDOWN_MS
+                                await self._record_cooldown("s1", sym, pos["side"], s1_cd_ms)
                             elif pos["strategy"] == "s2b_exhaustion_short":
                                 await self._record_cooldown("s2b", sym, "SHORT", S2B_COOLDOWN_MS)
                             if self.config.notify_on_stop_loss:
@@ -1055,7 +1123,7 @@ class TradingEngine:
                 continue
             sym, candles = fetch_res
             bar_idx = self._closed_bar_idx(candles, 3_600_000, now_ms)
-            if bar_idx < 200:
+            if bar_idx < self._s1_params.warmup_bars:
                 continue
             pos = pos_map.get(sym)
             if pos is not None and pos.get("strategy") == "s1_donchian":
@@ -1064,7 +1132,7 @@ class TradingEngine:
                     continue
                 pos["peak_price"] = max(float(pos.get("peak_price") or pos["entry_price"]), float(bar["high"]))
                 pos["trough_price"] = min(float(pos.get("trough_price") or pos["entry_price"]), float(bar["low"]))
-                dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=bar_idx)
+                dec = evaluate_s1_trailing_sl(pos, candles, bar_idx=bar_idx, params=self._s1_params)
                 if dec.action == "UPDATE_SL" and dec.new_sl is not None:
                     prot = await self.broker.set_protection_orders(
                         sym,
@@ -1088,9 +1156,30 @@ class TradingEngine:
             if self.risk_state.get("system_halted") or self.risk_state.get("daily_breaker_active"):
                 continue
 
-            sig = evaluate_s1_entry(sym, candles, enable_short=self.config.s1_enable_short, bar_idx=bar_idx)
+            drift_scale = self.drift_monitor.risk_scale if self.drift_monitor is not None else 1.0
+            if drift_scale <= 0.0:
+                continue
+
+            sig = evaluate_s1_entry(
+                sym,
+                candles,
+                enable_short=self.config.s1_enable_short,
+                bar_idx=bar_idx,
+                params=self._s1_params,
+            )
             if sig.action not in ("OPEN_LONG", "OPEN_SHORT"):
                 continue
+
+            eff_cfg = (
+                self.config.model_copy(
+                    update={
+                        "risk_per_trade_pct": max(0.2, float(self.config.risk_per_trade_pct) * drift_scale),
+                        "max_notional_equity_ratio": max(0.1, float(self.config.max_notional_equity_ratio) * drift_scale),
+                    }
+                )
+                if drift_scale < 0.999
+                else self.config
+            )
 
             side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
             mp_info = self.mark_prices.get(sym) or {}
@@ -1098,7 +1187,7 @@ class TradingEngine:
                 snap = await self.broker.fetch_account_snapshot(self._price_map_decimal(), force=True)
                 pos_map = dict(snap["raw_positions"])
                 ok, notional, _, msg = check_entry_risk(
-                    cfg=self.config,
+                    cfg=eff_cfg,
                     risk_state=self.risk_state,
                     positions=pos_map,
                     symbol=sym,
@@ -1384,6 +1473,7 @@ class TradingEngine:
         )
         self.broker = self._build_broker(self.mode)
         await self._load_persisted_state()
+        await self._sync_watchlist_from_repo()
         if isinstance(self.broker, BinanceBroker):
             await self.broker.initialize_account()
             self.user_data_ws = BinanceUserDataWS(
@@ -1696,6 +1786,8 @@ class TradingEngine:
                 else:
                     self.config = new_cfg
                     self.env = new_env
+                    await self._sync_watchlist_from_repo()
+                    await self._load_active_s1_profile()
                     if isinstance(self.broker, PaperBroker):
                         self.broker.update_params(
                             initial_usdt=new_cfg.paper_initial_usdt,
@@ -1704,7 +1796,7 @@ class TradingEngine:
                             leverage=new_cfg.leverage,
                         )
                     if self.market_ws is not None:
-                        self.market_ws.update_watchlist(new_cfg.watchlist)
+                        self.market_ws.update_watchlist(self.config.watchlist)
                     if p.get("webhookUrl") is not None:
                         self.notifier.update_webhook(str(p["webhookUrl"]))
                 dto = await self._publish_account_snapshot(force=True)
@@ -1730,6 +1822,12 @@ class TradingEngine:
                     self.config.watchlist_groups = migrate_watchlist_to_groups(
                         new_items, self.config.watchlist_tags or []
                     )
+                if not p.get("persisted") and self.repo.is_connected:
+                    await self.repo.save_watchlist_state(
+                        items=self.config.watchlist,
+                        tags=self.config.watchlist_tags or [],
+                        groups=self.config.watchlist_groups or [],
+                    )
                 if self.market_ws is not None:
                     self.market_ws.update_watchlist(new_items)
                 dto = await self._publish_account_snapshot(force=True)
@@ -1748,6 +1846,20 @@ class TradingEngine:
                         str(p["symbol"]), str(p["interval"]), str(p.get("market") or "futures")
                     )
                 return BusReply(cmd.cmd_id, True)
+
+            if act == "ACTIVATE_PROFILE":
+                pid = str(p.get("profileId") or "").strip()
+                self.config.active_s1_profile_id = pid or None
+                await asyncio.to_thread(save_config, self.config)
+                await self._load_active_s1_profile()
+                return BusReply(cmd.cmd_id, True, data={"activeProfileId": self.config.active_s1_profile_id})
+
+            if act == "RESET_DRIFT":
+                if self.drift_monitor is not None:
+                    st_after = await self.drift_monitor.reset()
+                    await self._emit_log("INFO", "已人工重置实盘退化监控状态为 NORMAL")
+                    return BusReply(cmd.cmd_id, True, data=st_after)
+                return BusReply(cmd.cmd_id, True, data={"level": "NORMAL", "riskScale": 1.0})
 
             if act == "RESET_PAPER" and isinstance(self.broker, PaperBroker):
                 await self.broker.reset(self.config.paper_initial_usdt)

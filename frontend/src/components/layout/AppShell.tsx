@@ -1,17 +1,19 @@
 import { useEffect } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
   AlertTriangle,
   BarChart3,
   BookOpen,
+  FlaskConical,
   RefreshCw,
   Settings,
   ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
+  fetchDriftStatus,
   fetchHealth,
   fetchTradingSnapshot,
   fetchWatchlist,
@@ -34,6 +36,7 @@ import { formatTradingMode } from "@/utils/format";
 const NAV_ITEMS = [
   { to: "/terminal", label: "盘面", icon: Activity },
   { to: "/backtest", label: "回测", icon: BarChart3 },
+  { to: "/optimizer", label: "优化", icon: FlaskConical },
   { to: "/records", label: "账本", icon: BookOpen },
   { to: "/settings", label: "设置", icon: Settings },
 ];
@@ -74,7 +77,13 @@ function playAlertBeep(): void {
 export function AppShell() {
   const queryClient = useQueryClient();
   const location = useLocation();
+  const navigate = useNavigate();
   const mockMode = useSystemStore((s) => s.mockMode);
+  const driftQuery = useQuery({
+    queryKey: ["drift-status"],
+    queryFn: fetchDriftStatus,
+    refetchInterval: 60_000,
+  });
   const setMockDisconnectMode = useSystemStore((s) => s.setMockDisconnectMode);
   const setSymbolPickerOpen = useSystemStore((s) => s.setSymbolPickerOpen);
   const setCommandOpen = useSystemStore((s) => s.setCommandMenuOpen);
@@ -140,10 +149,13 @@ export function AppShell() {
 
     wsClient.setOnReconnect(loadSnapshot);
     wsClient.start();
-    wsClient.subscribe(["account", "logs", "backtest"]);
+    wsClient.subscribe(["account", "logs", "backtest", "optimizer"]);
     loadSnapshot();
 
     const offAlert = eventBus.on("risk:alert", (alert) => {
+      if (alert.code.startsWith("DRIFT_")) {
+        void queryClient.invalidateQueries({ queryKey: ["drift-status"] });
+      }
       if (alert.level === "CRITICAL") {
         toast.error(`[${alert.code}] ${alert.message}`, { duration: 8000 });
         if (useSystemStore.getState().soundEnabled) {
@@ -170,7 +182,7 @@ export function AppShell() {
       offAlert();
       offReconnected();
       window.clearInterval(healthTimer);
-      wsClient.unsubscribe(["account", "logs", "backtest"]);
+      wsClient.unsubscribe(["account", "logs", "backtest", "optimizer"]);
       wsClient.stop();
     };
   }, [applySnapshot, queryClient, setHealth]);
@@ -368,6 +380,36 @@ export function AppShell() {
                 </>
               )}
             </div>
+          </div>
+        ) : null}
+
+        {driftQuery.data &&
+        (driftQuery.data.level === "REDUCED_RISK" || driftQuery.data.level === "PAUSED") ? (
+          <div
+            className={cn(
+              "flex shrink-0 items-center justify-between gap-2 border-b px-4 py-1.5 text-xs",
+              driftQuery.data.level === "PAUSED"
+                ? "border-down/50 bg-down/15 text-down"
+                : "border-warn/45 bg-warn/10 text-warn"
+            )}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                {driftQuery.data.level === "PAUSED"
+                  ? `实盘退化触发 L3：已自动暂停 ${driftQuery.data.strategy} 开新仓（保留已有保护单）`
+                  : `实盘退化触发 L2：已自动将 ${driftQuery.data.strategy} 风险倍率降至 0.5x`}
+                {driftQuery.data.triggers?.[0] ? ` · ${driftQuery.data.triggers[0]}` : ""}
+              </span>
+            </div>
+            <Button
+              variant={driftQuery.data.level === "PAUSED" ? "destructive" : "warn"}
+              size="xs"
+              className="shrink-0"
+              onClick={() => navigate("/optimizer")}
+            >
+              查看退化监控
+            </Button>
           </div>
         ) : null}
 

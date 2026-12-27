@@ -17,6 +17,7 @@ from binance_bot.bus.base import (
     PUB_BACKTEST,
     PUB_KLINE,
     PUB_LOG,
+    PUB_OPTIMIZER,
     PUB_RISK,
     PUB_TICKER,
     SNAP_ACCOUNT,
@@ -347,6 +348,8 @@ class WebSocketHub:
                             self._enqueue_client(state, encoded, droppable=False)
                     elif channel == PUB_BACKTEST:
                         self._broadcast_channels(("backtest",), {"type": "BACKTEST_PROGRESS", "data": payload}, droppable=False)
+                    elif channel == PUB_OPTIMIZER:
+                        self._broadcast_channels(("optimizer",), {"type": "OPTIMIZER_PROGRESS", "data": payload}, droppable=False)
             except asyncio.CancelledError:
                 raise
             except (RedisError, RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:

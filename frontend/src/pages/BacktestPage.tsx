@@ -73,7 +73,6 @@ import { Button } from "@/components/ui/button";
 import { DateRangePicker } from "@/components/ui/date-picker";
 import { NumberInput } from "@/components/ui/number-input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { SegmentedControl } from "@/components/ui/segmented-control";
 import {
   Select,
   SelectContent,
@@ -109,6 +108,7 @@ import { toDec } from "@/utils/math";
 
 type BottomTab = "trades" | BacktestDiagnosticTab;
 type S1Timeframe = "15m" | "1h" | "4h" | "1d";
+type S2Timeframe = "5m" | "15m" | "1h" | "4h";
 
 const DEFAULT_BT_INDICATORS: KLineIndicatorsState = {
   ma: false,
@@ -210,6 +210,7 @@ export function BacktestPage() {
   const setResult = useBacktestStore((s) => s.setResult);
   const setSelectedTrade = useBacktestStore((s) => s.setSelectedTrade);
   const setLastConfig = useBacktestStore((s) => s.setLastConfig);
+  const setFormDraft = useBacktestStore((s) => s.setFormDraft);
   const setAdvancedOpen = useBacktestStore((s) => s.setAdvancedOpen);
   const setStrategyParamsOpen = useBacktestStore((s) => s.setStrategyParamsOpen);
   const setPanelCollapsed = useBacktestStore((s) => s.setPanelCollapsed);
@@ -249,12 +250,22 @@ export function BacktestPage() {
 
   const form = useForm<BacktestFormValues>({
     resolver: zodResolver(backtestFormSchema),
-    defaultValues: buildDefaultBacktestFormValues(
-      lastConfig,
-      storedStartDate,
-      storedEndDate
-    ),
+    defaultValues: {
+      ...buildDefaultBacktestFormValues(
+        lastConfig,
+        storedStartDate,
+        storedEndDate
+      ),
+      ...(useBacktestStore.getState().formDraft ?? {}),
+    },
   });
+
+  useEffect(() => {
+    const subscription = form.watch(() => {
+      setFormDraft(form.getValues());
+    });
+    return () => subscription.unsubscribe();
+  }, [form, setFormDraft]);
 
   const allValues = form.watch();
   const watchStrategy = allValues.strategy;
@@ -275,7 +286,19 @@ export function BacktestPage() {
           .map((opt) => String(opt))
           .filter((opt): opt is S1Timeframe => allowed.includes(opt as S1Timeframe))
       : [];
-    return parsed.length > 0 ? parsed : ["15m", "1h", "4h"];
+    return parsed.length > 0 ? parsed : ["15m", "1h", "4h", "1d"];
+  }, [strategiesQuery.data]);
+
+  const s2TimeframeOptions = useMemo<S2Timeframe[]>(() => {
+    const allowed: S2Timeframe[] = ["5m", "15m", "1h", "4h"];
+    const schema = strategiesQuery.data?.find((s) => s.id === "s2_oi_funding")?.paramsSchema;
+    const tfParam = schema?.find((p) => p.key === "timeframe");
+    const parsed = Array.isArray(tfParam?.options)
+      ? tfParam.options
+          .map((opt) => String(opt))
+          .filter((opt): opt is S2Timeframe => allowed.includes(opt as S2Timeframe))
+      : [];
+    return parsed.length > 0 ? parsed : ["5m", "15m", "1h", "4h"];
   }, [strategiesQuery.data]);
 
   const eligibleWatchlist = useMemo(
@@ -310,15 +333,21 @@ export function BacktestPage() {
   }, [watchlistHydrated, eligibleWatchlist, isS2, watchSymbol, watchMarket, form]);
 
   useEffect(() => {
-    if (isS2) {
-      form.setValue("timeframe", "15m");
-    } else if (!s1TimeframeOptions.includes(form.getValues("timeframe"))) {
+    const curTf = form.getValues("timeframe");
+    const validOptions: string[] = isS2 ? s2TimeframeOptions : s1TimeframeOptions;
+    if (!validOptions.includes(curTf)) {
       form.setValue(
         "timeframe",
-        s1TimeframeOptions.includes("1h") ? "1h" : s1TimeframeOptions[0]
+        isS2
+          ? s2TimeframeOptions.includes("15m")
+            ? "15m"
+            : s2TimeframeOptions[0]
+          : s1TimeframeOptions.includes("1h")
+            ? "1h"
+            : s1TimeframeOptions[0]
       );
     }
-  }, [isS2, form, s1TimeframeOptions]);
+  }, [isS2, form, s1TimeframeOptions, s2TimeframeOptions]);
 
   useEffect(() => {
     return eventBus.on("backtest:progress", (evt) => {
@@ -452,16 +481,18 @@ export function BacktestPage() {
     for (const [k, v] of Object.entries(patch)) {
       form.setValue(k as keyof BacktestFormValues, v as never, { shouldValidate: true });
     }
+    setFormDraft(form.getValues());
     toast.info("已恢复默认仓位与风控参数");
-  }, [form]);
+  }, [form, setFormDraft]);
 
   const handleResetStrategy = useCallback(() => {
     const patch = isS2 ? buildDefaultS2FormPatch() : buildDefaultS1FormPatch();
     for (const [k, v] of Object.entries(patch)) {
       form.setValue(k as keyof BacktestFormValues, v as never, { shouldValidate: true });
     }
+    setFormDraft(form.getValues());
     toast.info(isS2 ? "已恢复主力资金异动默认参数" : "已恢复顺势突破追踪默认参数");
-  }, [form, isS2]);
+  }, [form, isS2, setFormDraft]);
 
   const handleResetAll = useCallback(() => {
     const riskPatch = buildDefaultRiskFormPatch(null);
@@ -469,8 +500,9 @@ export function BacktestPage() {
     for (const [k, v] of Object.entries({ ...riskPatch, ...stratPatch })) {
       form.setValue(k as keyof BacktestFormValues, v as never, { shouldValidate: true });
     }
+    setFormDraft(form.getValues());
     toast.info("已恢复当前策略全部默认参数");
-  }, [form, isS2]);
+  }, [form, isS2, setFormDraft]);
 
   const handleSubmit = form.handleSubmit(async (values) => {
     const effectiveMarket: MarketType =
@@ -489,8 +521,7 @@ export function BacktestPage() {
       return;
     }
 
-    const effectiveTf: KLineInterval =
-      values.strategy === "s2_oi_funding" ? "15m" : values.timeframe;
+    const effectiveTf: KLineInterval = values.timeframe;
 
     let limit = values.limit;
     let startTs: number | undefined;
@@ -630,9 +661,11 @@ export function BacktestPage() {
       const chosen = exists ? { symbol: targetSym, market: targetMarket } : eligible[0];
 
       const tfRaw = cfg.timeframe ?? item.timeframe;
-      const tf: S1Timeframe =
+      const tf: BacktestFormValues["timeframe"] =
         strat === "s2_oi_funding"
-          ? "15m"
+          ? tfRaw === "5m" || tfRaw === "15m" || tfRaw === "1h" || tfRaw === "4h"
+            ? tfRaw
+            : "15m"
           : tfRaw === "15m" || tfRaw === "1h" || tfRaw === "4h" || tfRaw === "1d"
             ? tfRaw
             : "1h";
@@ -651,6 +684,7 @@ export function BacktestPage() {
         ""
       );
       form.reset(nextValues);
+      setFormDraft(nextValues);
 
       const nextS2Mode: S2RangeMode =
         cfg.days === 3 || cfg.days === 7 || cfg.days === 14 || cfg.days === 28
@@ -692,7 +726,7 @@ export function BacktestPage() {
         toast.info(`${targetSym} 已不在自选池，已回填其余参数并切换至 ${chosen.symbol}`);
       }
     },
-    [form, setLastConfig, setRangeDraft]
+    [form, setFormDraft, setLastConfig, setRangeDraft]
   );
 
   const handleResetView = useCallback(() => {
@@ -871,7 +905,17 @@ export function BacktestPage() {
                     <Select
                       disabled={isRunning}
                       value={field.value}
-                      onValueChange={(v) => field.onChange(v as BacktestStrategyId)}
+                      onValueChange={(v) => {
+                        const nextStrat = v as BacktestStrategyId;
+                        if (nextStrat !== field.value) {
+                          field.onChange(nextStrat);
+                          form.setValue(
+                            "timeframe",
+                            nextStrat === "s2_oi_funding" ? "15m" : "1h",
+                            { shouldValidate: true }
+                          );
+                        }
+                      }}
                     >
                       <SelectTrigger>
                         <SelectValue>{BACKTEST_STRATEGY_META[field.value].name}</SelectValue>
@@ -920,33 +964,52 @@ export function BacktestPage() {
               {/* 周期与范围 */}
               {isS2 ? (
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <label className="text-xs font-medium text-muted">回测范围</label>
-                    <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                      固定 15m
-                    </span>
-                  </div>
-                  <div className={cn(isRunning && "pointer-events-none opacity-50")}>
-                    <SegmentedControl<S2RangeMode>
-                      fullWidth
-                      size="sm"
-                      aria-label="主力资金异动回测范围"
+                  <label className="text-xs font-medium text-muted">周期与范围</label>
+                  <div className="grid grid-cols-[2fr_3fr] gap-2">
+                    <Controller
+                      control={form.control}
+                      name="timeframe"
+                      render={({ field }) => (
+                        <Select
+                          disabled={isRunning}
+                          value={field.value}
+                          onValueChange={(v) => field.onChange(v)}
+                        >
+                          <SelectTrigger size="sm" className="font-mono">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {s2TimeframeOptions.map((tf) => (
+                              <SelectItem key={tf} value={tf} className="font-mono">
+                                {tf}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      )}
+                    />
+                    <Select
+                      disabled={isRunning}
                       value={s2RangeMode}
                       onValueChange={(v) => {
-                        if (isRunning) return;
-                        setRangeDraft({ s2RangeMode: v });
-                        if (v !== "custom") {
-                          form.setValue("days", Number(v));
+                        const nextMode = v as S2RangeMode;
+                        setRangeDraft({ s2RangeMode: nextMode });
+                        if (nextMode !== "custom") {
+                          form.setValue("days", Number(nextMode));
                         }
                       }}
-                      options={[
-                        { value: "3", label: "3天" },
-                        { value: "7", label: "7天" },
-                        { value: "14", label: "14天" },
-                        { value: "28", label: "28天" },
-                        { value: "custom", label: "自定" },
-                      ]}
-                    />
+                    >
+                      <SelectTrigger size="sm">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="3">近 3 天</SelectItem>
+                        <SelectItem value="7">近 7 天</SelectItem>
+                        <SelectItem value="14">近 14 天</SelectItem>
+                        <SelectItem value="28">近 28 天</SelectItem>
+                        <SelectItem value="custom">自定义日期</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
                   {s2RangeMode === "custom" ? (
                     <div className="space-y-1">
@@ -965,6 +1028,9 @@ export function BacktestPage() {
                         币安 5m OI/买卖比仅保留近 30 天，更早区间依赖本地缓存
                       </p>
                     </div>
+                  ) : null}
+                  {errors.timeframe?.message ? (
+                    <p className="text-[11px] text-down">{errors.timeframe.message}</p>
                   ) : null}
                   {errors.days?.message ? (
                     <p className="text-[11px] text-down">{errors.days.message}</p>

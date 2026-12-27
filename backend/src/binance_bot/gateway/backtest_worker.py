@@ -35,6 +35,9 @@ class _BacktestCanceledError(Exception):
     """子进程协作取消信号。"""
 
 
+S2_ALLOWED_TIMEFRAMES = ("5m", "15m", "1h", "4h")
+
+
 def _to_s1_params(raw: dict[str, Any] | None) -> S1Params:
     if not raw:
         return S1Params()
@@ -387,6 +390,7 @@ def _execute_backtest_core(
                 cfg=cfg,
                 progress_cb=_on_progress,
                 cancel_check=is_canceled,
+                timeframe=timeframe,
                 enable_drawdown_guard=enable_drawdown_guard,
                 short_funding_block_rate=short_funding_block_rate,
                 s2_params=s2_params,
@@ -663,7 +667,15 @@ class BacktestManager:
 
         symbol = to_binance_symbol(normalize_symbol(str(req.get("symbol") or "ETHUSDT")))
         market = "futures" if exec_strategy != "s1_donchian" else normalize_market(str(req.get("market") or "futures"))
-        timeframe = "15m" if exec_strategy != "s1_donchian" else str(req.get("timeframe") or "1h")
+        if exec_strategy == "s1_donchian":
+            timeframe = str(req.get("timeframe") or "1h")
+        else:
+            raw_tf = str(req.get("timeframe") or "15m")
+            if raw_tf not in S2_ALLOWED_TIMEFRAMES:
+                raise ValueError(
+                    f"策略二不支持的周期: {raw_tf}，仅支持 {', '.join(S2_ALLOWED_TIMEFRAMES)}"
+                )
+            timeframe = raw_tf
         initial_usdt = float(req.get("initialUsdt") or base_cfg.paper_initial_usdt)
         is_spot = market == "spot"
 
@@ -734,19 +746,24 @@ class BacktestManager:
                 except (aiohttp.ClientError, TimeoutError, RuntimeError, OSError) as exc:
                     self._logger.debug("s1_funding_sync_skipped", symbol=symbol, error=str(exc))
         else:
-            days = max(2, min(int(req.get("days") or 7), 28))
+            days = max(2, min(int(req.get("days") or 7), 180))
             eval_start_ms = int(req["startTs"]) if req.get("startTs") else (end_ms - days * 86_400_000)
-            s2_warmup_bars = max(
-                96,
-                s2_params.atr_period + 2,
-                s2_params.s2a_breakout_lookback + 2,
-                s2_params.s2b_break_low_lookback + 2,
-                s2_params.s2b_stall_bars + 2,
+            step_ms = TIMEFRAME_MS.get(timeframe, 900_000)
+            bars_24h = max(2, round(86_400_000 / step_ms))
+            s2_warmup_bars = (
+                max(
+                    bars_24h,
+                    s2_params.atr_period + 2,
+                    s2_params.s2a_breakout_lookback + 2,
+                    s2_params.s2b_break_low_lookback + 2,
+                    s2_params.s2b_stall_bars + 2,
+                )
+                + 4
             )
-            start_ms = eval_start_ms - s2_warmup_bars * 900_000
-            deriv_start = eval_start_ms - 2 * 3_600_000
-            await self._publish_progress(job_id, 5, "增量同步 15m K 线与衍生品数据")
-            await self.store.sync_klines(self.rest, symbol, "15m", start_ms, end_ms, market="futures")
+            start_ms = eval_start_ms - s2_warmup_bars * step_ms
+            deriv_start = eval_start_ms - max(2 * 3_600_000, step_ms * 2)
+            await self._publish_progress(job_id, 5, f"增量同步 {timeframe} K 线与衍生品数据")
+            await self.store.sync_klines(self.rest, symbol, timeframe, start_ms, end_ms, market="futures")
             await self.store.sync_derivatives(self.rest, symbol, deriv_start, end_ms)
 
         req_meta: dict[str, Any] = {

@@ -1,5 +1,6 @@
 import type { BacktestProgress } from "./backtest";
 import type { KLineBar, MarketType, TickerData } from "./market";
+import type { OptimizerProgress } from "./optimizer";
 import type { RiskAlertItem, StrategyLogItem, TradingSnapshot } from "./trading";
 
 export type WsClientMessage =
@@ -26,4 +27,5 @@ export type WsServerMessage =
   | { type: "ACCOUNT_UPDATE"; data: TradingSnapshot }
   | { type: "STRATEGY_LOG"; data: StrategyLogItem }
   | { type: "RISK_ALERT"; data: RiskAlertItem }
-  | { type: "BACKTEST_PROGRESS"; data: BacktestProgress };
+  | { type: "BACKTEST_PROGRESS"; data: BacktestProgress }
+  | { type: "OPTIMIZER_PROGRESS"; data: OptimizerProgress };

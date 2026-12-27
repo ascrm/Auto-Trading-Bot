@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import os
 import re
 import sys
 import threading
 import time
 import uuid
+import zipfile
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -59,6 +63,63 @@ _THREAD_LOCKS: dict[str, threading.Lock] = {}
 _FIVE_MIN_MS = 300_000
 _EIGHT_HOUR_MS = 8 * 3_600_000
 _DERIV_RETENTION_MS = 30 * 86_400_000
+_VISION_METRICS_BASE = "https://data.binance.vision/data/futures/um/daily/metrics"
+
+
+def _parse_vision_ts_ms(raw: str) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        val = int(text)
+        return val if val >= 1_000_000_000_000 else val * 1000
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(text[:19], fmt).replace(tzinfo=UTC)
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_metrics_zip(raw_bytes: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """解析币安官方 daily metrics ZIP 包（兼容有表头与无表头历史格式）。"""
+    oi_rows: list[dict[str, Any]] = []
+    ratio_rows: list[dict[str, Any]] = []
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+        if not csv_names:
+            return oi_rows, ratio_rows
+        with zf.open(csv_names[0]) as fh:
+            reader = csv.reader(io.TextIOWrapper(fh, encoding="utf-8", errors="ignore"))
+            ts_idx, oi_idx, ratio_idx = 0, 3, -1
+            for row in reader:
+                if not row or len(row) < 4:
+                    continue
+                first = row[0].strip().lower()
+                if first in ("create_time", "timestamp"):
+                    cols = [c.strip().lower() for c in row]
+                    ts_idx = cols.index(first)
+                    if "sum_open_interest_value" in cols:
+                        oi_idx = cols.index("sum_open_interest_value")
+                    if "sum_taker_long_short_vol_ratio" in cols:
+                        ratio_idx = cols.index("sum_taker_long_short_vol_ratio")
+                    continue
+                ts_ms = _parse_vision_ts_ms(row[ts_idx])
+                if ts_ms is None:
+                    continue
+                try:
+                    if 0 <= oi_idx < len(row) and row[oi_idx].strip():
+                        oi_rows.append({"ts": ts_ms, "value": float(row[oi_idx])})
+                except ValueError:
+                    pass
+                try:
+                    r_col = ratio_idx if ratio_idx >= 0 else (len(row) - 1)
+                    if 0 <= r_col < len(row) and row[r_col].strip():
+                        ratio_rows.append({"ts": ts_ms, "ratio": float(row[r_col])})
+                except ValueError:
+                    pass
+    return oi_rows, ratio_rows
 
 
 def _now_ms() -> int:
@@ -473,6 +534,86 @@ class MarketDataStore:
                     self._write_monthly_parquet, base_dir, rows, _FUNDING_SCHEMA, _FUNDING_COLS
                 )
 
+    async def sync_binance_vision_metrics(
+        self,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        proxy: str | None = None,
+        max_days: int = 180,
+    ) -> tuple[int, int]:
+        """从 data.binance.vision 并发拉取每日 5m metrics 归档并入湖（突破 REST 30 天限制）。"""
+        sym = to_binance_symbol(symbol)
+        s_ms = int(start_ms)
+        yesterday_end = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(seconds=1)
+        e_ms = min(int(end_ms), int(yesterday_end.timestamp() * 1000))
+        if e_ms <= s_ms:
+            return 0, 0
+
+        start_day = datetime.fromtimestamp(s_ms / 1000.0, tz=UTC).date()
+        end_day = datetime.fromtimestamp(e_ms / 1000.0, tz=UTC).date()
+        if (end_day - start_day).days + 1 > max_days:
+            start_day = end_day - timedelta(days=max_days - 1)
+
+        oi_existing, ratio_existing, _ = await asyncio.to_thread(self.load_derivatives, sym, s_ms, e_ms)
+        covered_oi_days = {
+            datetime.fromtimestamp(int(r["ts"]) / 1000.0, tz=UTC).date() for r in oi_existing
+        }
+        covered_ratio_days = {
+            datetime.fromtimestamp(int(r["ts"]) / 1000.0, tz=UTC).date() for r in ratio_existing
+        }
+        missing_days = [
+            start_day + timedelta(days=offset)
+            for offset in range((end_day - start_day).days + 1)
+            if (start_day + timedelta(days=offset)) not in covered_oi_days
+            or (start_day + timedelta(days=offset)) not in covered_ratio_days
+        ]
+        if not missing_days:
+            return 0, 0
+
+        sem = asyncio.Semaphore(6)
+        oi_collected: list[dict[str, Any]] = []
+        ratio_collected: list[dict[str, Any]] = []
+        timeout = aiohttp.ClientTimeout(total=25, sock_connect=10, sock_read=20)
+
+        async def _download_day(session: aiohttp.ClientSession, day_str: str) -> None:
+            url = f"{_VISION_METRICS_BASE}/{sym}/{sym}-metrics-{day_str}.zip"
+            async with sem:
+                try:
+                    async with session.get(url, proxy=proxy or None) as resp:
+                        if resp.status != 200:
+                            return
+                        raw = await resp.read()
+                except (aiohttp.ClientError, TimeoutError, OSError):
+                    return
+            oi_rows, ratio_rows = await asyncio.to_thread(_parse_metrics_zip, raw)
+            if oi_rows:
+                oi_collected.extend(oi_rows)
+            if ratio_rows:
+                ratio_collected.extend(ratio_rows)
+
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            await asyncio.gather(*[_download_day(session, d.isoformat()) for d in missing_days])
+
+        if oi_collected:
+            await asyncio.to_thread(
+                self._write_monthly_parquet,
+                self._dir("open_interest_5m", sym),
+                oi_collected,
+                _OI_SCHEMA,
+                _OI_COLS,
+            )
+        if ratio_collected:
+            await asyncio.to_thread(
+                self._write_monthly_parquet,
+                self._dir("taker_ratio_5m", sym),
+                ratio_collected,
+                _RATIO_SCHEMA,
+                _RATIO_COLS,
+            )
+        return len(oi_collected), len(ratio_collected)
+
     async def sync_derivatives(
         self,
         rest: Any,
@@ -488,10 +629,19 @@ class MarketDataStore:
             return [], [], []
 
         now_ms = _now_ms()
+        archive_cutoff = now_ms - _DERIV_RETENTION_MS
+        if s_ms < archive_cutoff:
+            await self.sync_binance_vision_metrics(
+                sym,
+                s_ms,
+                min(e_ms, archive_cutoff + 86_400_000),
+                proxy=getattr(rest, "proxy", None),
+            )
+
         oi_existing, ratio_existing, fund_existing = await asyncio.to_thread(
             self.load_derivatives, sym, s_ms, e_ms
         )
-        deriv_min_start = max(s_ms, now_ms - _DERIV_RETENTION_MS)
+        deriv_min_start = max(s_ms, archive_cutoff)
         oi_ts = [int(r["ts"]) for r in oi_existing if int(r["ts"]) >= deriv_min_start]
         ratio_ts = [int(r["ts"]) for r in ratio_existing if int(r["ts"]) >= deriv_min_start]
         fund_ts = [int(r["ts"]) for r in fund_existing]

@@ -103,7 +103,7 @@ export const BACKTEST_STRATEGY_META: Record<BacktestStrategyId, BacktestStrategy
   s2_oi_funding: {
     name: "主力资金异动",
     shortName: "资金异动",
-    subtitle: "15m 持仓量与资金费率共振，抓轧空与撤退",
+    subtitle: "持仓量与资金费率共振，抓轧空与撤退",
   },
 };
 

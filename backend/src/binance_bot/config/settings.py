@@ -21,6 +21,8 @@ CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = DATA_DIR / "trading.db"
 MARKET_DIR = DATA_DIR / "market"
 LOG_DIR = DATA_DIR / "logs"
+STRATEGY_PROFILES_DIR = DATA_DIR / "strategy_profiles"
+OPT_ARTIFACTS_DIR = DATA_DIR / "opt_artifacts"
 
 UI_EDITABLE_ENV_KEYS = (
     "RUN_MODE",
@@ -32,6 +34,10 @@ UI_EDITABLE_ENV_KEYS = (
     "BINANCE_TESTNET_API_KEY",
     "BINANCE_TESTNET_API_SECRET",
     "NOTIFY_WEBHOOK_URL",
+    "OPT_LLM_BASE_URL",
+    "OPT_LLM_API_KEY",
+    "OPT_LLM_MODEL",
+    "OPT_LLM_TIMEOUT_SEC",
 )
 
 ALLOWED_MODES = ("PAPER", "TESTNET", "LIVE")
@@ -492,6 +498,10 @@ class EnvSettings(BaseSettings):
     binance_testnet_api_key: str = ""
     binance_testnet_api_secret: str = ""
     notify_webhook_url: str = ""
+    opt_llm_base_url: str = ""
+    opt_llm_api_key: str = ""
+    opt_llm_model: str = "deepseek-chat"
+    opt_llm_timeout_sec: int = Field(default=90, ge=10, le=300)
     gateway_host: str = "127.0.0.1"
     gateway_port: int = 8000
 
@@ -580,6 +590,7 @@ class BotConfig(BaseModel):
     s2_min_quote_volume: float = Field(default=30_000_000.0, ge=0.0)
     include_watchlist_in_scan: bool = True
     s1_pool: list[str] = Field(default_factory=lambda: list(DEFAULT_S1_POOL))
+    active_s1_profile_id: str | None = None
     poll_interval_sec: int = Field(default=30, ge=10)
 
     # 告警与通知偏好

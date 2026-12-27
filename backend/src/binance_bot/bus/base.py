@@ -15,6 +15,7 @@ PUB_ACCOUNT = "bot:pub:account"
 PUB_LOG = "bot:pub:log"
 PUB_RISK = "bot:pub:risk"
 PUB_BACKTEST = "bot:pub:backtest"
+PUB_OPTIMIZER = "bot:pub:optimizer"
 
 ALL_PUB_CHANNELS = (
     PUB_KLINE,
@@ -23,12 +24,14 @@ ALL_PUB_CHANNELS = (
     PUB_LOG,
     PUB_RISK,
     PUB_BACKTEST,
+    PUB_OPTIMIZER,
 )
 
 # 最新快照键（engine 写入，gateway 只读）
 SNAP_ACCOUNT = "bot:snap:account"
 SNAP_HEALTH = "bot:snap:health"
 SNAP_TICKERS = "bot:snap:tickers"
+SNAP_DRIFT = "bot:snap:drift"
 
 # 可靠控制指令流（gateway -> engine）
 CMD_STREAM = "bot:cmd:stream"

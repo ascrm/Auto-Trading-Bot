@@ -11,12 +11,21 @@ import type {
   BacktestStrategyMeta,
 } from "@/types/backtest";
 import type {
+  CreateOptimizerSessionRequest,
+  DriftStatus,
+  OptimizerSessionDetail,
+  OptimizerSessionSummary,
+  StrategyProfile,
+  UnsealHoldoutResponse,
+} from "@/types/optimizer";
+import type {
   RecordTab,
   RecordsListResponse,
   RecordsSummary,
   SettingsResponse,
   SettingsUpdateRequest,
   TestConnectionResponse,
+  TestLlmResponse,
 } from "@/types/ledger";
 import type {
   HealthResponse,
@@ -578,4 +587,118 @@ export async function testConnection(): Promise<TestConnectionResponse> {
     };
   }
   return apiFetch<TestConnectionResponse>("/api/v1/settings/test-connection", { method: "POST" });
+}
+
+export async function testLlmConnection(): Promise<TestLlmResponse> {
+  if (isMock()) {
+    return {
+      ok: true,
+      baseUrl: "https://api.deepseek.com/v1",
+      model: "deepseek-chat",
+      rttMs: 185,
+      message: "Mock 模式：DeepSeek 模型响应模拟通过",
+    };
+  }
+  return apiFetch<TestLlmResponse>("/api/v1/settings/test-llm", { method: "POST" }, 25_000);
+}
+
+type MockOptimizerModule = typeof import("./mock/mockOptimizerData");
+let mockOptModulePromise: Promise<MockOptimizerModule> | null = null;
+function loadMockOptimizer(): Promise<MockOptimizerModule> {
+  if (!mockOptModulePromise) {
+    mockOptModulePromise = import("./mock/mockOptimizerData");
+  }
+  return mockOptModulePromise;
+}
+
+export async function startOptimizerSession(
+  req: CreateOptimizerSessionRequest
+): Promise<{ sessionId: string; status: string }> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    return mock.createMockOptimizerSession(req);
+  }
+  return apiFetch<{ sessionId: string; status: string }>("/api/v1/optimizer/sessions", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function fetchOptimizerSessions(): Promise<OptimizerSessionSummary[]> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    return mock.getMockOptimizerSessions();
+  }
+  return apiFetch<OptimizerSessionSummary[]>("/api/v1/optimizer/sessions");
+}
+
+export async function fetchOptimizerSessionDetail(
+  sessionId: string
+): Promise<OptimizerSessionDetail> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    return mock.getMockOptimizerDetail(sessionId);
+  }
+  return apiFetch<OptimizerSessionDetail>(
+    `/api/v1/optimizer/sessions/${encodeURIComponent(sessionId)}`
+  );
+}
+
+export async function cancelOptimizerSession(sessionId: string): Promise<{ canceled: boolean }> {
+  if (isMock()) return { canceled: true };
+  return apiFetch<{ canceled: boolean }>(
+    `/api/v1/optimizer/sessions/${encodeURIComponent(sessionId)}/cancel`,
+    { method: "POST" }
+  );
+}
+
+export async function unsealOptimizerHoldout(sessionId: string): Promise<UnsealHoldoutResponse> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    return mock.unsealMockHoldout();
+  }
+  return apiFetch<UnsealHoldoutResponse>(
+    `/api/v1/optimizer/sessions/${encodeURIComponent(sessionId)}/unseal-holdout`,
+    { method: "POST" },
+    120_000
+  );
+}
+
+export async function fetchStrategyProfiles(): Promise<StrategyProfile[]> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    return mock.getMockStrategyProfiles();
+  }
+  return apiFetch<StrategyProfile[]>("/api/v1/optimizer/profiles");
+}
+
+export async function activateStrategyProfile(
+  profileId: string
+): Promise<{ profile: StrategyProfile; engineSynced: boolean; syncWarning: string }> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    const found = mock.getMockStrategyProfiles().find((p) => p.profileId === profileId);
+    if (!found) throw new Error("未找到 Mock 参数包");
+    return { profile: { ...found, status: "ACTIVE" }, engineSynced: true, syncWarning: "" };
+  }
+  return apiFetch<{ profile: StrategyProfile; engineSynced: boolean; syncWarning: string }>(
+    `/api/v1/optimizer/profiles/${encodeURIComponent(profileId)}/activate`,
+    { method: "POST" }
+  );
+}
+
+export async function fetchDriftStatus(): Promise<DriftStatus> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    return mock.getMockDriftStatus();
+  }
+  return apiFetch<DriftStatus>("/api/v1/optimizer/drift");
+}
+
+export async function resetDriftStatus(): Promise<DriftStatus> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    return mock.getMockDriftStatus();
+  }
+  return apiFetch<DriftStatus>("/api/v1/optimizer/drift/reset", { method: "POST" });
 }

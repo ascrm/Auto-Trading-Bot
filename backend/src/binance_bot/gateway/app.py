@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -23,6 +24,7 @@ from binance_bot.gateway.backtest_worker import BacktestManager
 from binance_bot.gateway.rest_routes import ApiError, router
 from binance_bot.gateway.ws_hub import WebSocketHub
 from binance_bot.logging_setup import get_logger, setup_logging
+from binance_bot.optimizer.orchestrator import OptimizerManager
 
 
 def create_app() -> FastAPI:
@@ -45,6 +47,12 @@ def create_app() -> FastAPI:
             repo=repo,
             max_workers=2,
         )
+        opt_manager = OptimizerManager(
+            bus=bus,
+            rest=rest,
+            store=market_store,
+            repo=repo,
+        )
         engine: TradingEngine | None = None
         if env.bus_backend == "memory":
             engine = TradingEngine(env=env, bus=bus, repository=repo, config=load_config())
@@ -55,9 +63,16 @@ def create_app() -> FastAPI:
         app.state.market_store = market_store
         app.state.ws_hub = ws_hub
         app.state.backtest_manager = bt_manager
+        app.state.optimizer_manager = opt_manager
         app.state.engine = engine
         try:
             await repo.connect()
+            boot_cfg = await asyncio.to_thread(load_config)
+            await repo.ensure_watchlist_seeded(
+                fallback_items=boot_cfg.watchlist,
+                fallback_tags=boot_cfg.watchlist_tags,
+                fallback_groups=boot_cfg.watchlist_groups,
+            )
             await bus.connect()
             if engine is not None:
                 await engine.start()
@@ -66,6 +81,7 @@ def create_app() -> FastAPI:
             yield
         finally:
             logger.info("gateway_shutting_down")
+            await opt_manager.shutdown()
             await bt_manager.shutdown()
             await ws_hub.stop()
             if engine is not None:

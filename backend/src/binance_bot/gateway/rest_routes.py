@@ -9,7 +9,7 @@ from typing import Any, Literal
 import aiohttp
 from fastapi import APIRouter, Query, Request
 
-from binance_bot.bus.base import SNAP_ACCOUNT, SNAP_HEALTH
+from binance_bot.bus.base import SNAP_ACCOUNT, SNAP_DRIFT, SNAP_HEALTH
 from binance_bot.config.schemas import (
     BacktestResultDTO,
     BacktestRunRequest,
@@ -41,6 +41,7 @@ from binance_bot.config.settings import (
     load_env_settings,
     mask_secret,
     mask_url_credentials,
+    migrate_watchlist_to_groups,
     save_config,
     to_binance_symbol,
     update_env_file,
@@ -55,6 +56,8 @@ from binance_bot.execution.binance_broker import BinanceBroker
 from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
 from binance_bot.logging_setup import get_logger
+from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
+from binance_bot.optimizer.vault import HoldoutVaultError
 
 router = APIRouter(prefix="/api/v1")
 _logger = get_logger("gateway.rest_routes")
@@ -77,8 +80,38 @@ def _state(request: Request) -> Any:
     return request.app.state
 
 
+def _repo_or_none(request: Request | None) -> Any:
+    if request is None:
+        return None
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None)
+    return getattr(state, "repo", None)
+
+
 async def _load_cfg() -> Any:
     return await asyncio.to_thread(load_config)
+
+
+async def _resolve_watchlist_state(
+    request: Request | None, cfg: Any | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    repo = _repo_or_none(request)
+    if repo is not None:
+        state = await repo.get_watchlist_state()
+        if state is not None:
+            return state
+        base_cfg = cfg if cfg is not None else await _load_cfg()
+        return await repo.ensure_watchlist_seeded(
+            fallback_items=base_cfg.watchlist,
+            fallback_tags=base_cfg.watchlist_tags,
+            fallback_groups=base_cfg.watchlist_groups,
+        )
+    base_cfg = cfg if cfg is not None else await _load_cfg()
+    return {
+        "items": base_cfg.watchlist,
+        "tags": base_cfg.watchlist_tags,
+        "groups": base_cfg.watchlist_groups or [],
+    }
 
 
 async def _load_env() -> Any:
@@ -146,12 +179,12 @@ async def get_market_symbols(
 
 
 @router.get("/watchlist", response_model=WatchlistStateResponse)
-async def get_watchlist() -> dict[str, Any]:
-    cfg = await _load_cfg()
+async def get_watchlist(request: Request = None) -> dict[str, Any]:  # type: ignore[assignment]
+    wl = await _resolve_watchlist_state(request)
     return {
-        "items": cfg.watchlist,
-        "tags": cfg.watchlist_tags,
-        "groups": cfg.watchlist_groups or [],
+        "items": wl["items"],
+        "tags": wl["tags"],
+        "groups": wl["groups"],
         "engineSynced": True,
         "syncWarning": "",
     }
@@ -159,36 +192,73 @@ async def get_watchlist() -> dict[str, Any]:
 
 @router.put("/watchlist", response_model=WatchlistStateResponse)
 async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) -> dict[str, Any]:
-    try:
-        current_cfg = await _load_cfg()
-        merged = current_cfg.model_dump(mode="json")
-        if body.groups is not None:
-            new_groups = validate_watchlist_groups([g.model_dump() for g in body.groups])
-            merged["watchlist_groups"] = new_groups
-            merged["watchlist"] = flatten_watchlist_groups(new_groups, existing_items=current_cfg.watchlist)
-        else:
-            new_tags = validate_watchlist_tags([t.model_dump() for t in body.tags])
-            valid_tag_ids = {t["id"] for t in new_tags}
-            new_items = validate_watchlist(
-                [item.model_dump() for item in body.items], valid_tag_ids=valid_tag_ids
-            )
-            merged["watchlist_tags"] = new_tags
-            merged["watchlist"] = new_items
-            merged["watchlist_groups"] = None
-        new_cfg = validate_config(merged)
-    except (ValueError, TypeError) as exc:
-        raise ApiError(400, "INVALID_WATCHLIST", str(exc)) from exc
+    repo = _repo_or_none(request)
+    persisted = False
+    if repo is not None:
+        try:
+            current_wl = await _resolve_watchlist_state(request)
+            if body.groups is not None:
+                new_groups = validate_watchlist_groups([g.model_dump() for g in body.groups])
+                new_items = flatten_watchlist_groups(
+                    new_groups, existing_items=current_wl["items"]
+                )
+                new_tags = current_wl["tags"]
+            else:
+                new_tags = validate_watchlist_tags([t.model_dump() for t in body.tags])
+                valid_tag_ids = {t["id"] for t in new_tags}
+                new_items = validate_watchlist(
+                    [item.model_dump() for item in body.items], valid_tag_ids=valid_tag_ids
+                )
+                new_groups = migrate_watchlist_to_groups(new_items, new_tags)
+        except (ValueError, TypeError) as exc:
+            raise ApiError(400, "INVALID_WATCHLIST", str(exc)) from exc
 
-    await asyncio.to_thread(save_config, new_cfg)
+        saved_wl = await repo.save_watchlist_state(
+            items=new_items,
+            tags=new_tags,
+            groups=new_groups,
+        )
+        persisted = True
+        out_items = saved_wl["items"]
+        out_tags = saved_wl["tags"]
+        out_groups = saved_wl["groups"]
+    else:
+        try:
+            current_cfg = await _load_cfg()
+            merged = current_cfg.model_dump(mode="json")
+            if body.groups is not None:
+                new_groups = validate_watchlist_groups([g.model_dump() for g in body.groups])
+                merged["watchlist_groups"] = new_groups
+                merged["watchlist"] = flatten_watchlist_groups(
+                    new_groups, existing_items=current_cfg.watchlist
+                )
+            else:
+                new_tags = validate_watchlist_tags([t.model_dump() for t in body.tags])
+                valid_tag_ids = {t["id"] for t in new_tags}
+                new_items = validate_watchlist(
+                    [item.model_dump() for item in body.items], valid_tag_ids=valid_tag_ids
+                )
+                merged["watchlist_tags"] = new_tags
+                merged["watchlist"] = new_items
+                merged["watchlist_groups"] = None
+            new_cfg = validate_config(merged)
+        except (ValueError, TypeError) as exc:
+            raise ApiError(400, "INVALID_WATCHLIST", str(exc)) from exc
+
+        await asyncio.to_thread(save_config, new_cfg)
+        out_items = new_cfg.watchlist
+        out_tags = new_cfg.watchlist_tags
+        out_groups = new_cfg.watchlist_groups or []
 
     engine_synced = True
     sync_warning = ""
     try:
         # 仅当客户端显式提交 groups 时下发 groups，防止自动迁移覆盖 tags 更新
         cmd_payload: dict[str, Any] = {
-            "items": new_cfg.watchlist,
-            "tags": new_cfg.watchlist_tags,
-            "groups": new_cfg.watchlist_groups if body.groups is not None else None,
+            "items": out_items,
+            "tags": out_tags,
+            "groups": out_groups if body.groups is not None else None,
+            "persisted": persisted,
         }
         reply = await _state(request).bus.send_command("UPDATE_WATCHLIST", cmd_payload, timeout=6.0)
         if not reply.ok:
@@ -200,9 +270,9 @@ async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) 
         _logger.warning("update_watchlist_sync_failed", error=str(exc))
 
     return {
-        "items": new_cfg.watchlist,
-        "tags": new_cfg.watchlist_tags,
-        "groups": new_cfg.watchlist_groups or [],
+        "items": out_items,
+        "tags": out_tags,
+        "groups": out_groups,
         "engineSynced": engine_synced,
         "syncWarning": sync_warning,
     }
@@ -215,6 +285,7 @@ async def get_trading_snapshot(request: Request) -> dict[str, Any]:
     if snap is not None:
         return snap
     cfg = await _load_cfg()
+    wl = await _resolve_watchlist_state(request, cfg)
     summary = await st.repo.get_records_summary(cfg.paper_initial_usdt, cfg.paper_initial_usdt)
     return {
         "mode": cfg.mode,
@@ -238,9 +309,9 @@ async def get_trading_snapshot(request: Request) -> dict[str, Any]:
             "systemHalted": False,
             "haltReason": "引擎尚未就绪或未连接",
         },
-        "watchlist": cfg.watchlist,
-        "watchlistTags": cfg.watchlist_tags,
-        "watchlistGroups": cfg.watchlist_groups or [],
+        "watchlist": wl["items"],
+        "watchlistTags": wl["tags"],
+        "watchlistGroups": wl["groups"],
         "activeSymbol": cfg.symbol,
         "activeMarket": cfg.market,
         "serverTs": int(time.time() * 1000),
@@ -345,7 +416,8 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
             "markets": ["futures"],
             "summary": "盯合约资金异动：2A 捕捉 OI 激增+买盘占优的轧空做多，2B 捕捉暴涨>=25% 后滞涨撤退确认做空。",
             "paramsSchema": [
-                {"key": "days", "label": "回测天数", "type": "select", "options": [3, 7, 14, 28], "default": 7},
+                {"key": "timeframe", "label": "周期", "type": "select", "options": ["5m", "15m", "1h", "4h"], "default": "15m"},
+                {"key": "days", "label": "回测天数", "type": "select", "options": [3, 7, 14, 28, 60, 90, 180], "default": 7},
                 {"key": "enable2a", "label": "主力轧空（做多）", "type": "boolean", "default": True},
                 {"key": "enable2b", "label": "高位撤退（做空）", "type": "boolean", "default": True},
                 {"key": "initialUsdt", "label": "初始资金", "type": "number", "min": 10, "default": 500},
@@ -408,11 +480,12 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
 async def run_backtest(body: BacktestRunRequest, request: Request) -> dict[str, Any]:
     st = _state(request)
     cfg = await _load_cfg()
+    wl = await _resolve_watchlist_state(request, cfg)
     effective_market = "futures" if body.strategy == "s2_oi_funding" else body.market
     norm_sym = to_binance_symbol(body.symbol)
     allowed_pairs = {
         (to_binance_symbol(w["symbol"]), str(w.get("market") or "futures").lower())
-        for w in cfg.watchlist
+        for w in wl["items"]
     }
     if (norm_sym, effective_market) not in allowed_pairs:
         mkt_label = "永续" if effective_market == "futures" else "现货"
@@ -511,6 +584,10 @@ def _build_settings_response(
         "testnetApiSecretMasked": mask_secret(env.binance_testnet_api_secret),
         "proxy": mask_url_credentials(env.effective_proxy),
         "notifyWebhookUrlMasked": mask_secret(env.notify_webhook_url),
+        "optLlmBaseUrl": env.opt_llm_base_url,
+        "optLlmApiKeyMasked": mask_secret(env.opt_llm_api_key),
+        "optLlmModel": env.opt_llm_model,
+        "optLlmTimeoutSec": env.opt_llm_timeout_sec,
         "redisUrl": mask_url_credentials(env.redis_url),
         "gatewayHost": env.gateway_host,
         "gatewayPort": env.gateway_port,
@@ -520,9 +597,17 @@ def _build_settings_response(
 
 
 @router.get("/settings", response_model=SettingsResponse)
-async def get_settings() -> dict[str, Any]:
+async def get_settings(request: Request = None) -> dict[str, Any]:  # type: ignore[assignment]
     env = await _load_env()
     cfg = await _load_cfg()
+    wl = await _resolve_watchlist_state(request, cfg)
+    cfg = cfg.model_copy(
+        update={
+            "watchlist": wl["items"],
+            "watchlist_tags": wl["tags"],
+            "watchlist_groups": wl["groups"],
+        }
+    )
     return _build_settings_response(env, cfg)
 
 
@@ -537,10 +622,19 @@ def _should_update_secret(val: str | None) -> bool:
 async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict[str, Any]:
     current_cfg = await _load_cfg()
     env = await _load_env()
+    repo = _repo_or_none(request)
+    wl_keys_provided = bool(
+        body.config and any(k in body.config for k in ("watchlist", "watchlist_tags", "watchlist_groups"))
+    )
 
     merged = current_cfg.model_dump(mode="json")
     if body.config:
         merged.update(body.config)
+    if repo is not None and not wl_keys_provided:
+        current_wl = await _resolve_watchlist_state(request, current_cfg)
+        merged["watchlist"] = current_wl["items"]
+        merged["watchlist_tags"] = current_wl["tags"]
+        merged["watchlist_groups"] = current_wl["groups"]
     if body.mode:
         if body.mode == "LIVE" and current_cfg.mode != "LIVE":
             if (body.confirmLiveText or "").strip().upper() != "LIVE":
@@ -565,6 +659,13 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
     except (ValueError, TypeError) as exc:
         raise ApiError(400, "INVALID_CONFIG", str(exc)) from exc
 
+    if repo is not None and wl_keys_provided:
+        await repo.save_watchlist_state(
+            items=new_cfg.watchlist,
+            tags=new_cfg.watchlist_tags,
+            groups=new_cfg.watchlist_groups or [],
+        )
+
     # 空串或脱敏掩码占位符一律保留原密钥，禁止误清空 .env
     env_updates: dict[str, str] = {}
     if _should_update_secret(body.apiKey):
@@ -583,6 +684,14 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
             env_updates["HTTP_PROXY"] = raw_proxy
     if _should_update_secret(body.notifyWebhookUrl):
         env_updates["NOTIFY_WEBHOOK_URL"] = (body.notifyWebhookUrl or "").strip()
+    if body.optLlmBaseUrl is not None:
+        env_updates["OPT_LLM_BASE_URL"] = body.optLlmBaseUrl.strip()
+    if _should_update_secret(body.optLlmApiKey):
+        env_updates["OPT_LLM_API_KEY"] = (body.optLlmApiKey or "").strip()
+    if body.optLlmModel is not None and body.optLlmModel.strip():
+        env_updates["OPT_LLM_MODEL"] = body.optLlmModel.strip()
+    if body.optLlmTimeoutSec is not None:
+        env_updates["OPT_LLM_TIMEOUT_SEC"] = str(int(body.optLlmTimeoutSec))
     if body.mode:
         env_updates["RUN_MODE"] = body.mode
 
@@ -602,6 +711,8 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
     st.rest = new_rest
     if hasattr(st, "backtest_manager") and st.backtest_manager is not None:
         st.backtest_manager.rest = new_rest
+    if hasattr(st, "optimizer_manager") and st.optimizer_manager is not None:
+        st.optimizer_manager.rest = new_rest
     await old_rest.close()
 
     webhook_to_push = env_updates.get("NOTIFY_WEBHOOK_URL", env.notify_webhook_url)
@@ -681,3 +792,191 @@ async def test_connection(request: Request) -> dict[str, Any]:
         "webhookOk": webhook_ok,
         "messages": messages,
     }
+
+
+@router.post("/market/sync-s2-archive")
+async def sync_s2_archive(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    st = _state(request)
+    symbol = to_binance_symbol(str(body.get("symbol") or ""))
+    days = max(7, min(int(body.get("days") or 90), 180))
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - days * 86_400_000
+    env = await _load_env()
+    oi_added, ratio_added = await st.market_store.sync_binance_vision_metrics(
+        symbol, start_ms, now_ms, proxy=env.effective_proxy or None, max_days=days
+    )
+    return {
+        "symbol": symbol,
+        "days": days,
+        "oiRowsAdded": oi_added,
+        "ratioRowsAdded": ratio_added,
+    }
+
+
+@router.post("/settings/test-llm")
+async def test_llm_connection() -> dict[str, Any]:
+    env = await _load_env()
+    base_url = env.opt_llm_base_url.strip().rstrip("/")
+    api_key = env.opt_llm_api_key.strip()
+    model = env.opt_llm_model.strip() or "deepseek-chat"
+    if not base_url or not api_key:
+        return {
+            "ok": False,
+            "baseUrl": base_url,
+            "model": model,
+            "rttMs": None,
+            "message": "尚未保存 OPT_LLM_BASE_URL 或 OPT_LLM_API_KEY",
+        }
+    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Reply OK"}],
+        "max_tokens": 8,
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    t0 = time.monotonic()
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.post(url, headers=headers, json=payload) as resp:
+                rtt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                text = await resp.text()
+                if resp.status >= 400:
+                    return {
+                        "ok": False,
+                        "baseUrl": base_url,
+                        "model": model,
+                        "rttMs": rtt_ms,
+                        "message": f"HTTP {resp.status}: {text[:180]}",
+                    }
+                return {
+                    "ok": True,
+                    "baseUrl": base_url,
+                    "model": model,
+                    "rttMs": rtt_ms,
+                    "message": f"连接成功，模型 {model} 响应正常（{rtt_ms}ms）",
+                }
+    except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+        return {
+            "ok": False,
+            "baseUrl": base_url,
+            "model": model,
+            "rttMs": None,
+            "message": f"请求失败: {exc}",
+        }
+
+
+@router.post("/optimizer/sessions")
+async def create_optimizer_session(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    st = _state(request)
+    cfg = await _load_cfg()
+    try:
+        return await st.optimizer_manager.start_session(body, cfg)
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_OPTIMIZER_PARAMS", str(exc)) from exc
+    except (RuntimeError, OSError) as exc:
+        raise ApiError(500, "OPTIMIZER_START_FAILED", f"启动优化会话失败: {exc}") from exc
+
+
+@router.get("/optimizer/sessions")
+async def list_optimizer_sessions(
+    request: Request, limit: int = Query(30, ge=1, le=100)
+) -> list[dict[str, Any]]:
+    return await _state(request).optimizer_manager.ledger.list_sessions(limit=limit)
+
+
+@router.get("/optimizer/sessions/{session_id}")
+async def get_optimizer_session_detail(session_id: str, request: Request) -> dict[str, Any]:
+    detail = await _state(request).optimizer_manager.ledger.get_session_detail(session_id)
+    if detail is None:
+        raise ApiError(404, "SESSION_NOT_FOUND", f"未找到优化会话: {session_id}")
+    return detail
+
+
+@router.post("/optimizer/sessions/{session_id}/cancel")
+async def cancel_optimizer_session(session_id: str, request: Request) -> dict[str, Any]:
+    ok = await _state(request).optimizer_manager.cancel_session(session_id)
+    return {"canceled": ok, "sessionId": session_id}
+
+
+@router.post("/optimizer/sessions/{session_id}/unseal-holdout")
+async def unseal_optimizer_holdout(session_id: str, request: Request) -> dict[str, Any]:
+    st = _state(request)
+    cfg = await _load_cfg()
+    try:
+        return await st.optimizer_manager.unseal_holdout(session_id, cfg)
+    except HoldoutVaultError as exc:
+        raise ApiError(403, "HOLDOUT_VAULT_LOCKED", str(exc)) from exc
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_UNSEAL_REQUEST", str(exc)) from exc
+    except (RuntimeError, OSError) as exc:
+        raise ApiError(500, "HOLDOUT_UNSEAL_FAILED", f"盲测解封失败: {exc}") from exc
+
+
+@router.get("/optimizer/profiles")
+async def list_strategy_profiles() -> list[dict[str, Any]]:
+    cfg = await _load_cfg()
+    store = StrategyProfileStore()
+    return await asyncio.to_thread(store.list_profiles, cfg.active_s1_profile_id)
+
+
+@router.post("/optimizer/profiles/{profile_id}/activate")
+async def activate_strategy_profile(profile_id: str, request: Request) -> dict[str, Any]:
+    store = StrategyProfileStore()
+    try:
+        doc = await asyncio.to_thread(store.mark_profile_active, profile_id)
+    except FileNotFoundError as exc:
+        raise ApiError(404, "PROFILE_NOT_FOUND", str(exc)) from exc
+    except ProfileTamperedError as exc:
+        raise ApiError(403, "PROFILE_TAMPERED", str(exc)) from exc
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_PROFILE_ID", str(exc)) from exc
+
+    cfg = await _load_cfg()
+    updated = cfg.model_copy(update={"active_s1_profile_id": profile_id})
+    await asyncio.to_thread(save_config, updated)
+
+    engine_synced = True
+    sync_warning = ""
+    try:
+        reply = await _state(request).bus.send_command(
+            "ACTIVATE_PROFILE", {"profileId": profile_id}, timeout=6.0
+        )
+        if not reply.ok:
+            engine_synced = False
+            sync_warning = reply.error_message
+    except (TimeoutError, OSError, RuntimeError) as exc:
+        engine_synced = False
+        sync_warning = f"参数包已写入配置，但未实时通知交易引擎: {exc}"
+
+    return {
+        "profile": doc,
+        "engineSynced": engine_synced,
+        "syncWarning": sync_warning,
+    }
+
+
+@router.get("/optimizer/drift")
+async def get_drift_status(request: Request) -> dict[str, Any]:
+    st = _state(request)
+    snap = await st.bus.get_snapshot(SNAP_DRIFT)
+    if snap is not None:
+        return snap
+    cfg = await _load_cfg()
+    saved = await st.repo.get_state(f"drift_state:{cfg.mode.upper()}:s1_donchian")
+    if isinstance(saved, dict):
+        return saved
+    return {
+        "level": "NORMAL",
+        "riskScale": 1.0,
+        "strategy": "s1_donchian",
+        "mode": cfg.mode.upper(),
+        "triggers": [],
+        "metrics": {},
+        "baseline": {},
+        "updatedAtTs": int(time.time() * 1000),
+    }
+
+
+@router.post("/optimizer/drift/reset")
+async def reset_drift_status(request: Request) -> dict[str, Any]:
+    return await _send_engine_cmd(request, "RESET_DRIFT", {}, timeout=8.0)

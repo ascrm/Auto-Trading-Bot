@@ -32,7 +32,7 @@ export const backtestFormSchema = z
     strategy: z.enum(["s1_donchian", "s2_oi_funding"]),
     symbol: z.string().trim().min(3, "请从自选池中选择有效交易对"),
     market: z.enum(["futures", "spot"]),
-    timeframe: z.enum(["15m", "1h", "4h", "1d"]),
+    timeframe: z.enum(["5m", "15m", "1h", "4h", "1d"]),
     limit: z.coerce
       .number({ invalid_type_error: "请输入有效数字" })
       .int("K 线根数须为整数")
@@ -85,8 +85,8 @@ export const backtestFormSchema = z
     s2MinQuoteVolumeM: numField(0, 10000, "最小成交额"),
     s2aOi15mMinPct: numField(0, 100, "15m OI 增幅"),
     s2aOi1hMinPct: numField(0, 200, "1h OI 增幅"),
-    s2aGainMinPct: numField(0, 50, "15m 最小涨幅"),
-    s2aGainMaxPct: numField(0.5, 100, "15m 最大涨幅"),
+    s2aGainMinPct: numField(0, 50, "单根最小涨幅"),
+    s2aGainMaxPct: numField(0.5, 100, "单根最大涨幅"),
     s2aBreakoutLookback: numField(2, 96, "突破回看根数", true),
     s2aTakerRatioMin: numField(0.1, 10, "买卖比下限"),
     s2aFundingMaxPct: numField(-1, 2, "费率上限"),
@@ -144,14 +144,30 @@ export const backtestFormSchema = z
         message: "请至少开启一个交易方向",
       });
     }
-    if (data.strategy === "s1_donchian" && data.s1MinSlPct >= data.s1MaxSlPct) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["s1MinSlPct"],
-        message: "最小止损须小于最大止损",
-      });
+    if (data.strategy === "s1_donchian") {
+      if (data.timeframe === "5m") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["timeframe"],
+          message: "顺势突破追踪支持 15m / 1h / 4h / 1d",
+        });
+      }
+      if (data.s1MinSlPct >= data.s1MaxSlPct) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["s1MinSlPct"],
+          message: "最小止损须小于最大止损",
+        });
+      }
     }
     if (data.strategy === "s2_oi_funding") {
+      if (data.timeframe === "1d") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["timeframe"],
+          message: "主力资金异动支持 5m / 15m / 1h / 4h",
+        });
+      }
       if (data.s2aGainMinPct >= data.s2aGainMaxPct) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -346,14 +362,22 @@ export function buildDefaultBacktestFormValues(
   startDate: string,
   endDate: string
 ): BacktestFormValues {
+  const strategy =
+    lastConfig?.strategy === "s2_oi_funding" ? "s2_oi_funding" : "s1_donchian";
   const tf = lastConfig?.timeframe;
+  const timeframe: BacktestFormValues["timeframe"] =
+    strategy === "s2_oi_funding"
+      ? tf === "5m" || tf === "15m" || tf === "1h" || tf === "4h"
+        ? tf
+        : "15m"
+      : tf === "15m" || tf === "1h" || tf === "4h" || tf === "1d"
+        ? tf
+        : "1h";
   return {
-    strategy:
-      lastConfig?.strategy === "s2_oi_funding" ? "s2_oi_funding" : "s1_donchian",
+    strategy,
     symbol: (lastConfig?.symbol as string | undefined) ?? "ETHUSDT",
     market: (lastConfig?.market as MarketType | undefined) ?? "futures",
-    timeframe:
-      tf === "15m" || tf === "1h" || tf === "4h" || tf === "1d" ? tf : "1h",
+    timeframe,
     limit: lastConfig?.limit ?? 720,
     days: lastConfig?.days ?? 7,
     startDate,
@@ -897,8 +921,8 @@ export function BacktestParamsSections({
               <div className="grid grid-cols-2 gap-2">
                 <ParamNumberField control={control} errors={errors} name="s2aOi15mMinPct" label="15m OI 增幅" unit="%" min={0} max={100} step={0.5} disabled={isRunning} />
                 <ParamNumberField control={control} errors={errors} name="s2aOi1hMinPct" label="1h OI 增幅" unit="%" min={0} max={200} step={1} disabled={isRunning} />
-                <ParamNumberField control={control} errors={errors} name="s2aGainMinPct" label="15m 最小涨幅" unit="%" min={0} max={50} step={0.1} disabled={isRunning} />
-                <ParamNumberField control={control} errors={errors} name="s2aGainMaxPct" label="15m 最大涨幅" unit="%" min={0.5} max={100} step={0.5} disabled={isRunning} />
+                <ParamNumberField control={control} errors={errors} name="s2aGainMinPct" label="单根最小涨幅" unit="%" min={0} max={50} step={0.1} disabled={isRunning} />
+                <ParamNumberField control={control} errors={errors} name="s2aGainMaxPct" label="单根最大涨幅" unit="%" min={0.5} max={100} step={0.5} disabled={isRunning} />
                 <ParamNumberField control={control} errors={errors} name="s2aBreakoutLookback" label="突破前 N 根" unit="根" min={2} max={96} step={1} integer disabled={isRunning} />
                 <ParamNumberField control={control} errors={errors} name="s2aTakerRatioMin" label="买卖比下限" min={0.1} max={10} step={0.05} disabled={isRunning} />
                 <ParamNumberField control={control} errors={errors} name="s2aFundingMaxPct" label="费率上限" unit="%" min={-1} max={2} step={0.01} allowNegative disabled={isRunning} />

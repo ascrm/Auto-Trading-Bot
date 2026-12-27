@@ -540,14 +540,15 @@ def evaluate_s2a_entry(
     oi_timestamps: list[int] | None = None,
     ratio_timestamps: list[int] | None = None,
     params: S2Params | None = None,
+    bar_step_ms: int = 900_000,
 ) -> TradeSignal:
-    """策略二 2A：主力建仓轧空加速（15m 做多）。"""
+    """策略二 2A：主力建仓轧空加速（多周期可调，默认 15m 做多）。"""
     p = params or S2Params()
     n = len(candles_15m)
     idx = _resolve_index(n, bar_idx)
     if idx < max(p.s2a_breakout_lookback, p.atr_period) or idx >= n:
         last_ts = int(candles_15m[-1]["ts"]) if candles_15m else 0
-        return _hold_signal("s2a_squeeze_long", symbol, last_ts, "15m K线数量不足")
+        return _hold_signal("s2a_squeeze_long", symbol, last_ts, "K线数量不足")
 
     bar = candles_15m[idx]
     candle_ts = int(bar["ts"])
@@ -562,7 +563,7 @@ def evaluate_s2a_entry(
     if len(taker_ratios) < 3:
         return _hold_signal("s2a_squeeze_long", symbol, candle_ts, "主动买卖比数据不足")
     fresh_ok, fresh_msg = _check_derivatives_freshness(
-        candle_ts + 15 * 60 * 1000, oi_timestamps, ratio_timestamps
+        candle_ts + max(60_000, int(bar_step_ms)), oi_timestamps, ratio_timestamps
     )
     if not fresh_ok:
         return _hold_signal("s2a_squeeze_long", symbol, candle_ts, fresh_msg)
@@ -675,14 +676,15 @@ def evaluate_s2b_entry(
     oi_timestamps: list[int] | None = None,
     ratio_timestamps: list[int] | None = None,
     params: S2Params | None = None,
+    bar_step_ms: int = 900_000,
 ) -> TradeSignal:
-    """策略二 2B：暴涨山寨币主力撤退确认做空（15m）。"""
+    """策略二 2B：暴涨山寨币主力撤退确认做空（多周期可调，默认 15m）。"""
     p = params or S2Params()
     n = len(candles_15m)
     idx = _resolve_index(n, bar_idx)
     if idx < max(p.s2b_break_low_lookback, p.s2b_stall_bars, p.atr_period) or idx >= n:
         last_ts = int(candles_15m[-1]["ts"]) if candles_15m else 0
-        return _hold_signal("s2b_exhaustion_short", symbol, last_ts, "15m K线数量不足")
+        return _hold_signal("s2b_exhaustion_short", symbol, last_ts, "K线数量不足")
 
     bar = candles_15m[idx]
     candle_ts = int(bar["ts"])
@@ -698,13 +700,15 @@ def evaluate_s2b_entry(
         return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, "OI 历史数据不足")
     if len(taker_ratios) < 3:
         return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, "主动买卖比数据不足")
+    step_ms = max(60_000, int(bar_step_ms))
     fresh_ok, fresh_msg = _check_derivatives_freshness(
-        candle_ts + 15 * 60 * 1000, oi_timestamps, ratio_timestamps
+        candle_ts + step_ms, oi_timestamps, ratio_timestamps
     )
     if not fresh_ok:
         return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, fresh_msg)
 
-    h_window = candles_15m[max(0, idx - 95) : idx + 1]
+    bars_24h = max(2, round(86_400_000 / step_ms))
+    h_window = candles_15m[max(0, idx - (bars_24h - 1)) : idx + 1]
     h_max = max(float(c["high"]) for c in h_window)
     if h_max <= 0:
         return _hold_signal("s2b_exhaustion_short", symbol, candle_ts, "最高价异常")

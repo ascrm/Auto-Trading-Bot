@@ -6,6 +6,7 @@ import {
   Activity,
   BarChart3,
   BookOpen,
+  FlaskConical,
   PauseCircle,
   Search,
   Settings,
@@ -188,6 +189,13 @@ export function CommandMenu() {
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-2 aria-selected:bg-hover"
               >
                 <BarChart3 className="h-3.5 w-3.5 text-accent" /> 策略回测与复盘
+              </Command.Item>
+              <Command.Item
+                value="优化 AI 防过拟合 盲测 optimizer"
+                onSelect={() => run(() => navigate("/optimizer"))}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-2 aria-selected:bg-hover"
+              >
+                <FlaskConical className="h-3.5 w-3.5 text-accent" /> AI 防过拟合优化中心
               </Command.Item>
               <Command.Item
                 value="账本 成交 records ledger"

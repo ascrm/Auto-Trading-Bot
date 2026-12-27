@@ -353,6 +353,9 @@ class TradingWsClient {
       case "BACKTEST_PROGRESS":
         eventBus.emit("backtest:progress", msg.data);
         break;
+      case "OPTIMIZER_PROGRESS":
+        eventBus.emit("optimizer:progress", msg.data);
+        break;
     }
   }
 }
