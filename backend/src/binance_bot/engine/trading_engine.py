@@ -31,7 +31,6 @@ from binance_bot.config.settings import (
     flatten_watchlist_groups,
     load_config,
     migrate_watchlist_to_groups,
-    save_config,
     to_binance_symbol,
     validate_watchlist,
     validate_watchlist_groups,
@@ -62,7 +61,7 @@ from binance_bot.execution.base import (
     OrderRequest,
     gen_client_order_id,
 )
-from binance_bot.execution.binance_broker import LIVE_POS_META_KEY, BinanceBroker
+from binance_bot.execution.binance_broker import BinanceBroker
 from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.execution.paper_broker import PaperBroker
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
@@ -105,7 +104,7 @@ class TradingEngine:
         self.user_data_ws: BinanceUserDataWS | None = None
         self.reconciler: PositionReconciler | None = None
         self.health_monitor: HealthMonitor | None = None
-        self.profile_store = StrategyProfileStore()
+        self.profile_store = StrategyProfileStore(self.repo)
         self._s1_params: S1Params = S1Params()
         self._s1_baseline: dict[str, Any] = {}
         self.drift_monitor: PerformanceDriftMonitor | None = None
@@ -594,9 +593,9 @@ class TradingEngine:
         is_closing = reduce_only or order_type in ("STOP_MARKET", "TAKE_PROFIT_MARKET") or rp != ZERO
         pos_meta: dict[str, Any] = {}
         if isinstance(self.broker, BinanceBroker):
-            meta_map = await self.repo.get_state(LIVE_POS_META_KEY)
-            if isinstance(meta_map, dict) and isinstance(meta_map.get(sym), dict):
-                pos_meta = dict(meta_map[sym])
+            pos_map_db = await self.repo.get_positions(self.mode)
+            if sym in pos_map_db:
+                pos_meta = dict(pos_map_db[sym])
             if not pos_meta:
                 pos_meta = self.broker.get_recent_meta(sym) or {}
 
@@ -662,23 +661,21 @@ class TradingEngine:
             if len(self._protected_limit_cids) > 500:
                 self._protected_limit_cids.clear()
             pos_side = "LONG" if api_side == "BUY" else "SHORT"
-            meta_map = await self.repo.get_state(LIVE_POS_META_KEY)
-            if not isinstance(meta_map, dict):
-                meta_map = {}
-            prev = meta_map.get(sym) if isinstance(meta_map.get(sym), dict) else None
+            pos_map_db = await self.repo.get_positions(self.mode)
+            prev = pos_map_db.get(sym)
             if prev and str(prev.get("side") or "").upper() == pos_side:
                 p_qty = D(prev.get("qty"))
                 p_entry = D(prev.get("entry_price") or last_px)
                 tot_qty = p_qty + last_qty
                 w_entry = (p_entry * p_qty + last_px * last_qty) / tot_qty if tot_qty > ZERO else last_px
-                meta_map[sym] = {
+                new_entry = {
                     **prev,
                     "entry_price": str(w_entry),
                     "qty": str(tot_qty),
                     "entry_fee_share": str(D(prev.get("entry_fee_share")) + fee),
                 }
             else:
-                meta_map[sym] = {
+                new_entry = {
                     "symbol": sym,
                     "side": pos_side,
                     "strategy": strat,
@@ -696,7 +693,7 @@ class TradingEngine:
                     "partial_closed": False,
                     "trailing_activated": False,
                 }
-            await self.repo.set_state(LIVE_POS_META_KEY, meta_map)
+            await self.repo.upsert_position(self.mode, sym, new_entry)
 
     async def _on_user_status(self, status: str) -> None:
         self.ws_private_state = status
@@ -711,7 +708,7 @@ class TradingEngine:
                 self.drift_monitor.update_baseline({})
             return
         try:
-            doc = await asyncio.to_thread(self.profile_store.load_and_verify_profile, profile_id)
+            doc = await self.profile_store.load_and_verify_profile(profile_id)
             raw_p = doc.get("params") or {}
             self._s1_params = S1Params(**raw_p)
             self._s1_baseline = dict(doc.get("oosBaseline") or {})
@@ -731,7 +728,7 @@ class TradingEngine:
     async def _pause_strategy_for_drift(self, strategy_id: str) -> None:
         if strategy_id == "s1_donchian" and self.config.enable_s1_donchian:
             self.config.enable_s1_donchian = False
-            await asyncio.to_thread(save_config, self.config)
+            await self.repo.save_bot_config(self.config, source="drift_l3")
             await self._emit_log("RISK", "实盘退化触发 L3，已自动暂停 s1_donchian 开新仓（保留已有仓位保护单）")
             await self._publish_account_snapshot(force=True)
 
@@ -739,6 +736,7 @@ class TradingEngine:
         """初始化所有异步资源并启动后台协程组。"""
         await self.repo.connect()
         await self.bus.connect()
+        self.config = await self.repo.ensure_bot_config_seeded(self.config)
         await self._load_persisted_state()
         await self._sync_watchlist_from_repo()
         await self._load_active_s1_profile()
@@ -1728,20 +1726,20 @@ class TradingEngine:
                         or self.config.enable_s2b_exhaustion_short
                     ):
                         return BusReply(cmd.cmd_id, False, error_code="NO_STRATEGY", error_message="请至少开启一个策略")
-                    await asyncio.to_thread(save_config, self.config)
+                    await self.repo.save_bot_config(self.config, source="engine_control")
                     self.running = True
                     await self.repo.set_state("engine_running", True)
                     await self._emit_log("INFO", f"已启动策略运行 ({strat_id or 'ALL'})")
                 elif ctrl == "PAUSE":
                     if strat_id == "s1_donchian":
                         self.config.enable_s1_donchian = False
-                        await asyncio.to_thread(save_config, self.config)
+                        await self.repo.save_bot_config(self.config, source="engine_control")
                     elif strat_id == "s2a_squeeze_long":
                         self.config.enable_s2a_squeeze_long = False
-                        await asyncio.to_thread(save_config, self.config)
+                        await self.repo.save_bot_config(self.config, source="engine_control")
                     elif strat_id == "s2b_exhaustion_short":
                         self.config.enable_s2b_exhaustion_short = False
-                        await asyncio.to_thread(save_config, self.config)
+                        await self.repo.save_bot_config(self.config, source="engine_control")
                     else:
                         self.running = False
                         await self.repo.set_state("engine_running", False)
@@ -1850,7 +1848,7 @@ class TradingEngine:
             if act == "ACTIVATE_PROFILE":
                 pid = str(p.get("profileId") or "").strip()
                 self.config.active_s1_profile_id = pid or None
-                await asyncio.to_thread(save_config, self.config)
+                await self.repo.save_bot_config(self.config, source="activate_profile")
                 await self._load_active_s1_profile()
                 return BusReply(cmd.cmd_id, True, data={"activeProfileId": self.config.active_s1_profile_id})
 

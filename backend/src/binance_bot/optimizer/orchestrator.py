@@ -71,7 +71,7 @@ class OptimizerManager:
         self.store = store
         self.repo = repo
         self.ledger = OptimizationLedger(repo)
-        self.profile_store = profile_store or StrategyProfileStore()
+        self.profile_store = profile_store or StrategyProfileStore(repo)
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._logger = get_logger("optimizer.orchestrator")
@@ -127,7 +127,7 @@ class OptimizerManager:
         return True
 
     async def start_session(self, req: dict[str, Any], base_cfg: BotConfig | None = None) -> dict[str, Any]:
-        cfg = base_cfg or await asyncio.to_thread(load_config)
+        cfg = base_cfg or await self.repo.ensure_bot_config_seeded(await asyncio.to_thread(load_config))
         strategy = str(req.get("strategy") or "s1_donchian")
         if strategy != "s1_donchian":
             raise ValueError("首期仅支持 s1_donchian 策略优化（S2 待接入 6~12 个月历史归档 metrics 后开放）")
@@ -561,20 +561,6 @@ class OptimizerManager:
                     best_trial_id=global_best["trialId"],
                     best_score=global_best.get("compositeScore"),
                 )
-                self.ledger.write_round_artifact(
-                    session_id,
-                    r_idx,
-                    {
-                        "roundIndex": r_idx,
-                        "searchSpace": current_space,
-                        "bestTrialId": round_best["trialId"],
-                        "compositeScore": round_best.get("compositeScore"),
-                        "plateauScore": round_best.get("plateauScore"),
-                        "oosMetrics": round_best["oosMetrics"],
-                        "stress": round_best["stress"],
-                        "neighborhood": round_best["neighborhood"],
-                    },
-                )
 
                 cur_score = float(global_best.get("compositeScore") or -999)
                 if prev_best_score is not None:
@@ -688,7 +674,7 @@ class OptimizerManager:
         if not best_trial:
             raise ValueError("缺少最优候选实验")
 
-        cfg = base_cfg or await asyncio.to_thread(load_config)
+        cfg = base_cfg or await self.repo.ensure_bot_config_seeded(await asyncio.to_thread(load_config))
         eff_cfg = RiskInvariantGuard.enforce(cfg, slippage_rate=0.0010)
         eff_cfg_2x = RiskInvariantGuard.enforce(cfg, slippage_rate=0.0020)
 
@@ -780,7 +766,7 @@ class OptimizerManager:
         promoted_profile_id = ""
         profile_doc: dict[str, Any] | None = None
         if passed:
-            profile_doc = self.profile_store.issue_candidate_profile(
+            profile_doc = await self.profile_store.issue_candidate_profile(
                 strategy=detail["strategy"],
                 session_id=session_id,
                 trial_id=best_trial["trialId"],

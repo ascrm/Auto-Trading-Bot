@@ -16,8 +16,10 @@ import aiosqlite
 
 from binance_bot.config.settings import (
     DB_PATH,
+    BotConfig,
     flatten_watchlist_groups,
     migrate_watchlist_to_groups,
+    validate_config,
     validate_watchlist,
     validate_watchlist_groups,
     validate_watchlist_tags,
@@ -458,6 +460,78 @@ class TradingRepository:
                 created_at_ms INTEGER NOT NULL,
                 unsealed_at_ms INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                diff_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS strategy_profiles (
+                profile_id TEXT PRIMARY KEY,
+                strategy TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '',
+                trial_id TEXT NOT NULL DEFAULT '',
+                dataset_fingerprint TEXT NOT NULL DEFAULT '',
+                params_json TEXT NOT NULL,
+                oos_baseline_json TEXT NOT NULL,
+                holdout_summary_json TEXT NOT NULL DEFAULT '{}',
+                sha256 TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                activated_at_ms INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS positions (
+                mode TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                strategy TEXT NOT NULL DEFAULT '',
+                entry_price TEXT NOT NULL DEFAULT '0',
+                qty TEXT NOT NULL DEFAULT '0',
+                margin TEXT NOT NULL DEFAULT '0',
+                leverage INTEGER NOT NULL DEFAULT 3,
+                stop_loss TEXT NOT NULL DEFAULT '0',
+                init_stop_loss TEXT NOT NULL DEFAULT '0',
+                take_profit TEXT NOT NULL DEFAULT '0',
+                stop_order_id TEXT NOT NULL DEFAULT '',
+                take_profit_order_id TEXT NOT NULL DEFAULT '',
+                peak_price TEXT NOT NULL DEFAULT '0',
+                trough_price TEXT NOT NULL DEFAULT '0',
+                entry_fee_share TEXT NOT NULL DEFAULT '0',
+                opened_at_ms INTEGER NOT NULL DEFAULT 0,
+                partial_closed INTEGER NOT NULL DEFAULT 0,
+                trailing_activated INTEGER NOT NULL DEFAULT 0,
+                extra_json TEXT NOT NULL DEFAULT '{}',
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (mode, symbol)
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_chat_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                context_json TEXT NOT NULL DEFAULT '{}',
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                model TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL
+            );
             """
         )
 
@@ -525,6 +599,16 @@ class TradingRepository:
                 ON opt_ai_decisions (session_id, round_index, attempt);
             CREATE INDEX IF NOT EXISTS idx_opt_holdout_strategy
                 ON opt_holdout_audits (strategy, status);
+            CREATE INDEX IF NOT EXISTS idx_settings_audit_ts
+                ON settings_audit_log (created_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_strategy_profiles_strat_ts
+                ON strategy_profiles (strategy, created_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_positions_mode_ts
+                ON positions (mode, updated_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_chat_threads_updated
+                ON agent_chat_threads (updated_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_thread
+                ON agent_chat_messages (thread_id, id ASC);
             """
         )
 
@@ -1267,7 +1351,7 @@ class TradingRepository:
         amount = _to_float(initial_usdt, 6)
         now = _now_ms()
         async with self._write_scope() as conn:
-            for table in (*_MODE_TABLES, "equity_snapshots"):
+            for table in (*_MODE_TABLES, "equity_snapshots", "positions"):
                 await conn.execute(f"DELETE FROM {table} WHERE mode = 'PAPER'")
             await conn.execute(
                 """
@@ -1546,3 +1630,465 @@ class TradingRepository:
                 groups=norm_groups,
             )
             return {"items": norm_items, "tags": norm_tags, "groups": norm_groups}
+
+    @staticmethod
+    def _strip_watchlist_fields(raw: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: v
+            for k, v in raw.items()
+            if k not in ("watchlist", "watchlist_tags", "watchlist_groups")
+        }
+
+    async def get_bot_config(self) -> dict[str, Any] | None:
+        """从 bot_settings 表读取运行配置字典（不含自选表字段）。"""
+        conn = self._require_conn()
+        cur = await conn.execute("SELECT config_json FROM bot_settings WHERE id = 1")
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(str(row["config_json"]))
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    async def save_bot_config(self, cfg: BotConfig, *, source: str = "system") -> BotConfig:
+        """原子写入 bot_settings（剥离自选冗余字段）并记录键级变更审计日志。"""
+        stripped = self._strip_watchlist_fields(cfg.model_dump(mode="json"))
+        now = _now_ms()
+        async with self._write_scope() as conn:
+            cur = await conn.execute("SELECT config_json FROM bot_settings WHERE id = 1")
+            prev_row = await cur.fetchone()
+            prev_map: dict[str, Any] = {}
+            if prev_row is not None:
+                try:
+                    loaded = json.loads(str(prev_row["config_json"]))
+                    if isinstance(loaded, dict):
+                        prev_map = loaded
+                except (TypeError, ValueError):
+                    prev_map = {}
+
+            diff: dict[str, dict[str, Any]] = {}
+            all_keys = set(prev_map.keys()) | set(stripped.keys())
+            for k in sorted(all_keys):
+                if prev_map.get(k) != stripped.get(k):
+                    diff[k] = {"old": prev_map.get(k), "new": stripped.get(k)}
+
+            await conn.execute(
+                """
+                INSERT INTO bot_settings (id, config_json, updated_at_ms)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (json.dumps(stripped, ensure_ascii=False), now),
+            )
+            if diff:
+                await conn.execute(
+                    """
+                    INSERT INTO settings_audit_log (source, diff_json, created_at_ms)
+                    VALUES (?, ?, ?)
+                    """,
+                    (str(source or "system"), json.dumps(diff, ensure_ascii=False), now),
+                )
+        return cfg
+
+    async def ensure_bot_config_seeded(self, fallback_cfg: BotConfig) -> BotConfig:
+        """若 bot_settings 为空则用 fallback_cfg（如遗留 config.json）单次播种，并合并库内实时自选。"""
+        stored = await self.get_bot_config()
+        if stored is None:
+            async with self._write_scope() as conn:
+                cur = await conn.execute("SELECT config_json FROM bot_settings WHERE id = 1")
+                row = await cur.fetchone()
+                if row is None:
+                    stripped = self._strip_watchlist_fields(fallback_cfg.model_dump(mode="json"))
+                    now = _now_ms()
+                    await conn.execute(
+                        "INSERT INTO bot_settings (id, config_json, updated_at_ms) VALUES (1, ?, ?)",
+                        (json.dumps(stripped, ensure_ascii=False), now),
+                    )
+                    stored = stripped
+                else:
+                    try:
+                        parsed = json.loads(str(row["config_json"]))
+                        stored = parsed if isinstance(parsed, dict) else {}
+                    except (TypeError, ValueError):
+                        stored = {}
+
+        merged = dict(stored)
+        wl = await self.get_watchlist_state()
+        if wl is not None:
+            merged["watchlist"] = wl["items"]
+            merged["watchlist_tags"] = wl["tags"]
+            merged["watchlist_groups"] = wl["groups"]
+        else:
+            merged["watchlist"] = fallback_cfg.watchlist
+            merged["watchlist_tags"] = fallback_cfg.watchlist_tags
+            merged["watchlist_groups"] = fallback_cfg.watchlist_groups
+        return validate_config(merged)
+
+    async def list_settings_audit(self, limit: int = 50) -> list[dict[str, Any]]:
+        """按时间倒序读取配置变更审计日志。"""
+        conn = self._require_conn()
+        eff = max(1, min(int(limit), 200))
+        cur = await conn.execute(
+            "SELECT id, source, diff_json, created_at_ms FROM settings_audit_log ORDER BY created_at_ms DESC, id DESC LIMIT ?",
+            (eff,),
+        )
+        items: list[dict[str, Any]] = []
+        for row in await cur.fetchall():
+            try:
+                diff = json.loads(str(row["diff_json"]))
+            except (TypeError, ValueError):
+                diff = {}
+            items.append(
+                {
+                    "id": int(row["id"]),
+                    "source": str(row["source"]),
+                    "diff": diff,
+                    "createdAtTs": int(row["created_at_ms"]),
+                }
+            )
+        return items
+
+    _POSITION_CORE_KEYS = (
+        "symbol",
+        "side",
+        "strategy",
+        "entry_price",
+        "qty",
+        "margin",
+        "leverage",
+        "stop_loss",
+        "init_stop_loss",
+        "take_profit",
+        "stop_order_id",
+        "take_profit_order_id",
+        "peak_price",
+        "trough_price",
+        "entry_fee_share",
+        "opened_at_ms",
+        "partial_closed",
+        "trailing_activated",
+    )
+
+    async def get_positions(self, mode: str) -> dict[str, dict[str, Any]]:
+        """读取指定模式下全部结构化持仓元数据并无损还原 extra_json 字段。"""
+        conn = self._require_conn()
+        eff_mode = str(mode or "PAPER").upper()
+        cur = await conn.execute(
+            """
+            SELECT symbol, side, strategy, entry_price, qty, margin, leverage,
+                   stop_loss, init_stop_loss, take_profit, stop_order_id,
+                   take_profit_order_id, peak_price, trough_price, entry_fee_share,
+                   opened_at_ms, partial_closed, trailing_activated, extra_json
+            FROM positions
+            WHERE mode = ?
+            """,
+            (eff_mode,),
+        )
+        result: dict[str, dict[str, Any]] = {}
+        for row in await cur.fetchall():
+            sym = str(row["symbol"]).upper()
+            try:
+                extra = json.loads(str(row["extra_json"]))
+                if not isinstance(extra, dict):
+                    extra = {}
+            except (TypeError, ValueError):
+                extra = {}
+            entry: dict[str, Any] = {
+                **extra,
+                "symbol": sym,
+                "side": str(row["side"]).upper(),
+                "strategy": str(row["strategy"] or ""),
+                "entry_price": str(row["entry_price"]),
+                "qty": str(row["qty"]),
+                "margin": str(row["margin"]),
+                "leverage": int(row["leverage"] or 3),
+                "stop_loss": str(row["stop_loss"]),
+                "init_stop_loss": str(row["init_stop_loss"]),
+                "take_profit": str(row["take_profit"]),
+                "stop_order_id": str(row["stop_order_id"] or ""),
+                "take_profit_order_id": str(row["take_profit_order_id"] or ""),
+                "peak_price": str(row["peak_price"]),
+                "trough_price": str(row["trough_price"]),
+                "entry_fee_share": str(row["entry_fee_share"]),
+                "opened_at_ms": int(row["opened_at_ms"] or 0),
+                "partial_closed": bool(row["partial_closed"]),
+                "trailing_activated": bool(row["trailing_activated"]),
+            }
+            result[sym] = entry
+        return result
+
+    @classmethod
+    def _position_row_params(cls, mode: str, symbol: str, pos: dict[str, Any], now_ms: int) -> tuple[Any, ...]:
+        sym = str(symbol or pos.get("symbol") or "").upper()
+        extra = {
+            k: (str(v) if isinstance(v, Decimal) else v)
+            for k, v in pos.items()
+            if k not in cls._POSITION_CORE_KEYS
+        }
+        return (
+            str(mode or "PAPER").upper(),
+            sym,
+            str(pos.get("side") or "LONG").upper(),
+            str(pos.get("strategy") or ""),
+            str(pos.get("entry_price") if pos.get("entry_price") is not None else "0"),
+            str(pos.get("qty") if pos.get("qty") is not None else "0"),
+            str(pos.get("margin") if pos.get("margin") is not None else "0"),
+            int(pos.get("leverage") or 3),
+            str(pos.get("stop_loss") if pos.get("stop_loss") is not None else "0"),
+            str(pos.get("init_stop_loss") if pos.get("init_stop_loss") is not None else "0"),
+            str(pos.get("take_profit") if pos.get("take_profit") is not None else "0"),
+            str(pos.get("stop_order_id") or ""),
+            str(pos.get("take_profit_order_id") or ""),
+            str(pos.get("peak_price") if pos.get("peak_price") is not None else "0"),
+            str(pos.get("trough_price") if pos.get("trough_price") is not None else "0"),
+            str(pos.get("entry_fee_share") if pos.get("entry_fee_share") is not None else "0"),
+            int(pos.get("opened_at_ms") or 0),
+            1 if pos.get("partial_closed") else 0,
+            1 if pos.get("trailing_activated") else 0,
+            json.dumps(extra, ensure_ascii=False, default=str),
+            now_ms,
+        )
+
+    _POSITION_UPSERT_SQL = """
+        INSERT INTO positions (
+            mode, symbol, side, strategy, entry_price, qty, margin, leverage,
+            stop_loss, init_stop_loss, take_profit, stop_order_id,
+            take_profit_order_id, peak_price, trough_price, entry_fee_share,
+            opened_at_ms, partial_closed, trailing_activated, extra_json, updated_at_ms
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(mode, symbol) DO UPDATE SET
+            side = excluded.side,
+            strategy = excluded.strategy,
+            entry_price = excluded.entry_price,
+            qty = excluded.qty,
+            margin = excluded.margin,
+            leverage = excluded.leverage,
+            stop_loss = excluded.stop_loss,
+            init_stop_loss = excluded.init_stop_loss,
+            take_profit = excluded.take_profit,
+            stop_order_id = excluded.stop_order_id,
+            take_profit_order_id = excluded.take_profit_order_id,
+            peak_price = excluded.peak_price,
+            trough_price = excluded.trough_price,
+            entry_fee_share = excluded.entry_fee_share,
+            opened_at_ms = excluded.opened_at_ms,
+            partial_closed = excluded.partial_closed,
+            trailing_activated = excluded.trailing_activated,
+            extra_json = excluded.extra_json,
+            updated_at_ms = excluded.updated_at_ms
+    """
+
+    async def upsert_position(self, mode: str, symbol: str, pos: dict[str, Any]) -> None:
+        """按 (mode, symbol) 增量更新单条持仓元数据。"""
+        now = _now_ms()
+        async with self._write_scope() as conn:
+            await conn.execute(self._POSITION_UPSERT_SQL, self._position_row_params(mode, symbol, pos, now))
+
+    async def delete_position(self, mode: str, symbol: str) -> None:
+        async with self._write_scope() as conn:
+            await conn.execute(
+                "DELETE FROM positions WHERE mode = ? AND symbol = ?",
+                (str(mode or "PAPER").upper(), str(symbol).upper()),
+            )
+
+    async def clear_positions(self, mode: str) -> None:
+        async with self._write_scope() as conn:
+            await conn.execute("DELETE FROM positions WHERE mode = ?", (str(mode or "PAPER").upper(),))
+
+    async def replace_positions(self, mode: str, positions_map: dict[str, dict[str, Any]]) -> None:
+        """在原子作用域内同步指定模式的全部持仓行（清理已平仓标的并 upsert 活跃持仓）。"""
+        eff_mode = str(mode or "PAPER").upper()
+        now = _now_ms()
+        keep_syms = [str(k).upper() for k in positions_map.keys()]
+        async with self._write_scope() as conn:
+            if not keep_syms:
+                await conn.execute("DELETE FROM positions WHERE mode = ?", (eff_mode,))
+            else:
+                placeholders = ", ".join("?" for _ in keep_syms)
+                await conn.execute(
+                    f"DELETE FROM positions WHERE mode = ? AND symbol NOT IN ({placeholders})",
+                    [eff_mode, *keep_syms],
+                )
+                rows = [
+                    self._position_row_params(eff_mode, sym, pos, now)
+                    for sym, pos in positions_map.items()
+                    if isinstance(pos, dict)
+                ]
+                if rows:
+                    await conn.executemany(self._POSITION_UPSERT_SQL, rows)
+
+    async def create_chat_thread(
+        self,
+        *,
+        thread_id: str,
+        title: str,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = _now_ms()
+        ctx = context or {}
+        async with self._write_scope() as conn:
+            await conn.execute(
+                """
+                INSERT INTO agent_chat_threads (thread_id, title, context_json, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (thread_id, title[:60], json.dumps(ctx, ensure_ascii=False), now, now),
+            )
+        return {
+            "threadId": thread_id,
+            "title": title[:60],
+            "context": ctx,
+            "createdAtTs": now,
+            "updatedAtTs": now,
+        }
+
+    async def list_chat_threads(self, limit: int = 30) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        eff = max(1, min(int(limit), 100))
+        cur = await conn.execute(
+            """
+            SELECT thread_id, title, context_json, created_at_ms, updated_at_ms
+            FROM agent_chat_threads
+            ORDER BY updated_at_ms DESC
+            LIMIT ?
+            """,
+            (eff,),
+        )
+        items: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            try:
+                ctx = json.loads(str(r["context_json"]))
+            except (TypeError, ValueError):
+                ctx = {}
+            items.append(
+                {
+                    "threadId": str(r["thread_id"]),
+                    "title": str(r["title"]),
+                    "context": ctx if isinstance(ctx, dict) else {},
+                    "createdAtTs": int(r["created_at_ms"]),
+                    "updatedAtTs": int(r["updated_at_ms"]),
+                }
+            )
+        return items
+
+    async def get_chat_thread(self, thread_id: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT thread_id, title, context_json, created_at_ms, updated_at_ms
+            FROM agent_chat_threads
+            WHERE thread_id = ?
+            """,
+            (thread_id,),
+        )
+        r = await cur.fetchone()
+        if r is None:
+            return None
+        try:
+            ctx = json.loads(str(r["context_json"]))
+        except (TypeError, ValueError):
+            ctx = {}
+        return {
+            "threadId": str(r["thread_id"]),
+            "title": str(r["title"]),
+            "context": ctx if isinstance(ctx, dict) else {},
+            "createdAtTs": int(r["created_at_ms"]),
+            "updatedAtTs": int(r["updated_at_ms"]),
+        }
+
+    async def touch_chat_thread(
+        self,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        now = _now_ms()
+        sets = ["updated_at_ms = ?"]
+        params: list[Any] = [now]
+        if title is not None:
+            sets.append("title = ?")
+            params.append(title[:60])
+        if context is not None:
+            sets.append("context_json = ?")
+            params.append(json.dumps(context, ensure_ascii=False))
+        params.append(thread_id)
+        async with self._write_scope() as conn:
+            await conn.execute(
+                f"UPDATE agent_chat_threads SET {', '.join(sets)} WHERE thread_id = ?",
+                params,
+            )
+
+    async def delete_chat_thread(self, thread_id: str) -> bool:
+        async with self._write_scope() as conn:
+            await conn.execute("DELETE FROM agent_chat_messages WHERE thread_id = ?", (thread_id,))
+            cur = await conn.execute("DELETE FROM agent_chat_threads WHERE thread_id = ?", (thread_id,))
+            return int(cur.rowcount or 0) > 0
+
+    async def add_chat_message(
+        self,
+        *,
+        thread_id: str,
+        role: str,
+        content: str,
+        tool_calls: list[dict[str, Any]] | None = None,
+        model: str = "",
+    ) -> dict[str, Any]:
+        now = _now_ms()
+        tc = tool_calls or []
+        async with self._write_scope() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO agent_chat_messages (thread_id, role, content, tool_calls_json, model, created_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (thread_id, role, content, json.dumps(tc, ensure_ascii=False), model, now),
+            )
+            msg_id = int(cur.lastrowid or 0)
+        return {
+            "id": msg_id,
+            "threadId": thread_id,
+            "role": role,
+            "content": content,
+            "toolCalls": tc,
+            "model": model,
+            "createdAtTs": now,
+        }
+
+    async def list_chat_messages(self, thread_id: str, limit: int = 60) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        eff = max(1, min(int(limit), 200))
+        cur = await conn.execute(
+            """
+            SELECT id, thread_id, role, content, tool_calls_json, model, created_at_ms
+            FROM agent_chat_messages
+            WHERE thread_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (thread_id, eff),
+        )
+        rows = list(reversed(await cur.fetchall()))
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                tc = json.loads(str(r["tool_calls_json"]))
+            except (TypeError, ValueError):
+                tc = []
+            items.append(
+                {
+                    "id": int(r["id"]),
+                    "threadId": str(r["thread_id"]),
+                    "role": str(r["role"]),
+                    "content": str(r["content"]),
+                    "toolCalls": tc if isinstance(tc, list) else [],
+                    "model": str(r["model"]),
+                    "createdAtTs": int(r["created_at_ms"]),
+                }
+            )
+        return items

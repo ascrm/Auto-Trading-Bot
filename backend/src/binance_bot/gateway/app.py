@@ -67,7 +67,7 @@ def create_app() -> FastAPI:
         app.state.engine = engine
         try:
             await repo.connect()
-            boot_cfg = await asyncio.to_thread(load_config)
+            boot_cfg = await repo.ensure_bot_config_seeded(await asyncio.to_thread(load_config))
             await repo.ensure_watchlist_seeded(
                 fallback_items=boot_cfg.watchlist,
                 fallback_tags=boot_cfg.watchlist_tags,
@@ -75,6 +75,7 @@ def create_app() -> FastAPI:
             )
             await bus.connect()
             if engine is not None:
+                engine.config = boot_cfg
                 await engine.start()
             await ws_hub.start()
             logger.info("gateway_started", host=env.gateway_host, port=env.gateway_port, bus=env.bus_backend)

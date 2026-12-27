@@ -102,7 +102,6 @@ class PaperBroker:
         if not isinstance(wallet, dict) or "wallet_balance" not in wallet:
             wallet = {
                 "wallet_balance": str(quantize_usdt(self.initial_usdt)),
-                "positions": {},
                 "open_orders": {},
             }
             await self.repo.set_state(WALLET_STATE_KEY, wallet)
@@ -113,12 +112,33 @@ class PaperBroker:
                 note="模拟盘初始资金注入",
                 mode="PAPER",
             )
-        wallet.setdefault("positions", {})
         wallet.setdefault("open_orders", {})
-        return wallet
+        positions = await self.repo.get_positions("PAPER")
+        # 一次性平滑迁移遗留 kv_state["paper_wallet"]["positions"] 到独立 positions 表
+        legacy_pos = wallet.get("positions")
+        if not positions and isinstance(legacy_pos, dict) and legacy_pos:
+            await self.repo.replace_positions("PAPER", legacy_pos)
+            positions = await self.repo.get_positions("PAPER")
+            cleaned = {
+                "wallet_balance": wallet["wallet_balance"],
+                "open_orders": wallet["open_orders"],
+            }
+            await self.repo.set_state(WALLET_STATE_KEY, cleaned)
+        return {
+            "wallet_balance": wallet["wallet_balance"],
+            "positions": positions,
+            "open_orders": wallet["open_orders"],
+        }
 
     async def _save_wallet(self, wallet: dict[str, Any]) -> None:
-        await self.repo.set_state(WALLET_STATE_KEY, wallet)
+        await self.repo.replace_positions("PAPER", wallet.get("positions") or {})
+        await self.repo.set_state(
+            WALLET_STATE_KEY,
+            {
+                "wallet_balance": wallet["wallet_balance"],
+                "open_orders": wallet.get("open_orders") or {},
+            },
+        )
 
     def _apply_slippage(self, price: Decimal, side: str, is_open: bool) -> Decimal:
         if is_open:

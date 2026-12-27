@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Bot,
   CheckCircle2,
   FlaskConical,
   Lock,
@@ -42,6 +43,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { eventBus } from "@/services/eventBus";
+import { useAgentChatStore } from "@/stores/useAgentChatStore";
 import type { OptimizerProgress, OptimizerSessionStatus } from "@/types/optimizer";
 import { cn } from "@/utils/cn";
 import { formatFullTime } from "@/utils/format";
@@ -101,6 +103,12 @@ export function OptimizerPage() {
   });
 
   const activeSessionId = selectedSessionId ?? sessionsQuery.data?.[0]?.sessionId ?? null;
+  const setAgentContextSessionId = useAgentChatStore((s) => s.setContextSessionId);
+  const openAgentWithPrompt = useAgentChatStore((s) => s.openWithPrompt);
+
+  useEffect(() => {
+    setAgentContextSessionId(activeSessionId);
+  }, [activeSessionId, setAgentContextSessionId]);
 
   const detailQuery = useQuery({
     queryKey: ["optimizer-session-detail", activeSessionId],
@@ -447,7 +455,22 @@ export function OptimizerPage() {
               ) : null}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              {detail ? (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() =>
+                    openAgentWithPrompt(
+                      "请结合真实账本数据，全面审计当前优化会话的样本外表现、参数高原稳健性、压力测试结果、AI 历史校验记录和过拟合风险，并给出是否建议解封盲测或上实盘的评估。",
+                      detail.sessionId
+                    )
+                  }
+                >
+                  <Bot className="h-3.5 w-3.5 text-accent-soft" /> AI 审计此会话
+                </Button>
+              ) : null}
+              <div className="flex items-center gap-1.5">
               {PIPELINE_STEPS.map((label, idx) => (
                 <div key={label} className="flex items-center gap-1.5">
                   <span
@@ -467,6 +490,7 @@ export function OptimizerPage() {
                   ) : null}
                 </div>
               ))}
+              </div>
             </div>
           </div>
 

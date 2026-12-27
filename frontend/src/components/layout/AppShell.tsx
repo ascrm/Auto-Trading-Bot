@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   BarChart3,
   BookOpen,
+  Bot,
   FlaskConical,
   RefreshCw,
   Settings,
@@ -19,6 +20,7 @@ import {
   fetchWatchlist,
   saveWatchlistGroups,
 } from "@/api/endpoints";
+import { AgentChatDrawer } from "@/components/agent/AgentChatDrawer";
 import { CommandMenu } from "@/components/layout/CommandMenu";
 import { KillSwitchModal } from "@/components/layout/KillSwitchModal";
 import { Button } from "@/components/ui/button";
@@ -26,6 +28,7 @@ import { eventBus } from "@/services/eventBus";
 import { switchMockMode } from "@/services/switchMockMode";
 import { wsClient } from "@/services/wsClient";
 import { isUpstreamDegraded, useMarketStore } from "@/stores/useMarketStore";
+import { useAgentChatStore } from "@/stores/useAgentChatStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import { setWatchlistSyncHandler, useWatchlistStore } from "@/stores/useWatchlistStore";
@@ -88,6 +91,8 @@ export function AppShell() {
   const setSymbolPickerOpen = useSystemStore((s) => s.setSymbolPickerOpen);
   const setCommandOpen = useSystemStore((s) => s.setCommandMenuOpen);
   const setKillOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
+  const agentOpen = useAgentChatStore((s) => s.open);
+  const toggleAgentOpen = useAgentChatStore((s) => s.toggleOpen);
 
   const wsStatus = useMarketStore((s) => s.wsStatus);
   const latencyMs = useMarketStore((s) => s.latencyMs);
@@ -195,6 +200,11 @@ export function AppShell() {
         setCommandOpen(true);
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        toggleAgentOpen();
+        return;
+      }
       if (
         (e.ctrlKey || e.metaKey) &&
         e.key.toLowerCase() === "p" &&
@@ -223,7 +233,7 @@ export function AppShell() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [location.pathname, setCommandOpen, setIntervalTf, setSymbolPickerOpen]);
+  }, [location.pathname, setCommandOpen, setIntervalTf, setSymbolPickerOpen, toggleAgentOpen]);
 
   const wsDotClass =
     wsStatus === "CONNECTED"
@@ -319,6 +329,21 @@ export function AppShell() {
               {wsShortMs}
             </span>
           </div>
+
+          <button
+            type="button"
+            onClick={toggleAgentOpen}
+            title="AI 量化审计助手 (Ctrl+J)"
+            aria-label="AI 量化审计助手"
+            className={cn(
+              "flex h-8 w-8 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
+              agentOpen
+                ? "border-accent bg-accent/20 text-accent-soft"
+                : "border-line bg-elevated/60 text-muted hover:border-accent/50 hover:text-ink"
+            )}
+          >
+            <Bot className="h-4 w-4" />
+          </button>
 
           <button
             type="button"
@@ -420,6 +445,7 @@ export function AppShell() {
 
       <CommandMenu />
       <KillSwitchModal />
+      <AgentChatDrawer />
     </div>
   );
 }

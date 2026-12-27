@@ -100,23 +100,30 @@ class BinanceBroker:
         return self._time_offset_ms
 
     async def _load_pos_meta(self) -> dict[str, dict[str, Any]]:
+        positions = await self.repo.get_positions(self.mode)
+        if positions:
+            return positions
+        # 一次性平滑迁移遗留 kv_state["live_pos_meta"] 到独立 positions 表
         raw = await self.repo.get_state(LIVE_POS_META_KEY)
-        if not isinstance(raw, dict):
-            return {}
-        return {str(k).upper(): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+        if isinstance(raw, dict) and raw:
+            legacy = {str(k).upper(): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+            if legacy:
+                await self.repo.replace_positions(self.mode, legacy)
+                await self.repo.set_state(LIVE_POS_META_KEY, {})
+                return await self.repo.get_positions(self.mode)
+        return {}
 
     async def _save_pos_meta(self, meta: dict[str, dict[str, Any]]) -> None:
-        await self.repo.set_state(LIVE_POS_META_KEY, meta)
+        await self.repo.replace_positions(self.mode, meta)
 
     async def update_position_fields(self, symbol: str, updates: dict[str, Any]) -> None:
         """持久化实盘持仓的策略元数据、移动止损、极值与分批止盈状态。"""
         raw_sym = to_binance_symbol(symbol)
         meta_map = await self._load_pos_meta()
-        entry = meta_map.get(raw_sym, {"symbol": raw_sym})
+        entry = dict(meta_map.get(raw_sym, {"symbol": raw_sym}))
         for k, v in updates.items():
             entry[k] = str(v) if isinstance(v, Decimal) else v
-        meta_map[raw_sym] = entry
-        await self._save_pos_meta(meta_map)
+        await self.repo.upsert_position(self.mode, raw_sym, entry)
         self.invalidate_cache()
 
     async def _get_session(self) -> aiohttp.ClientSession:

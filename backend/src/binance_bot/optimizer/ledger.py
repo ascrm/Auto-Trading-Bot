@@ -35,7 +35,8 @@ class OptimizationLedger:
     def _conn(self) -> Any:
         return self.repo._require_conn()
 
-    def write_round_artifact(self, session_id: str, round_index: int, payload: dict[str, Any]) -> Path:
+    def export_round_artifact(self, session_id: str, round_index: int, payload: dict[str, Any]) -> Path:
+        """按需导出单轮摘要 JSON 报告（日常优化仅写入 SQLite，不再自动双写文件）。"""
         out_dir = self.artifacts_dir / session_id / f"round_{round_index}"
         out_dir.mkdir(parents=True, exist_ok=True)
         target = out_dir / "summary.json"

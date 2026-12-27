@@ -56,6 +56,7 @@ from binance_bot.execution.binance_broker import BinanceBroker
 from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
 from binance_bot.logging_setup import get_logger
+from binance_bot.optimizer.chat_agent import QuantChatAgent
 from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
 from binance_bot.optimizer.vault import HoldoutVaultError
 
@@ -88,8 +89,12 @@ def _repo_or_none(request: Request | None) -> Any:
     return getattr(state, "repo", None)
 
 
-async def _load_cfg() -> Any:
-    return await asyncio.to_thread(load_config)
+async def _load_cfg(request: Request | None = None) -> Any:
+    fallback = await asyncio.to_thread(load_config)
+    repo = _repo_or_none(request)
+    if repo is not None:
+        return await repo.ensure_bot_config_seeded(fallback)
+    return fallback
 
 
 async def _resolve_watchlist_state(
@@ -100,13 +105,13 @@ async def _resolve_watchlist_state(
         state = await repo.get_watchlist_state()
         if state is not None:
             return state
-        base_cfg = cfg if cfg is not None else await _load_cfg()
+        base_cfg = cfg if cfg is not None else await _load_cfg(request)
         return await repo.ensure_watchlist_seeded(
             fallback_items=base_cfg.watchlist,
             fallback_tags=base_cfg.watchlist_tags,
             fallback_groups=base_cfg.watchlist_groups,
         )
-    base_cfg = cfg if cfg is not None else await _load_cfg()
+    base_cfg = cfg if cfg is not None else await _load_cfg(request)
     return {
         "items": base_cfg.watchlist,
         "tags": base_cfg.watchlist_tags,
@@ -224,7 +229,7 @@ async def update_watchlist(body: WatchlistStateUpdateRequest, request: Request) 
         out_groups = saved_wl["groups"]
     else:
         try:
-            current_cfg = await _load_cfg()
+            current_cfg = await _load_cfg(request)
             merged = current_cfg.model_dump(mode="json")
             if body.groups is not None:
                 new_groups = validate_watchlist_groups([g.model_dump() for g in body.groups])
@@ -284,7 +289,7 @@ async def get_trading_snapshot(request: Request) -> dict[str, Any]:
     snap = await st.bus.get_snapshot(SNAP_ACCOUNT)
     if snap is not None:
         return snap
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     wl = await _resolve_watchlist_state(request, cfg)
     summary = await st.repo.get_records_summary(cfg.paper_initial_usdt, cfg.paper_initial_usdt)
     return {
@@ -479,7 +484,7 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
 @router.post("/backtest/run", response_model=BacktestResultDTO)
 async def run_backtest(body: BacktestRunRequest, request: Request) -> dict[str, Any]:
     st = _state(request)
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     wl = await _resolve_watchlist_state(request, cfg)
     effective_market = "futures" if body.strategy == "s2_oi_funding" else body.market
     norm_sym = to_binance_symbol(body.symbol)
@@ -527,7 +532,7 @@ async def records_summary(
     mode: Literal["PAPER", "TESTNET", "LIVE"] | None = Query(None),
 ) -> dict[str, Any]:
     st = _state(request)
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     eff_mode = (mode or cfg.mode).upper()
     snap = await st.bus.get_snapshot(SNAP_ACCOUNT)
     if snap and snap.get("balance"):
@@ -555,7 +560,7 @@ async def records_list(
     page: int = Query(1, ge=1),
     pageSize: int = Query(100, ge=1, le=500),
 ) -> dict[str, Any]:
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     eff_mode = (mode or cfg.mode).upper()
     total, items = await _state(request).repo.query_records(
         tab=tab,
@@ -599,7 +604,7 @@ def _build_settings_response(
 @router.get("/settings", response_model=SettingsResponse)
 async def get_settings(request: Request = None) -> dict[str, Any]:  # type: ignore[assignment]
     env = await _load_env()
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     wl = await _resolve_watchlist_state(request, cfg)
     cfg = cfg.model_copy(
         update={
@@ -618,9 +623,14 @@ def _should_update_secret(val: str | None) -> bool:
     return bool(stripped) and not is_masked_secret(stripped)
 
 
+@router.get("/settings/audit")
+async def get_settings_audit(request: Request, limit: int = Query(50, ge=1, le=200)) -> list[dict[str, Any]]:
+    return await _state(request).repo.list_settings_audit(limit=limit)
+
+
 @router.put("/settings", response_model=SettingsResponse)
 async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict[str, Any]:
-    current_cfg = await _load_cfg()
+    current_cfg = await _load_cfg(request)
     env = await _load_env()
     repo = _repo_or_none(request)
     wl_keys_provided = bool(
@@ -697,7 +707,10 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
 
     if env_updates:
         await asyncio.to_thread(update_env_file, env_updates)
-    await asyncio.to_thread(save_config, new_cfg)
+    if repo is not None:
+        await repo.save_bot_config(new_cfg, source="rest_settings")
+    else:
+        await asyncio.to_thread(save_config, new_cfg)
 
     st = _state(request)
     refreshed_env = await _load_env()
@@ -741,7 +754,7 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
 async def test_connection(request: Request) -> dict[str, Any]:
     st = _state(request)
     env = await _load_env()
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     messages: list[str] = []
     rtt_ms: float | None = None
     drift_ms: float | None = None
@@ -868,7 +881,7 @@ async def test_llm_connection() -> dict[str, Any]:
 @router.post("/optimizer/sessions")
 async def create_optimizer_session(body: dict[str, Any], request: Request) -> dict[str, Any]:
     st = _state(request)
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     try:
         return await st.optimizer_manager.start_session(body, cfg)
     except ValueError as exc:
@@ -901,7 +914,7 @@ async def cancel_optimizer_session(session_id: str, request: Request) -> dict[st
 @router.post("/optimizer/sessions/{session_id}/unseal-holdout")
 async def unseal_optimizer_holdout(session_id: str, request: Request) -> dict[str, Any]:
     st = _state(request)
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     try:
         return await st.optimizer_manager.unseal_holdout(session_id, cfg)
     except HoldoutVaultError as exc:
@@ -913,17 +926,19 @@ async def unseal_optimizer_holdout(session_id: str, request: Request) -> dict[st
 
 
 @router.get("/optimizer/profiles")
-async def list_strategy_profiles() -> list[dict[str, Any]]:
-    cfg = await _load_cfg()
-    store = StrategyProfileStore()
-    return await asyncio.to_thread(store.list_profiles, cfg.active_s1_profile_id)
+async def list_strategy_profiles(request: Request) -> list[dict[str, Any]]:
+    st = _state(request)
+    cfg = await _load_cfg(request)
+    store = StrategyProfileStore(st.repo)
+    return await store.list_profiles(cfg.active_s1_profile_id)
 
 
 @router.post("/optimizer/profiles/{profile_id}/activate")
 async def activate_strategy_profile(profile_id: str, request: Request) -> dict[str, Any]:
-    store = StrategyProfileStore()
+    st = _state(request)
+    store = StrategyProfileStore(st.repo)
     try:
-        doc = await asyncio.to_thread(store.mark_profile_active, profile_id)
+        doc = await store.mark_profile_active(profile_id)
     except FileNotFoundError as exc:
         raise ApiError(404, "PROFILE_NOT_FOUND", str(exc)) from exc
     except ProfileTamperedError as exc:
@@ -931,9 +946,9 @@ async def activate_strategy_profile(profile_id: str, request: Request) -> dict[s
     except ValueError as exc:
         raise ApiError(400, "INVALID_PROFILE_ID", str(exc)) from exc
 
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     updated = cfg.model_copy(update={"active_s1_profile_id": profile_id})
-    await asyncio.to_thread(save_config, updated)
+    await st.repo.save_bot_config(updated, source="activate_profile")
 
     engine_synced = True
     sync_warning = ""
@@ -961,7 +976,7 @@ async def get_drift_status(request: Request) -> dict[str, Any]:
     snap = await st.bus.get_snapshot(SNAP_DRIFT)
     if snap is not None:
         return snap
-    cfg = await _load_cfg()
+    cfg = await _load_cfg(request)
     saved = await st.repo.get_state(f"drift_state:{cfg.mode.upper()}:s1_donchian")
     if isinstance(saved, dict):
         return saved
@@ -980,3 +995,51 @@ async def get_drift_status(request: Request) -> dict[str, Any]:
 @router.post("/optimizer/drift/reset")
 async def reset_drift_status(request: Request) -> dict[str, Any]:
     return await _send_engine_cmd(request, "RESET_DRIFT", {}, timeout=8.0)
+
+
+@router.get("/agent/threads")
+async def list_agent_threads(request: Request, limit: int = Query(30, ge=1, le=100)) -> list[dict[str, Any]]:
+    return await _state(request).repo.list_chat_threads(limit=limit)
+
+
+@router.post("/agent/threads")
+async def create_agent_thread(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    import uuid as _uuid
+
+    tid = f"chat_{int(time.time())}_{_uuid.uuid4().hex[:6]}"
+    title = str(body.get("title") or "新量化对话").strip()[:60] or "新量化对话"
+    ctx = body.get("context") if isinstance(body.get("context"), dict) else {}
+    return await _state(request).repo.create_chat_thread(thread_id=tid, title=title, context=ctx)
+
+
+@router.get("/agent/threads/{thread_id}/messages")
+async def list_agent_messages(
+    thread_id: str, request: Request, limit: int = Query(80, ge=1, le=200)
+) -> list[dict[str, Any]]:
+    repo = _state(request).repo
+    if await repo.get_chat_thread(thread_id) is None:
+        raise ApiError(404, "THREAD_NOT_FOUND", f"未找到对话线程: {thread_id}")
+    return await repo.list_chat_messages(thread_id, limit=limit)
+
+
+@router.delete("/agent/threads/{thread_id}")
+async def delete_agent_thread(thread_id: str, request: Request) -> dict[str, Any]:
+    ok = await _state(request).repo.delete_chat_thread(thread_id)
+    return {"deleted": ok, "threadId": thread_id}
+
+
+@router.post("/agent/chat")
+async def post_agent_chat(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    message = str(body.get("message") or "").strip()
+    if not message:
+        raise ApiError(400, "EMPTY_MESSAGE", "消息内容不能为空")
+    if len(message) > 4000:
+        raise ApiError(400, "MESSAGE_TOO_LONG", "单条消息长度不能超过 4000 字符")
+    thread_id = str(body.get("threadId") or "").strip() or None
+    context = body.get("context") if isinstance(body.get("context"), dict) else {}
+    st = _state(request)
+    agent = QuantChatAgent(st.repo, st.bus)
+    try:
+        return await agent.chat(thread_id=thread_id, message=message, context=context)
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_CHAT_REQUEST", str(exc)) from exc

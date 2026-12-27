@@ -6,6 +6,7 @@ import {
   Activity,
   BarChart3,
   BookOpen,
+  Bot,
   FlaskConical,
   PauseCircle,
   Search,
@@ -18,6 +19,7 @@ import { toast } from "sonner";
 import { controlStrategy, fetchMarketSymbols } from "@/api/endpoints";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { switchMockMode } from "@/services/switchMockMode";
+import { useAgentChatStore } from "@/stores/useAgentChatStore";
 import { useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
@@ -34,6 +36,7 @@ export function CommandMenu() {
   const mockMode = useSystemStore((s) => s.mockMode);
   const setKillOpen = useSystemStore((s) => s.setKillSwitchModalOpen);
   const setSymbolPickerOpen = useSystemStore((s) => s.setSymbolPickerOpen);
+  const setAgentOpen = useAgentChatStore((s) => s.setOpen);
   const groups = useWatchlistStore((s) => s.groups);
   const watchlist = useWatchlistStore((s) => s.items);
   const setActiveInstrument = useMarketStore((s) => s.setActiveInstrument);
@@ -214,6 +217,13 @@ export function CommandMenu() {
             </Command.Group>
 
             <Command.Group heading="快捷指令" className="text-xs text-muted px-2 py-1">
+              <Command.Item
+                value="ai agent 对话 审计 答疑 参数 chat"
+                onSelect={() => run(() => setAgentOpen(true))}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-2 aria-selected:bg-hover"
+              >
+                <Bot className="h-3.5 w-3.5 text-accent-soft" /> 打开 AI 量化审计助手 (Ctrl+J)
+              </Command.Item>
               <Command.Item
                 value="选币 自选 分组 管理 symbol picker"
                 onSelect={() =>

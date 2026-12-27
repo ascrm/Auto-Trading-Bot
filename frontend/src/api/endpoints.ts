@@ -5,6 +5,12 @@ import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type {
+  AgentChatContext,
+  AgentChatMessage,
+  AgentChatReply,
+  AgentChatThread,
+} from "@/types/agent";
+import type {
   BacktestConfig,
   BacktestHistoryItem,
   BacktestResult,
@@ -701,4 +707,108 @@ export async function resetDriftStatus(): Promise<DriftStatus> {
     return mock.getMockDriftStatus();
   }
   return apiFetch<DriftStatus>("/api/v1/optimizer/drift/reset", { method: "POST" });
+}
+
+let mockAgentSeq = 1;
+const mockAgentThreads: AgentChatThread[] = [];
+const mockAgentMessages = new Map<string, AgentChatMessage[]>();
+
+export async function fetchAgentThreads(): Promise<AgentChatThread[]> {
+  if (isMock()) {
+    return [...mockAgentThreads].sort((a, b) => b.updatedAtTs - a.updatedAtTs);
+  }
+  return apiFetch<AgentChatThread[]>("/api/v1/agent/threads");
+}
+
+export async function createAgentThread(
+  title: string = "新量化对话",
+  context: AgentChatContext = {}
+): Promise<AgentChatThread> {
+  if (isMock()) {
+    const now = Date.now();
+    const t: AgentChatThread = {
+      threadId: `mock_chat_${now}`,
+      title,
+      context: context as Record<string, unknown>,
+      createdAtTs: now,
+      updatedAtTs: now,
+    };
+    mockAgentThreads.unshift(t);
+    mockAgentMessages.set(t.threadId, []);
+    return t;
+  }
+  return apiFetch<AgentChatThread>("/api/v1/agent/threads", {
+    method: "POST",
+    body: JSON.stringify({ title, context }),
+  });
+}
+
+export async function fetchAgentMessages(threadId: string): Promise<AgentChatMessage[]> {
+  if (isMock()) {
+    return mockAgentMessages.get(threadId) ?? [];
+  }
+  return apiFetch<AgentChatMessage[]>(
+    `/api/v1/agent/threads/${encodeURIComponent(threadId)}/messages`
+  );
+}
+
+export async function deleteAgentThread(threadId: string): Promise<{ deleted: boolean }> {
+  if (isMock()) {
+    const idx = mockAgentThreads.findIndex((t) => t.threadId === threadId);
+    if (idx >= 0) mockAgentThreads.splice(idx, 1);
+    mockAgentMessages.delete(threadId);
+    return { deleted: idx >= 0 };
+  }
+  return apiFetch<{ deleted: boolean }>(
+    `/api/v1/agent/threads/${encodeURIComponent(threadId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function sendAgentChatMessage(req: {
+  threadId?: string | null;
+  message: string;
+  context?: AgentChatContext;
+}): Promise<AgentChatReply> {
+  if (isMock()) {
+    const now = Date.now();
+    let tid = req.threadId ?? "";
+    if (!tid || !mockAgentMessages.has(tid)) {
+      const created = await createAgentThread(req.message.slice(0, 20), req.context);
+      tid = created.threadId;
+    }
+    const userMsg: AgentChatMessage = {
+      id: mockAgentSeq++,
+      threadId: tid,
+      role: "user",
+      content: req.message,
+      toolCalls: [],
+      model: "",
+      createdAtTs: now,
+    };
+    const asstMsg: AgentChatMessage = {
+      id: mockAgentSeq++,
+      threadId: tid,
+      role: "assistant",
+      content:
+        "当前为 **Mock 离线演示模式**。\n- 切回真实后端后，我会通过只读工具直连 SQLite 账本，帮你解释参数（如 `adx_threshold`、`dc_entry_period`、`init_sl_atr_mult`、`trailing_atr_mult`）并审计优化会话、压力测试、AI 校验记录与实盘退化状态。\n- 本面板严格只读，**无权下单或改动风控红线**。",
+      toolCalls: [
+        { tool: "get_system_config_and_params", args: {}, resultBytes: 842 },
+      ],
+      model: "mock-deepseek-chat",
+      createdAtTs: now + 50,
+    };
+    const list = mockAgentMessages.get(tid) ?? [];
+    list.push(userMsg, asstMsg);
+    mockAgentMessages.set(tid, list);
+    return { threadId: tid, userMessage: userMsg, assistantMessage: asstMsg };
+  }
+  return apiFetch<AgentChatReply>(
+    "/api/v1/agent/chat",
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+    120_000
+  );
 }

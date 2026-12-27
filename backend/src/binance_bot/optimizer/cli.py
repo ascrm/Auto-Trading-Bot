@@ -25,6 +25,7 @@ async def _run_cli(args: argparse.Namespace) -> None:
     mgr = OptimizerManager(bus=bus, rest=rest, store=store, repo=repo)
     await repo.connect()
     await bus.connect()
+    cfg = await repo.ensure_bot_config_seeded(cfg)
     try:
         if args.cmd == "run":
             symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else list(cfg.s1_pool[:8])
