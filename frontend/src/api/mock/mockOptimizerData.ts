@@ -265,6 +265,10 @@ let mockDetail: OptimizerSessionDetail = {
     { trade_id: "opt_demo_r2_t018_oos_f1_0014", symbol: "DOGEUSDT", side: "LONG", regime: "SIDEWAYS", entry_ts: now - 208 * day, exit_ts: now - 208 * day + 2 * 3600_000, hold_hours: 2.0, entry_price: 0.1642, exit_price: 0.1591, qty: 2400, notional: 394, fee_usdt: 0.39, slippage_usdt: 0.78, funding_usdt: -0.04, gross_pnl: -12.24, net_pnl: -12.67, r_multiple: -1.12, entry_atr_pct: 1.82, entry_adx: 22.4, stretch_atr: 3.1, entry_reason: "突破DC24高点且ADX=22.4放量", exit_reason: "触发止损" },
     { trade_id: "opt_demo_r2_t018_oos_f1_0029", symbol: "ADAUSDT", side: "SHORT", regime: "SIDEWAYS", entry_ts: now - 198 * day, exit_ts: now - 198 * day + 3 * 3600_000, hold_hours: 3.0, entry_price: 0.621, exit_price: 0.638, qty: 610, notional: 378, fee_usdt: 0.38, slippage_usdt: 0.75, funding_usdt: -0.06, gross_pnl: -10.37, net_pnl: -10.81, r_multiple: -1.04, entry_atr_pct: 1.66, entry_adx: 22.1, stretch_atr: 2.8, entry_reason: "跌破DC24低点且ADX=22.1放量", exit_reason: "触发止损" },
   ],
+  bestTrades: [
+    { trade_id: "opt_demo_r2_t018_oos_f2_0008", symbol: "SOLUSDT", side: "LONG", regime: "UPTREND", entry_ts: now - 182 * day, exit_ts: now - 182 * day + 38 * 3600_000, hold_hours: 38.0, entry_price: 142.5, exit_price: 158.9, qty: 2.6, notional: 370.5, fee_usdt: 0.37, slippage_usdt: 0.59, funding_usdt: -0.18, gross_pnl: 42.64, net_pnl: 41.5, r_multiple: 3.46, entry_atr_pct: 2.15, entry_adx: 31.2, stretch_atr: 1.2, entry_reason: "突破DC24高点且ADX=31.2放量", exit_reason: "追踪止盈" },
+    { trade_id: "opt_demo_r2_t018_oos_f3_0017", symbol: "ETHUSDT", side: "SHORT", regime: "DOWNTREND", entry_ts: now - 146 * day, exit_ts: now - 146 * day + 26 * 3600_000, hold_hours: 26.0, entry_price: 3180.0, exit_price: 2945.0, qty: 0.12, notional: 381.6, fee_usdt: 0.38, slippage_usdt: 0.61, funding_usdt: 0.14, gross_pnl: 28.2, net_pnl: 27.35, r_multiple: 2.58, entry_atr_pct: 1.94, entry_adx: 28.7, stretch_atr: 1.1, entry_reason: "跌破DC24低点且ADX=28.7放量", exit_reason: "追踪止盈" },
+  ],
   aiDecisions: [
     {
       id: 1,
@@ -497,6 +501,7 @@ export function getMockOptimizerSessions(): OptimizerSessionSummary[] {
         bestTrial: _b,
         wfaFolds: _w,
         worstTrades: _wt,
+        bestTrades: _bt,
         aiDecisions: _a,
         holdoutAudit: _h,
         config: _c,
@@ -504,7 +509,7 @@ export function getMockOptimizerSessions(): OptimizerSessionSummary[] {
         lockedRiskInvariants: _lr,
         ...summary
       } = d;
-      void _r; void _t; void _b; void _w; void _wt; void _a; void _h; void _c; void _ap; void _lr;
+      void _r; void _t; void _b; void _w; void _wt; void _bt; void _a; void _h; void _c; void _ap; void _lr;
       return summary;
     });
 }

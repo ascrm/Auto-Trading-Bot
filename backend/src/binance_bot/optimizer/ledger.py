@@ -545,6 +545,53 @@ class OptimizationLedger:
         row = await cur.fetchone()
         return dict(row) if row is not None else None
 
+    async def _query_trades(
+        self,
+        session_id: str,
+        trial_id: str,
+        *,
+        split: str = "oos",
+        limit: int = 15,
+        symbol: str | None = None,
+        regime: str | None = None,
+        exit_reason: str | None = None,
+        order_desc: bool = False,
+        only_profit: bool = False,
+    ) -> list[dict[str, Any]]:
+        if split == "holdout":
+            return []
+        eff_limit = max(1, min(int(limit), 50))
+        clauses = ["session_id = ?", "trial_id = ?", "split = ?", "split != 'holdout'"]
+        params: list[Any] = [session_id, trial_id, split]
+        if only_profit:
+            clauses.append("net_pnl > 0")
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if regime:
+            clauses.append("regime = ?")
+            params.append(regime.upper())
+        if exit_reason:
+            clauses.append("exit_reason LIKE ?")
+            params.append(f"%{exit_reason}%")
+        params.append(eff_limit)
+        order_sql = "DESC" if order_desc else "ASC"
+        conn = self._conn()
+        cur = await conn.execute(
+            f"""
+            SELECT trade_id, symbol, side, regime, entry_ts, exit_ts, hold_hours,
+                   entry_price, exit_price, qty, notional, fee_usdt, slippage_usdt,
+                   funding_usdt, gross_pnl, net_pnl, r_multiple, entry_atr_pct,
+                   entry_adx, stretch_atr, entry_reason, exit_reason
+            FROM opt_trades
+            WHERE {' AND '.join(clauses)}
+            ORDER BY net_pnl {order_sql}
+            LIMIT ?
+            """,
+            params,
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
     async def get_worst_trades(
         self,
         session_id: str,
@@ -556,36 +603,38 @@ class OptimizationLedger:
         regime: str | None = None,
         exit_reason: str | None = None,
     ) -> list[dict[str, Any]]:
-        if split == "holdout":
-            return []
-        eff_limit = max(1, min(int(limit), 50))
-        clauses = ["session_id = ?", "trial_id = ?", "split = ?", "split != 'holdout'"]
-        params: list[Any] = [session_id, trial_id, split]
-        if symbol:
-            clauses.append("symbol = ?")
-            params.append(symbol.upper())
-        if regime:
-            clauses.append("regime = ?")
-            params.append(regime.upper())
-        if exit_reason:
-            clauses.append("exit_reason LIKE ?")
-            params.append(f"%{exit_reason}%")
-        params.append(eff_limit)
-        conn = self._conn()
-        cur = await conn.execute(
-            f"""
-            SELECT trade_id, symbol, side, regime, entry_ts, exit_ts, hold_hours,
-                   entry_price, exit_price, qty, notional, fee_usdt, slippage_usdt,
-                   funding_usdt, gross_pnl, net_pnl, r_multiple, entry_atr_pct,
-                   entry_adx, stretch_atr, entry_reason, exit_reason
-            FROM opt_trades
-            WHERE {' AND '.join(clauses)}
-            ORDER BY net_pnl ASC
-            LIMIT ?
-            """,
-            params,
+        return await self._query_trades(
+            session_id,
+            trial_id,
+            split=split,
+            limit=limit,
+            symbol=symbol,
+            regime=regime,
+            exit_reason=exit_reason,
+            order_desc=False,
+            only_profit=False,
         )
-        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_best_trades(
+        self,
+        session_id: str,
+        trial_id: str,
+        *,
+        split: str = "oos",
+        limit: int = 15,
+        symbol: str | None = None,
+        regime: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self._query_trades(
+            session_id,
+            trial_id,
+            split=split,
+            limit=limit,
+            symbol=symbol,
+            regime=regime,
+            order_desc=True,
+            only_profit=True,
+        )
 
     async def get_round_history(self, session_id: str) -> list[dict[str, Any]]:
         conn = self._conn()
@@ -692,6 +741,11 @@ class OptimizationLedger:
             if best_trial_id
             else []
         )
+        best_trades = (
+            await self.get_best_trades(session_id, best_trial_id, split="oos", limit=25)
+            if best_trial_id
+            else []
+        )
 
         ai_cur = await conn.execute(
             "SELECT * FROM opt_ai_decisions WHERE session_id = ? ORDER BY round_index ASC, attempt ASC",
@@ -739,6 +793,7 @@ class OptimizationLedger:
             "bestTrial": best_trial,
             "wfaFolds": wfa_folds,
             "worstTrades": worst_trades,
+            "bestTrades": best_trades,
             "aiDecisions": ai_decisions,
             "holdoutAudit": holdout_audit,
         }

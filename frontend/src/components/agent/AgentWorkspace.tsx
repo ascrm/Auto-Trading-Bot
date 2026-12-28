@@ -109,7 +109,11 @@ export function AgentWorkspace({
   const chatFocusNonce = useOptimizerStore((s) => s.chatFocusNonce);
 
   const [input, setInput] = useState("");
-  const [messages, setMessages] = useState<AgentChatMessage[]>([]);
+  const [messages, setMessages] = useState<AgentChatMessage[]>(() =>
+    threadId
+      ? queryClient.getQueryData<AgentChatMessage[]>(["agent-messages", threadId]) ?? []
+      : []
+  );
   const [streaming, setStreaming] = useState(false);
   const [streamContent, setStreamContent] = useState("");
   const [streamReasoning, setStreamReasoning] = useState("");

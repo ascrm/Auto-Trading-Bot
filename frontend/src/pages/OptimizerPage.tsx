@@ -55,6 +55,7 @@ import { isImeComposing } from "@/utils/keyboard";
 
 const LEFT_WIDTH_KEY = "quant_opt_left_width";
 const RIGHT_WIDTH_KEY = "quant_opt_right_width";
+const ACTIVE_THREAD_KEY = "quant_opt_active_thread_id";
 const DEFAULT_LEFT_WIDTH = 256;
 const MIN_LEFT_WIDTH = 200;
 const MAX_LEFT_WIDTH = 360;
@@ -79,6 +80,27 @@ function readStoredWidth(key: string, fallback: number, min: number, max: number
 function writeStoredWidth(key: string, value: number): void {
   try {
     window.localStorage.setItem(key, String(Math.round(value)));
+  } catch {
+    // 忽略本地存储写入异常
+  }
+}
+
+function readStoredThreadId(): string | null {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_THREAD_KEY)?.trim();
+    return raw ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredThreadId(threadId: string | null): void {
+  try {
+    if (threadId && threadId.trim()) {
+      window.localStorage.setItem(ACTIVE_THREAD_KEY, threadId.trim());
+    } else {
+      window.localStorage.removeItem(ACTIVE_THREAD_KEY);
+    }
   } catch {
     // 忽略本地存储写入异常
   }
@@ -173,7 +195,10 @@ export function OptimizerPage() {
   const [containerWidth, setContainerWidth] = useState(0);
   const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
 
-  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(() =>
+    readStoredThreadId()
+  );
+  const threadRestoreHandledRef = useRef(false);
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
@@ -389,6 +414,40 @@ export function OptimizerPage() {
   const sessions = useMemo(() => sessionsQuery.data ?? [], [sessionsQuery.data]);
   const threads = useMemo(() => threadsQuery.data ?? [], [threadsQuery.data]);
 
+  // 首次加载线程列表后校验并恢复上次打开的对话，缺失或已删除时回退到最近一条
+  useEffect(() => {
+    if (threadRestoreHandledRef.current) return;
+    if (!threadsQuery.isSuccess || threadsQuery.isFetching) return;
+    threadRestoreHandledRef.current = true;
+
+    const matched = activeThreadId
+      ? threads.find((t) => t.threadId === activeThreadId) ?? null
+      : null;
+    if (matched) {
+      const ctxSid = matched.context?.activeSessionId;
+      if (!activeSessionId && typeof ctxSid === "string" && ctxSid.trim()) {
+        setActiveSessionId(ctxSid);
+      }
+      return;
+    }
+
+    const fallbackThread = threads[0] ?? null;
+    const fallbackTid = fallbackThread?.threadId ?? null;
+    setActiveThreadId(fallbackTid);
+    writeStoredThreadId(fallbackTid);
+    const ctxSid = fallbackThread?.context?.activeSessionId;
+    if (!activeSessionId && typeof ctxSid === "string" && ctxSid.trim()) {
+      setActiveSessionId(ctxSid);
+    }
+  }, [
+    threadsQuery.isSuccess,
+    threadsQuery.isFetching,
+    threads,
+    activeThreadId,
+    activeSessionId,
+    setActiveSessionId,
+  ]);
+
   useEffect(() => {
     if (!activeSessionId && sessions.length > 0) {
       const running = sessions.find((s) => s.status === "RUNNING");
@@ -457,7 +516,9 @@ export function OptimizerPage() {
   };
 
   const handleSelectThread = (tid: string) => {
+    threadRestoreHandledRef.current = true;
     setActiveThreadId(tid);
+    writeStoredThreadId(tid);
     const t = threads.find((item) => item.threadId === tid);
     const ctxSid = t?.context?.activeSessionId;
     if (typeof ctxSid === "string" && ctxSid.trim()) {
@@ -466,6 +527,7 @@ export function OptimizerPage() {
   };
 
   const handleNewThread = () => {
+    threadRestoreHandledRef.current = true;
     setActiveThreadId(null);
     setEditingThreadId(null);
   };
@@ -494,7 +556,14 @@ export function OptimizerPage() {
     setDeletingThread(true);
     try {
       await deleteAgentThread(tid);
-      if (activeThreadId === tid) setActiveThreadId(null);
+      const nextTid = threads.find((t) => t.threadId !== tid)?.threadId ?? null;
+      if (activeThreadId === tid) {
+        threadRestoreHandledRef.current = true;
+        setActiveThreadId(nextTid);
+        writeStoredThreadId(nextTid);
+      } else if (readStoredThreadId() === tid) {
+        writeStoredThreadId(nextTid);
+      }
       setPendingDeleteThread(null);
       void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
       toast.info("已删除对话线程");
@@ -1077,7 +1146,11 @@ export function OptimizerPage() {
         <AgentWorkspace
           threadId={activeThreadId}
           activeSessionId={activeSessionId}
-          onThreadCreated={(tid) => setActiveThreadId(tid)}
+          onThreadCreated={(tid) => {
+            threadRestoreHandledRef.current = true;
+            setActiveThreadId(tid);
+            writeStoredThreadId(tid);
+          }}
           onClearLinkedSession={() => void handleSwitchLinkedSession("__none__")}
           pendingPrompt={pendingPrompt}
           onConsumePendingPrompt={() => setPendingPrompt(null)}

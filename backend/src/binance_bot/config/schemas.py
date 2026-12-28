@@ -601,6 +601,7 @@ class OptimizerSessionDetailDTO(OptimizerSessionSummaryDTO):
     bestTrial: dict[str, Any] | None = None
     wfaFolds: list[dict[str, Any]] = Field(default_factory=list)
     worstTrades: list[dict[str, Any]] = Field(default_factory=list)
+    bestTrades: list[dict[str, Any]] = Field(default_factory=list)
     aiDecisions: list[dict[str, Any]] = Field(default_factory=list)
     holdoutAudit: dict[str, Any] | None = None
     activeS1Params: dict[str, Any] = Field(default_factory=dict)

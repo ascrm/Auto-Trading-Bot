@@ -328,6 +328,7 @@ export interface OptimizerSessionDetail extends OptimizerSessionSummary {
   bestTrial: OptimizerTrial | null;
   wfaFolds: OptimizerWfaFold[];
   worstTrades: OptimizerTrade[];
+  bestTrades?: OptimizerTrade[];
   aiDecisions: OptimizerAiDecisionRecord[];
   holdoutAudit: OptimizerHoldoutAudit | null;
   activeS1Params?: Record<string, number>;

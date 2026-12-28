@@ -1,4 +1,11 @@
-import { useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
 import {
   Bot,
   CheckCircle2,
@@ -115,6 +122,89 @@ export function AntiOverfitReportDrawer({
   const closeReportDrawer = useOptimizerStore((s) => s.closeReportDrawer);
   const setReportDrawerTab = useOptimizerStore((s) => s.setReportDrawerTab);
   const [showPassedChecks, setShowPassedChecks] = useState(false);
+  const [tradeView, setTradeView] = useState<"loss" | "profit">("loss");
+  const [scrollViewportHeight, setScrollViewportHeight] = useState(0);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const tabsSectionRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollTopRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (mode !== "report") return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const update = () => setScrollViewportHeight(el.clientHeight);
+    update();
+    const obs = new ResizeObserver(update);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [mode]);
+
+  useEffect(() => {
+    pendingScrollTopRef.current = null;
+  }, [activeSessionId]);
+
+  const captureTabScrollTarget = useCallback(() => {
+    const scroller = scrollContainerRef.current;
+    const tabsEl = tabsSectionRef.current;
+    if (!scroller || !tabsEl) {
+      pendingScrollTopRef.current = null;
+      return;
+    }
+    const tabsTop =
+      tabsEl.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top +
+      scroller.scrollTop;
+    pendingScrollTopRef.current =
+      scroller.scrollTop > tabsTop
+        ? Math.max(0, Math.round(tabsTop))
+        : scroller.scrollTop;
+  }, []);
+
+  const handleTabMouseDown = useCallback(
+    (e: MouseEvent<HTMLButtonElement>, nextTab: ReportDrawerTab) => {
+      if (e.button === 0 && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        if (nextTab !== tab) {
+          captureTabScrollTarget();
+        }
+        e.currentTarget.focus({ preventScroll: true });
+        if (nextTab !== tab) {
+          setReportDrawerTab(nextTab);
+        }
+      }
+    },
+    [captureTabScrollTarget, setReportDrawerTab, tab]
+  );
+
+  const handleTabChange = useCallback(
+    (nextValue: string) => {
+      const nextTab = nextValue as ReportDrawerTab;
+      if (nextTab === tab) return;
+      if (pendingScrollTopRef.current === null) {
+        captureTabScrollTarget();
+      }
+      setReportDrawerTab(nextTab);
+    },
+    [captureTabScrollTarget, setReportDrawerTab, tab]
+  );
+
+  useLayoutEffect(() => {
+    const target = pendingScrollTopRef.current;
+    if (target === null) return;
+    const scroller = scrollContainerRef.current;
+    pendingScrollTopRef.current = null;
+    if (!scroller) return;
+    scroller.scrollTop = target;
+    const rafId = window.requestAnimationFrame(() => {
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = target;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [tab]);
+
+  const tabPanelMinHeight =
+    scrollViewportHeight > 0 ? Math.max(240, scrollViewportHeight - 56) : undefined;
 
   const checks = detail?.gateResult?.checks ?? [];
   const failedChecks = checks.filter((c) => !c.passed);
@@ -128,7 +218,29 @@ export function AntiOverfitReportDrawer({
   const canUnseal =
     detail?.status === "GATE_PASSED" && detail?.holdoutAudit?.status === "SEALED";
   const aiCount = detail?.aiDecisions?.length ?? 0;
-  const tradesCount = detail?.worstTrades?.length ?? 0;
+  const lossTrades = (detail?.worstTrades ?? []).filter((t) => t.net_pnl < 0);
+  const winTrades = (detail?.bestTrades ?? []).filter((t) => t.net_pnl > 0);
+  const activeTrades = tradeView === "loss" ? lossTrades : winTrades;
+  const oosClosedTrades = best?.oosMetrics?.closedTrades;
+  const isClosedTrades = best?.isMetrics?.closedTrades;
+  const winRatePct = best?.oosMetrics?.winRatePct;
+  const cost = best?.costBreakdown;
+  const feeCost = cost ? -Math.abs(cost.feeUsdt) : null;
+  const slippageCost = cost ? -Math.abs(cost.slippageUsdt) : null;
+  const fundingNet = cost ? cost.fundingNetUsdt : null;
+  const feeAndSlippage =
+    feeCost !== null && slippageCost !== null ? feeCost + slippageCost : null;
+  const totalFrictionUsdt =
+    feeAndSlippage !== null && fundingNet !== null
+      ? feeAndSlippage + fundingNet
+      : null;
+  const avgFrictionUsdt =
+    totalFrictionUsdt !== null &&
+    oosClosedTrades !== undefined &&
+    oosClosedTrades > 0
+      ? totalFrictionUsdt / oosClosedTrades
+      : null;
+  const tradesCount = oosClosedTrades ?? lossTrades.length + winTrades.length;
 
   return (
     <aside
@@ -203,7 +315,10 @@ export function AntiOverfitReportDrawer({
           onReuseConfig={onReuseConfig}
         />
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-6 pt-3">
+        <div
+          ref={scrollContainerRef}
+          className="min-h-0 flex-1 overflow-y-auto px-4 pb-6 pt-3 [overflow-anchor:none]"
+        >
           {isLoading ? (
             <div className="space-y-3 py-6">
               <div className="h-10 animate-pulse rounded-lg bg-panel" />
@@ -429,49 +544,80 @@ export function AntiOverfitReportDrawer({
               ) : null}
 
               {/* 吸顶紧凑 6 Tab 分析区 */}
-              <Tabs
-                value={tab}
-                onValueChange={(v) => setReportDrawerTab(v as ReportDrawerTab)}
-                className="w-full"
-              >
-                <div className="sticky top-0 z-10 -mx-4 overflow-x-auto border-b border-line bg-canvas/95 px-4 backdrop-blur-sm scrollbar-none">
-                  <TabsList className="w-full justify-start border-b-0">
-                    <TabsTrigger value="wfa" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
-                      WFA 演进
-                    </TabsTrigger>
-                    <TabsTrigger value="plateau" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
-                      参数高原
-                    </TabsTrigger>
-                    <TabsTrigger value="attribution" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
-                      归因拆解
-                    </TabsTrigger>
-                    <TabsTrigger value="ai" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
-                      <span>AI 审计轨迹</span>
-                      {aiCount > 0 ? (
-                        <span className="num rounded bg-elevated px-1 py-0 text-[10px] text-muted">
-                          {aiCount}
-                        </span>
-                      ) : null}
-                    </TabsTrigger>
-                    <TabsTrigger value="trades" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
-                      <span>最差亏损单</span>
-                      {tradesCount > 0 ? (
-                        <span className="num rounded bg-elevated px-1 py-0 text-[10px] text-muted">
-                          {tradesCount}
-                        </span>
-                      ) : null}
-                    </TabsTrigger>
-                    <TabsTrigger value="vault" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
-                      <span>盲测与参数包</span>
-                      {canUnseal ? (
-                        <span
-                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn"
-                          title="可解封盲测锁箱"
-                        />
-                      ) : null}
-                    </TabsTrigger>
-                  </TabsList>
-                </div>
+              <div ref={tabsSectionRef}>
+                <Tabs
+                  value={tab}
+                  onValueChange={handleTabChange}
+                  className="w-full"
+                >
+                  <div className="sticky top-0 z-10 -mx-4 overflow-x-auto border-b border-line bg-canvas/95 px-4 backdrop-blur-sm scrollbar-none">
+                    <TabsList className="w-full justify-start border-b-0">
+                      <TabsTrigger
+                        value="wfa"
+                        onMouseDown={(e) => handleTabMouseDown(e, "wfa")}
+                        className="gap-1 whitespace-nowrap px-2 py-2 text-xs"
+                      >
+                        WFA 演进
+                      </TabsTrigger>
+                      <TabsTrigger
+                        value="plateau"
+                        onMouseDown={(e) => handleTabMouseDown(e, "plateau")}
+                        className="gap-1 whitespace-nowrap px-2 py-2 text-xs"
+                      >
+                        参数高原
+                      </TabsTrigger>
+                      <TabsTrigger
+                        value="attribution"
+                        onMouseDown={(e) => handleTabMouseDown(e, "attribution")}
+                        className="gap-1 whitespace-nowrap px-2 py-2 text-xs"
+                      >
+                        归因拆解
+                      </TabsTrigger>
+                      <TabsTrigger
+                        value="ai"
+                        onMouseDown={(e) => handleTabMouseDown(e, "ai")}
+                        className="gap-1 whitespace-nowrap px-2 py-2 text-xs"
+                      >
+                        <span>AI 审计轨迹</span>
+                        {aiCount > 0 ? (
+                          <span className="num rounded bg-elevated px-1 py-0 text-[10px] text-muted">
+                            {aiCount}
+                          </span>
+                        ) : null}
+                      </TabsTrigger>
+                      <TabsTrigger
+                        value="trades"
+                        onMouseDown={(e) => handleTabMouseDown(e, "trades")}
+                        className="gap-1 whitespace-nowrap px-2 py-2 text-xs"
+                      >
+                        <span>交易明细</span>
+                        {tradesCount > 0 ? (
+                          <span className="num rounded bg-elevated px-1 py-0 text-[10px] text-muted">
+                            {tradesCount}
+                          </span>
+                        ) : null}
+                      </TabsTrigger>
+                      <TabsTrigger
+                        value="vault"
+                        onMouseDown={(e) => handleTabMouseDown(e, "vault")}
+                        className="gap-1 whitespace-nowrap px-2 py-2 text-xs"
+                      >
+                        <span>盲测与参数包</span>
+                        {canUnseal ? (
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn"
+                            title="可解封盲测锁箱"
+                          />
+                        ) : null}
+                      </TabsTrigger>
+                    </TabsList>
+                  </div>
+
+                  <div
+                    style={
+                      tabPanelMinHeight ? { minHeight: tabPanelMinHeight } : undefined
+                    }
+                  >
 
                 <TabsContent value="wfa" className="mt-4 space-y-4">
                   <WfaEvolutionCharts trial={best} rounds={detail.rounds ?? []} />
@@ -559,10 +705,92 @@ export function AntiOverfitReportDrawer({
                   />
                 </TabsContent>
 
-                <TabsContent value="trades" className="mt-4">
-                  {!(detail.worstTrades ?? []).length ? (
+                <TabsContent value="trades" className="mt-4 space-y-3">
+                  {best?.oosMetrics || cost ? (
+                    <div className="inspector-grid-kpi">
+                      <div className="rounded-md border border-line/70 bg-panel px-3 py-2.5">
+                        <div className="text-[11px] text-muted">OOS 总交易次数</div>
+                        <div className="num mt-0.5 text-sm font-semibold text-ink">
+                          {oosClosedTrades !== undefined ? `${oosClosedTrades} 笔` : "--"}
+                        </div>
+                        <div className="num text-[10.5px] text-muted">
+                          胜率{" "}
+                          {winRatePct !== undefined ? `${winRatePct.toFixed(1)}%` : "--"}
+                          {isClosedTrades !== undefined ? ` · IS ${isClosedTrades} 笔` : ""}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-line/70 bg-panel px-3 py-2.5">
+                        <div className="text-[11px] text-muted">总磨损成本 (USDT)</div>
+                        <div
+                          className={cn(
+                            "num mt-0.5 text-sm font-semibold",
+                            pnlColorClass(totalFrictionUsdt)
+                          )}
+                        >
+                          {totalFrictionUsdt !== null
+                            ? formatSignedUsdt(totalFrictionUsdt)
+                            : "--"}
+                        </div>
+                        <div className="num text-[10.5px] text-muted">
+                          {avgFrictionUsdt !== null
+                            ? `单笔均值 ${formatSignedUsdt(avgFrictionUsdt)}`
+                            : "手续费 + 滑点 + 资金费"}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-line/70 bg-panel px-3 py-2.5">
+                        <div className="text-[11px] text-muted">手续费 + 滑点 (USDT)</div>
+                        <div
+                          className={cn(
+                            "num mt-0.5 text-sm font-semibold",
+                            pnlColorClass(feeAndSlippage)
+                          )}
+                        >
+                          {feeAndSlippage !== null
+                            ? formatSignedUsdt(feeAndSlippage)
+                            : "--"}
+                        </div>
+                        <div className="num text-[10.5px] text-muted">
+                          {feeCost !== null && slippageCost !== null
+                            ? `费 ${formatSignedUsdt(feeCost)} · 滑 ${formatSignedUsdt(slippageCost)}`
+                            : "--"}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-line/70 bg-panel px-3 py-2.5">
+                        <div className="text-[11px] text-muted">资金费率净额 (USDT)</div>
+                        <div
+                          className={cn(
+                            "num mt-0.5 text-sm font-semibold",
+                            pnlColorClass(fundingNet)
+                          )}
+                        >
+                          {fundingNet !== null ? formatSignedUsdt(fundingNet) : "--"}
+                        </div>
+                        <div className="num text-[10.5px] text-muted">
+                          {cost
+                            ? `OOS 净盈亏 ${formatSignedUsdt(cost.netPnlUsdt)}`
+                            : "--"}
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <SegmentedControl<"loss" | "profit">
+                      size="xs"
+                      aria-label="切换亏损单与盈利单"
+                      value={tradeView}
+                      onValueChange={setTradeView}
+                      options={[
+                        { value: "loss", label: `最差亏损单 (${lossTrades.length})` },
+                        { value: "profit", label: `最佳盈利单 (${winTrades.length})` },
+                      ]}
+                    />
+                    <span className="text-[11px] text-muted">
+                      明细展示 OOS 样本外 Top 25
+                    </span>
+                  </div>
+                  {!activeTrades.length ? (
                     <div className="flex h-[180px] items-center justify-center rounded-lg border border-dashed border-line bg-panel text-xs text-muted">
-                      暂无最差亏损单记录
+                      {tradeView === "loss" ? "暂无亏损单记录" : "暂无盈利单记录"}
                     </div>
                   ) : (
                     <div className="overflow-x-auto rounded-lg border border-line bg-panel">
@@ -574,6 +802,9 @@ export function AntiOverfitReportDrawer({
                             <th className="whitespace-nowrap px-3 py-2 font-medium">行情状态</th>
                             <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
                               开仓价 / 平仓价
+                            </th>
+                            <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
+                              磨损 (USDT)
                             </th>
                             <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
                               净盈亏 (USDT)
@@ -589,52 +820,74 @@ export function AntiOverfitReportDrawer({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-line-subtle">
-                          {detail.worstTrades.map((t) => (
-                            <tr key={t.trade_id} className="hover:bg-hover/40">
-                              <td className="whitespace-nowrap px-3 py-2 font-mono font-medium text-ink">
-                                {t.symbol}
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2">
-                                <Badge
-                                  variant={t.side === "LONG" ? "up" : "down"}
-                                  className="text-[10px]"
+                          {activeTrades.map((t) => {
+                            const feeDrag = -Math.abs(Number(t.fee_usdt ?? 0));
+                            const slipDrag = -Math.abs(Number(t.slippage_usdt ?? 0));
+                            const fundImpact = Number(t.funding_usdt ?? 0);
+                            const tradeFriction = feeDrag + slipDrag + fundImpact;
+                            return (
+                              <tr key={t.trade_id} className="hover:bg-hover/40">
+                                <td className="whitespace-nowrap px-3 py-2 font-mono font-medium text-ink">
+                                  {t.symbol}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2">
+                                  <Badge
+                                    variant={t.side === "LONG" ? "up" : "down"}
+                                    className="text-[10px]"
+                                  >
+                                    {SIDE_LABEL[t.side] ?? t.side}
+                                  </Badge>
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 text-muted">
+                                  {REGIME_LABEL[t.regime] ?? t.regime}
+                                </td>
+                                <td className="num whitespace-nowrap px-3 py-2 text-right text-ink">
+                                  {formatPrice(t.entry_price)} → {formatPrice(t.exit_price)}
+                                </td>
+                                <td
+                                  className="num whitespace-nowrap px-3 py-2 text-right"
+                                  title={`手续费 ${formatSignedUsdt(feeDrag)} / 滑点 ${formatSignedUsdt(slipDrag)} / 资金费 ${formatSignedUsdt(fundImpact)}`}
                                 >
-                                  {SIDE_LABEL[t.side] ?? t.side}
-                                </Badge>
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2 text-muted">
-                                {REGIME_LABEL[t.regime] ?? t.regime}
-                              </td>
-                              <td className="num whitespace-nowrap px-3 py-2 text-right text-ink">
-                                {formatPrice(t.entry_price)} → {formatPrice(t.exit_price)}
-                              </td>
-                              <td
-                                className={cn(
-                                  "num whitespace-nowrap px-3 py-2 text-right font-semibold",
-                                  pnlColorClass(t.net_pnl)
-                                )}
-                              >
-                                {formatSignedUsdt(t.net_pnl)}
-                              </td>
-                              <td
-                                className={cn(
-                                  "num whitespace-nowrap px-3 py-2 text-right",
-                                  pnlColorClass(t.r_multiple)
-                                )}
-                              >
-                                {t.r_multiple.toFixed(2)}R
-                              </td>
-                              <td className="num whitespace-nowrap px-3 py-2 text-right text-muted">
-                                {formatDuration(Math.round(t.hold_hours * 3600))}
-                              </td>
-                              <td className="num whitespace-nowrap px-3 py-2 text-[11px] text-muted">
-                                {formatFullTime(t.exit_ts)}
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2 text-[11px] text-muted">
-                                {t.exit_reason}
-                              </td>
-                            </tr>
-                          ))}
+                                  <div
+                                    className={cn(
+                                      "font-medium",
+                                      pnlColorClass(tradeFriction)
+                                    )}
+                                  >
+                                    {formatSignedUsdt(tradeFriction)}
+                                  </div>
+                                  <div className="text-[10px] text-muted">
+                                    费{formatSignedUsdt(feeDrag)} · 滑{formatSignedUsdt(slipDrag)} · 资{formatSignedUsdt(fundImpact)}
+                                  </div>
+                                </td>
+                                <td
+                                  className={cn(
+                                    "num whitespace-nowrap px-3 py-2 text-right font-semibold",
+                                    pnlColorClass(t.net_pnl)
+                                  )}
+                                >
+                                  {formatSignedUsdt(t.net_pnl)}
+                                </td>
+                                <td
+                                  className={cn(
+                                    "num whitespace-nowrap px-3 py-2 text-right",
+                                    pnlColorClass(t.r_multiple)
+                                  )}
+                                >
+                                  {t.r_multiple.toFixed(2)}R
+                                </td>
+                                <td className="num whitespace-nowrap px-3 py-2 text-right text-muted">
+                                  {formatDuration(Math.round(t.hold_hours * 3600))}
+                                </td>
+                                <td className="num whitespace-nowrap px-3 py-2 text-[11px] text-muted">
+                                  {formatFullTime(t.exit_ts)}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 text-[11px] text-muted">
+                                  {t.exit_reason}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -653,7 +906,9 @@ export function AntiOverfitReportDrawer({
                     onActivateProfile={onActivateProfile}
                   />
                 </TabsContent>
-              </Tabs>
+                  </div>
+                </Tabs>
+              </div>
             </div>
           )}
         </div>

@@ -696,8 +696,9 @@ class QuantChatAgent:
         api_key = env.opt_llm_api_key.strip()
         model = env.opt_llm_model.strip() or "deepseek-chat"
         timeout_sec = max(20, int(env.opt_llm_timeout_sec or 90))
+        proxy = env.effective_proxy or None
 
-        ctx = dict(context or {})
+        ctx = sanitize_chat_context(context)
         eff_tid = str(thread_id or "").strip()
         existing = await self.repo.get_chat_thread(eff_tid) if eff_tid else None
         if existing is None:
@@ -780,6 +781,7 @@ class QuantChatAgent:
                             raw_err = await resp.text()
                             raise RuntimeError(f"LLM HTTP {resp.status}: {raw_err[:240]}")
 
+                        eof = False
                         while True:
                             disconnected, chunk = await _await_with_disconnect(
                                 resp.content.readany(), is_disconnected
@@ -789,8 +791,11 @@ class QuantChatAgent:
                                 break
                             if not chunk:
                                 sse_buf += utf8_decoder.decode(b"", final=True)
-                                break
-                            sse_buf += utf8_decoder.decode(chunk, final=False)
+                                if sse_buf and not sse_buf.endswith("\n"):
+                                    sse_buf += "\n"
+                                eof = True
+                            else:
+                                sse_buf += utf8_decoder.decode(chunk, final=False)
                             while "\n" in sse_buf:
                                 line, sse_buf = sse_buf.split("\n", 1)
                                 line = line.strip()
@@ -836,6 +841,8 @@ class QuantChatAgent:
                                         acc["name"] += str(fn_d["name"])
                                     if fn_d.get("arguments"):
                                         acc["arguments"] += str(fn_d["arguments"])
+                            if eof:
+                                break
                     finally:
                         await req_ctx.__aexit__(None, None, None)
 

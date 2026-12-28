@@ -29,8 +29,16 @@ _SYSTEM_PROMPT = """你是一名极度谨慎、反对过拟合的币安 U 本位
    - ref_type="NEIGHBORHOOD"：metric_or_field 使用 neighborPositiveRatio / neighborMeanScore / spikePenalty / paramSensitivity.<param>.minus15Pct
    - ref_type="STRESS_TEST"：metric_or_field 使用 doubleSlippageReturnPct / withoutTop5PctTradesReturnPct / feeShareOfGrossPct
 3. 禁止输出单点参数（必须保证 new_max - new_min >= 2*step，且对齐步长、落在 [hardMin, hardMax] 内，每侧边界变化不超过原区间宽度 60%）。
-4. 最终回复必须且只能是一个严格符合要求的 JSON 对象（不要用 markdown 或额外解释文字包裹），包含字段：
-   round_id, action("REFINE_SEARCH_SPACE"|"STOP_AND_PROMOTE"|"STOP_NO_EDGE"), diagnosis_summary, overfitting_risk_score(0..1), overfitting_signals[], loss_attribution[{root_cause, affected_regime_or_symbol, loss_share_pct, supporting_evidence_ids[]}], evidence_refs[{ref_id("E1"..), ref_type, trial_id, trade_id(null或字符串), metric_or_field, observed_value}], search_space_adjustment[{param_name, new_min, new_max, hypothesis, supporting_evidence_ids[]}], stop_reason。
+4. 最终回复必须且只能是一个严格符合要求的 JSON 对象（不要用 markdown 或额外解释文字包裹，禁止输出以下清单之外的多余字段）：
+   - `round_id`: 整数轮次索引（当前轮次 `roundIndex`，例如 `0`、`1`、`2`），严禁填 `session_id` 或 `trial_id` 字符串。
+   - `action`: `"REFINE_SEARCH_SPACE"` | `"STOP_AND_PROMOTE"` | `"STOP_NO_EDGE"`。
+   - `diagnosis_summary`: 精炼中文诊断摘要（20~1500 字符）。
+   - `overfitting_risk_score`: `0.0`~`1.0` 浮点数。
+   - `overfitting_signals`: 字符串数组（最多 12 条）。
+   - `loss_attribution`: 1~6 个对象，每项含 `root_cause`（10~500 字符）、`affected_regime_or_symbol`（1~80 字符）、`loss_share_pct`（0~100）、`supporting_evidence_ids`（非空数组）。
+   - `evidence_refs`: 2~40 个对象，每项含 `ref_id`（`"E1"`、`"E2"`...）、`ref_type`、`trial_id`、`trade_id`（仅 `TRADE_ID` 时填字符串，其余为 `null`）、`metric_or_field`、`observed_value`。
+   - `search_space_adjustment`: 0~4 个对象，每项含 `param_name`、`new_min`、`new_max`、`hypothesis`（15~800 字符）、`supporting_evidence_ids`（非空数组）。
+   - `stop_reason`: `action="REFINE_SEARCH_SPACE"` 时必须填 `null`，否则填写简短停止原因（不超过 600 字符）。
 """
 
 
@@ -111,7 +119,7 @@ class AIOptimizerAdvisor:
             {
                 "role": "user",
                 "content": (
-                    "请先根据以下真实 WFA 摘要进行分析；如有需要可调用只读工具下钻最差亏损单、币种或邻域数据，"
+                    f"请先根据以下真实 WFA 摘要进行分析（当前 round_id={round_index}）；如有需要可调用只读工具下钻最差亏损单、币种或邻域数据，"
                     "然后严格按 JSON 格式返回你的诊断结论与下一轮搜索空间建议：\n"
                     + json.dumps(context_payload, ensure_ascii=False)
                 ),
