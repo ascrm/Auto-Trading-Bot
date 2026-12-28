@@ -3,4 +3,4 @@
 from binance_bot.data.market_store import TIMEFRAME_MS, MarketDataStore
 from binance_bot.data.repository import TradingRepository
 
-__all__ = ["MarketDataStore", "TIMEFRAME_MS", "TradingRepository"]
+__all__ = ["TIMEFRAME_MS", "MarketDataStore", "TradingRepository"]

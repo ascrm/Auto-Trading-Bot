@@ -264,6 +264,38 @@ export function formatTradingMode(
   }
 }
 
+export function formatWsStatus(status: string | null | undefined): string {
+  switch ((status || "").toUpperCase()) {
+    case "CONNECTED":
+      return "已连接";
+    case "CONNECTING":
+      return "连接中";
+    case "STALE":
+      return "行情超时";
+    case "DISCONNECTED":
+      return "已断开";
+    default:
+      return status || "--";
+  }
+}
+
+export function formatStreamState(state: string | null | undefined): string {
+  switch ((state || "").toLowerCase()) {
+    case "connected":
+      return "已连接";
+    case "connecting":
+      return "连接中";
+    case "idle":
+      return "空闲";
+    case "disconnected":
+      return "已断开";
+    case "error":
+      return "异常";
+    default:
+      return state || "--";
+  }
+}
+
 export function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")

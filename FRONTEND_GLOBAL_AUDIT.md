@@ -1,347 +1,416 @@
-# 前端全局审查报告（FRONTEND_GLOBAL_AUDIT）
+# 前端全局深度审计报告（FRONTEND_GLOBAL_AUDIT_V2）
 
-> **审查范围**：`frontend/src/**` 全量 52 个源码文件、`frontend/vite.config.ts` / `package.json` / `tsconfig*.json`，并交叉核对 `backend/src/binance_bot/gateway/{rest_routes.py,ws_hub.py,app.py,backtest_worker.py}`、`config/schemas.py`、`data/repository.py` 及 `docs/前端方案.md`。  
-> **审查模式**：纯取证与审查，未修改任何业务代码。  
-> **审查日期**：2026-12-25
+> **审计基准**：全量只读取证 `frontend/src/**`（共 71 个源码文件）及工程配置（`package.json`、`vite.config.ts`、`tsconfig*.json`、`tailwind.config.ts`、`index.html`），交叉核对后端 `gateway/{rest_routes.py,ws_hub.py,backtest_worker.py}`、`config/schemas.py`、`core/backtest.py`、`engine/drift_monitor.py`、`optimizer/{chat_agent.py,orchestrator.py,ledger.py,profiles.py,search.py,vault.py,portfolio_sim.py}`、`data/repository.py`，对照 [docs/优化方案.md](file:///e:/Workspace/Github/Auto-Trading-Bot/docs/优化方案.md) 与历史报告 [FRONTEND_GLOBAL_AUDIT.md](file:///e:/Workspace/Github/Auto-Trading-Bot/FRONTEND_GLOBAL_AUDIT.md) 闭环复核。  
+> **审计模式**：严格只读（`git status --short` 零变更）。  
+> **审计日期**：2026-12-28
 
 ---
 
-## 一、执行摘要
+## 1. 执行摘要
 
-### 1.1 静态与构建门禁结果
+### 1.1 构建与类型门禁及产物 Chunk 分布
 
-| 门禁命令 | 退出码 | 关键结果 |
+| 门禁命令 | 退出码 | 实测结论 |
 | --- | :---: | --- |
-| `npx tsc --noEmit` | `0` | **假通过**：根目录 `tsconfig.json` 为 `"files": []` 的 Project References 配置，单独执行 `tsc --noEmit` 不会检查 `src/`。 |
-| `npx tsc -b --noEmit` | `2` | **失败**：`src/pages/BacktestPage.tsx(387,9): error TS2345: Argument of type 'KLineInterval' is not assignable to parameter of type '"15m" \| "1h" \| "4h" \| "1d"'. Type '"1m"' is not assignable to type '"15m" \| "1h" \| "4h" \| "1d"'.` |
-| `npm run build`（`tsc -b && vite build`） | `2` | **失败**：阻断于上述 `BacktestPage.tsx:387` 类型错误。 |
-| `npx vite build`（仅用于采集产物体积） | `0` | 存在 2 条构建警告：① `Circular chunk: react-vendor -> table-vendor -> react-vendor`；② `Some chunks are larger than 500 kB after minification`。 |
-| Lint 检查 | N/A | `package.json` **未配置**任何 lint / format 脚本（无 ESLint / Biome / Prettier），但源码中残留 5 处 `// eslint-disable-next-line react-hooks/exhaustive-deps`。 |
+| `npm --prefix frontend run typecheck`（`tsc -b --noEmit`） | **`2`（失败）** | [BacktestParamsSections.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestParamsSections.tsx#L7)：`error TS6133: 'DEFAULT_S2_PARAMS' is declared but its value is never read.` |
+| `npm --prefix frontend run build`（`tsc -b && vite build`） | **`2`（失败）** | 被上述 `TS6133` 阻断，**当前主分支无法产出生产包**。 |
+| `Set-Location frontend; npx vite build`（仅用于采集产物与告警） | `0`（含 2 告警） | ① `[esbuild css minify] WARNING Expected identifier but found "-" [css-syntax-error]`（`-: T.Z;`）；② `Some chunks are larger than 500 kB after minification`（`charts-echarts` 为 `536.04 kB`）。**旧版循环 Chunk 告警已消除**。 |
+| ESLint / 单元测试 | **未配置** | `package.json` 无 `lint` / `test` 脚本；源码仍残留 1 处无意义 `eslint-disable`。 |
 
-**主要构建产物（Chunk）体积分布（`npx vite build` 实测）**：
+**生产构建主要产物（Chunk）实测分布**：
 
-| Chunk | 原始体积 | Gzip 体积 | 诊断 |
+| 产物文件 | 原始体积 | Gzip 体积 | 审计诊断 |
 | --- | ---: | ---: | --- |
-| `dist/assets/charts-echarts-CbfRQrps.js` | **1,037.06 kB** | 343.62 kB | `BacktestCharts.tsx:2` 全量 `import * as echarts from "echarts"` |
-| `dist/assets/index-CsGRaP56.js` | **733.52 kB** | 235.30 kB | `TerminalPage` 同步引入 + `mockData.ts` 被 `endpoints.ts` / `useWatchlistStore.ts` 静态打入主包 |
-| `dist/assets/charts-lwc-BFwAyOhO.js` | 187.26 kB | 60.56 kB | Lightweight Charts v5 主体（合理） |
-| `dist/assets/table-vendor-dlCGQLIV.js` | 146.14 kB | 41.55 kB | 与 `react-vendor` 存在循环分包警告 |
-| `dist/assets/date-picker-BVqVWUlp.js` | 110.33 kB | 30.87 kB | `react-day-picker` v10 + `date-fns` 体积偏大 |
-| `dist/assets/BacktestPage-CyL38ofk.js` | 54.20 kB | 16.60 kB | 已做路由懒加载 |
-| `dist/assets/react-vendor-BYPb-tMx.js` | 44.53 kB | 15.90 kB | 仅含 react / react-dom / react-router-dom |
-| `dist/assets/SettingsPage-B0f3hdez.js` | 30.12 kB | 9.21 kB | 已做路由懒加载 |
-| `dist/assets/RecordsPage-C-uMDDYF.js` | 19.50 kB | 5.62 kB | 已做路由懒加载 |
-| 字体文件（`inter` + `jetbrains-mono` woff2 × 10） | **278.57 kB** | — | 包含当前 `zh-CN` 终端未使用的 `vietnamese`、`greek`、`greek-ext`、`cyrillic`、`cyrillic-ext` 子集 |
-| `dist/assets/index-DwSSoJxb.css` | 39.86 kB | 10.21 kB | 合理 |
+| `dist/assets/charts-echarts-Brue7r_z.js` | **536.04 kB** | 178.65 kB | 已改为 `echarts/core` 按需导入（较 V1 `1,037 kB` 降幅 48%），但因叠加 `Line/Bar/Heatmap/Scatter/VisualMap`，仍略超 500 kB 告警线 |
+| `dist/assets/react-vendor-BDYMRx36.js` | 423.68 kB | 130.61 kB | React 19 + Router + TanStack Query/Table/Virtual 合并打包，**已消除循环分包** |
+| `dist/assets/charts-lwc-CgpXKubZ.js` | 187.27 kB | 60.56 kB | Lightweight Charts v5 主体（合理） |
+| `dist/assets/index-DrurZUNF.js` | **181.98 kB** | 61.24 kB | 较 V1 `733.52 kB` 下降 75%（5 大路由全部 `lazy` + Mock 全异步拆分） |
+| `dist/assets/ui-vendor-BOc8rXFe.js` | 152.98 kB | 47.53 kB | Radix UI + cmdk + lucide-react |
+| `dist/assets/OptimizerPage-BUTo6VHl.js` | 136.93 kB | 36.98 kB | 优化工作台独立路由 Chunk |
+| `dist/assets/date-picker-CGzdiYQc.js` | 101.20 kB | 27.44 kB | `react-day-picker` + `date-fns` 独立分包 |
+| `dist/assets/types-DdbYi_bZ.js` | 98.06 kB | 27.84 kB | `react-hook-form` + `zod` 共享表单校验 Chunk |
+| `dist/assets/TerminalPage-nxV1tKiZ.js` | 92.41 kB | 27.82 kB | 盘面页已懒加载 |
+| `dist/assets/BacktestPage-BrrFMk55.js` | 77.79 kB | 21.66 kB | 回测页懒加载 |
+| `dist/assets/SettingsPage-BLd3Fov7.js` | 32.06 kB | 9.31 kB | 设置页懒加载 |
+| `dist/assets/RecordsPage-CF-9Zu4i.js` | 20.78 kB | 5.94 kB | 账本页懒加载 |
+| `mockData` / `mockOptimizerData` / `mockWsEngine` | 26.36 / 21.19 / 3.69 kB | 9.54 / 7.03 / 1.99 kB | **均已彻底抽离为按需动态加载异步 Chunk，未污染主包** |
+| 字体文件（`inter` + `jetbrains-mono` × 4） | 189.13 kB | — | **冗余 cyrillic/greek/vietnamese 子集已清理**，仅保留 `latin` / `latin-ext` |
+| `dist/assets/index-L0xct0HD.css` | 45.42 kB | 8.80 kB | 含 1 条被 Tailwind 误扫正则产生的非法 CSS 规则 `.\[-\:T\.Z\] { -: T.Z; }` |
 
-### 1.2 全量静态代码扫描结果
+---
 
-| 扫描项 | 命中情况 | 说明 |
-| --- | --- | --- |
-| `<select>` / `type="date"` / `type="range"` / `type="number"` | `0` | 已全部替换为 Radix Select / DatePicker / Slider / `NumberInput`（`type="text"`，免疫滚轮误改）。 |
-| 原生 `<input type="checkbox">` | **`1`** | `TerminalPage.tsx:1141-1145`「设置止盈 / 止损 (TP/SL)」残留浏览器原生复选框。 |
-| 裸 `<input>`（未走 `Input` 封装） | `1` | `SymbolPickerModal.tsx:690`（搜索框，视觉可接受但未复用组件）。 |
-| `window.alert` / `confirm` / `prompt` | `0` | 无原生系统弹窗。 |
-| TypeScript `any` / `@ts-ignore` / `@ts-expect-error` | `0` | 类型严格度较高（仅字符串字面量命中 `"any"`）。 |
-| `eslint-disable` 注释 | `5` | `KLineChart.tsx:216,353,456`、`SyncedEquityChart.tsx:322,337`。 |
-| `console.*` / `dangerouslySetInnerHTML` / `eval` | `0` | 无调试残留；但 `BacktestCharts.tsx:252` ECharts tooltip HTML 字符串未转义动态字段。 |
-| 整个 Store 订阅 `useXxxStore()` | `0` | 全站已采用 selector 订阅。 |
-| 未使用依赖 | `1` | `@radix-ui/react-tooltip`（`frontend/package.json:21`）在 `src/` 内零引用。 |
-| 疑似未清理定时器/监听 | 需修 3 处 | `AppShell.tsx:135`（卸载未调 `wsClient.stop()` / StrictMode 重复订阅）；`SymbolPickerModal.tsx:998,1245`（拖拽缺 `onDragEnd`）；`KLineChart.tsx` / `SyncedEquityChart.tsx` / `BacktestCharts.tsx` 均已正确 `.remove()` / `.dispose()` / `.disconnect()`。 |
-| 硬编码 Hex 色值 | **70+ 处** | 混用两代暗色色板（如 `#1C222B` / `#242B35` / `#2F3948` 与 `index.css` 的 `#1a202a` / `#2a3340` / `#3a4658`）。 |
-| 超大源码文件（> 400 行） | **8 个** | `BacktestPage.tsx` (1648)、`TerminalPage.tsx` (1598)、`SymbolPickerModal.tsx` (1335)、`SettingsPage.tsx` (1309)、`RecordsPage.tsx` (967)、`mockData.ts` (830)、`KLineChart.tsx` (468)、`useWatchlistStore.ts` (437)。 |
+### 1.2 全量静态代码扫描汇总
 
-### 1.3 实机浏览器验收结果（`http://127.0.0.1:5173`）
-
-- **Console 报错统计**：内置浏览器 HUD 全程 **0 条 Console Error / 未捕获异常**（注：内置 WebView 沙箱无法挂接 `page.on('console')`，因此无法枚举非错误级别的 `console.warn` / `console.info`）。
-- **Network 异常请求（后端离线首屏阶段）**：未启动本地 `127.0.0.1:8000` 后端时，Vite 代理对 `/api/v1/{watchlist,trading/snapshot,system/health,settings,market/klines,market/symbols}` 返回 **12 次 `500 Internal Server Error`**（`text/plain`，Dev StrictMode 双发 × 6 接口）；切至 Mock 模式后无新增 API 请求失败。
-- **视口外层溢出检查**：
-  - `1440×900`：`/terminal`、`/backtest`、`/records`、`/settings` 的 `html / body / #root` 均精确为 `1440×900`，**无外层滚动条**。
-  - `1920×1080`：4 个页面均精确为 `1920×1080`，**无外层滚动条**。
-- **虚拟滚动验证（`/records` → `成交明细`，共 5,200 条）**：单页 500 条启用 `@tanstack/react-virtual`；初始渲染 DOM **`30` 个 `tbody tr`**（29 条数据行 + 占位行），容器内下滚 `+2400px` 后为 **`44` 个 `tbody tr`**（42 条数据行 + 上下占位行），虚拟滚动真实生效。
-- **关键实测截图证据**：
-  - `C:\Users\ascrm\.gemini\antigravity\brain\4f79aaac-1554-434f-ac78-696d3bd14556\browser_sandbox\screenshots\step_14_shot_1_terminal_indicators_macd_1440x900.png`（盘面窄分屏表头折行、`操作` 列裁切、顶部行情条溢出、`MACD` 副图）
-  - `C:\Users\ascrm\.gemini\antigravity\brain\4f79aaac-1554-434f-ac78-696d3bd14556\browser_sandbox\screenshots\step_23_shot_1_records_1440x900.png`（账本 `1440×900`、千分位缺失、精度与单位差异）
-  - `C:\Users\ascrm\.gemini\antigravity\brain\4f79aaac-1554-434f-ac78-696d3bd14556\browser_sandbox\screenshots\step_31_shot_1_backtest_results_1440x900.png`（回测结果页：重播按钮压住 Y 轴、双轴标签重叠、UTC 与 UTC+8 混显、Toast 遮挡成交表）
-  - `C:\Users\ascrm\.gemini\antigravity\brain\4f79aaac-1554-434f-ac78-696d3bd14556\browser_sandbox\screenshots\step_45_shot_1_backtest_dur_scrolled_hover.png`（持仓时长 tooltip 裸枚举 `CLOSE_SHORT`、重播按钮遮挡 `570.0 U`、`回撤% -0.7%` 叠压 `U` 后缀）
-  - `C:\Users\ascrm\.gemini\antigravity\brain\4f79aaac-1554-434f-ac78-696d3bd14556\browser_sandbox\screenshots\step_52_shot_1_terminal_disconnected_1440x900.png`（模拟断线锁单、原生 checkbox、禁用按钮低对比度、Mock 断线误报「自动重连…」）
-  - `C:\Users\ascrm\.gemini\antigravity\brain\3cce0717-1431-480c-ace1-94eef723e861\browser_evidence\4f79aaac-1554-434f-ac78-696d3bd14556\final_step_63.png`（`/settings` `1920×1080` 大面积右侧留白）
-
-### 1.4 六大核心维度健康度简评
-
-| 维度 | 等级 | 关键判断依据 |
+| 扫描项 | 命中数 | 关键位置与判定 |
 | --- | :---: | --- |
-| 1. 全局一致性（文案/视觉/口径/契约） | **D（较差）** | 存在 S2 回测历史真实契约错配；同屏混用 UTC 与 UTC+8；多处裸英文枚举；两代暗色色板并存；全站无千分位且金额/成交量/费率单位不统一。 |
-| 2. 性能、高频渲染与内存安全 | **C+（中等偏下）** | 高频 Tick 直通 `.update()` 与 100ms 缓冲方向正确，但主包 733 kB + ECharts 1,037 kB 过大且存在循环分包；`KLineChart` 切指标全量重建并重置副图；`wsClient` 模式切换漏清缓冲。 |
-| 3. 交易专业度、容错与风控防线 | **D+（有风险）** | 断线锁开仓与 `NumberInput` 防滚轮已到位，但「反手」非原子无胖手指校验、SL/TP 缺方向校验与 `Decimal` 解析、未校验 `max_single_order_usdt`、`http.ts` 吞没 422/502 真实错误。 |
-| 4. UI 布局与交互体验细节 | **C（一般）** | 四页均无外层滚动条，但 `SyncedEquityChart` 重播按钮压 Y 轴刻度、双轴标签互相覆盖、盘面窄分屏裁切 `操作` 列、原生 checkbox 突兀、弹窗提交中可关闭。 |
-| 5. 代码架构与可维护性 | **D+（偏臃肿）** | 5 个页面/组件文件高达 967–1,648 行；无 lint 门禁；`mockData` 静态打入生产主包；多处 Mock/Real 行为不一致。 |
-| 6. 构建工程化 | **F（阻断）** | `npm run build` / `tsc -b --noEmit` 当前**无法通过**（`BacktestPage.tsx:387`）；`tsc --noEmit` 无法覆盖 Project References 造成误绿。 |
+| TypeScript `any` / `as unknown as` / `@ts-ignore` / `@ts-expect-error` | `0` | 类型严格度优秀 |
+| 无意义 `eslint-disable` 注释 | **`1`** | [AgentWorkspace.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentWorkspace.tsx#L428)（项目未安装 ESLint） |
+| 原生 `<select>` / `input[type=checkbox\|number\|date\|range]` | `0` | V1 残留的 TP/SL 原生 checkbox 已替换为 `Switch` |
+| 裸 `<input>`（未走 `Input` / `NumberInput` 封装） | **`2`** | [SymbolPickerModal.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/market/SymbolPickerModal.tsx#L690)、[OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L777) |
+| `window.alert` / `confirm` / `prompt` / `dangerouslySetInnerHTML` / `eval` / `console.*` | `0` | 全部清零；ECharts 自定义 HTML tooltip 均已接入 `escapeHtml` |
+| 整 Store 订阅 `useXxxStore()` | `0` | 全部使用细粒度 selector |
+| Tailwind 失效容器查询 `@[640px]:` 或失效高度 `h-13` | `0` | 已全部清理并改为 [index.css](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/index.css#L230-L280) 原生 `@container` |
+| 未使用 npm 依赖 | `0` | V1 冗余的 `@radix-ui/react-tooltip` 已移除；全量 31 个运行时依赖均有引用 |
+| 脱离 Token 的硬编码 Hex（排除 `index.css` 与 `chartTheme.ts` fallback） | **`3`** | [BacktestCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/BacktestCharts.tsx#L153)、[OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L419)（`#3b1d24`/`#0e3325`）、[KLineChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/KLineChart.tsx#L431)（`#a855f7`） |
+| 定时器 / 监听 / 副作用清理隐患 | **`4`** | [AgentWorkspace.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentWorkspace.tsx#L391-L419)（中止旧流回调串写与竞态清 `abortRef`）；[AgentChatDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentChatDrawer.tsx#L120-L153)（无 `AbortController`）；[MarkdownRenderer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/MarkdownRenderer.tsx#L44)（未清理 `setTimeout`）；[OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L369-L379)（折叠时仍挂载/轮询） |
+| 超大源码文件（> 400 行） | **`18`** | 其中 7 个超 1,000 行：`TerminalPage.tsx` (1,735)、`BacktestPage.tsx` (1,512)、`SettingsPage.tsx` (1,385)、`SymbolPickerModal.tsx` (1,271)、`OptimizerPage.tsx` (1,091)、`endpoints.ts` (1,036)、`RecordsPage.tsx` (1,025) |
 
 ---
 
-## 二、分级问题清单
+### 1.3 实机浏览器验收摘要（`http://127.0.0.1:5173`）
 
-### P0（阻断 / 严重缺陷）
-
-#### `[P0-01]` `npm run build` 与 `tsc -b --noEmit` 编译失败
-- **位置**：`frontend/src/pages/BacktestPage.tsx:387`（以及 `frontend/tsconfig.json`）
-- **实测现象与风险**：执行 `npm run build`（`tsc -b && vite build`）退出码 `2`，报错：`src/pages/BacktestPage.tsx(387,9): error TS2345: Argument of type 'KLineInterval' is not assignable to parameter of type '"15m" | "1h" | "4h" | "1d"'. Type '"1m"' is not assignable to type '"15m" | "1h" | "4h" | "1d"'.`。同时 `s1TimeframeOptions`（`BacktestPage.tsx:339`）类型为 `KLineInterval[]`，而表单 Zod schema `timeframe` 仅允许 `"15m" | "1h" | "4h" | "1d"`；且直接运行 `npx tsc --noEmit` 因 `tsconfig.json` 配置 `"files": []` 返回 `0`，极易掩盖 CI/人工自检中的编译阻断。
-- **具体修改方案**：
-  1. 将 `BacktestPage.tsx:339` 定义局部类型 `type S1Timeframe = "15m" | "1h" | "4h" | "1d";`，并将 `s1TimeframeOptions` 收窄为 `useMemo<S1Timeframe[]>(...)`（`allowed` 数组与过滤谓词同步使用类型守卫 `(opt): opt is S1Timeframe => allowed.includes(opt as S1Timeframe)`）。
-  2. 在 `package.json` 文档/检查流程中统一使用 `npm run typecheck`（`tsc -b --noEmit`）。
-
-#### `[P0-02]` 策略二（S2）回测历史前后端契约严重错配
-- **位置**：`backend/src/binance_bot/gateway/backtest_worker.py:415-420` vs `frontend/src/components/backtest/BacktestHistoryDrawer.tsx:13,84,232`、`frontend/src/pages/BacktestPage.tsx:677,1214`、`frontend/src/components/backtest/strategyMeta.ts:25-28`
-- **实测现象与风险**：真实后端执行 S2 回测落库时，`strategy` 字段被改写为 `"s2_both"` / `"s2a_squeeze_long"` / `"s2b_exhaustion_short"`；而前端全部只识别 `"s2_oi_funding"`：
-  1. 在 `BacktestHistoryDrawer` 选择「资金异动」筛选时，**所有真实 S2 历史记录全部被过滤消失**；
-  2. 列表标题与结果顶栏把真实 S2 记录渲染为裸 ID（`s2_both`、`s2a_squeeze_long`）；
-  3. 点击「回填参数」时，`item.strategy === "s2_oi_funding" ? "s2_oi_funding" : "s1_donchian"` 会**把真实 S2 历史记录静默回填为策略一 `s1_donchian`**，导致用户直接跑错策略。
-- **具体修改方案**：
-  1. 抽离 `normalizeBacktestStrategyId(raw)` 与 `strategyDisplayName(raw)` 统一映射 `"s2_oi_funding"` / `"s2_both"` / `"s2a_squeeze_long"` / `"s2b_exhaustion_short"`；
-  2. 在 `handlePrefillConfig` 中根据 `s2a_squeeze_long` / `s2b_exhaustion_short` / `s2_both` 准确还原 `strategy: "s2_oi_funding"` 及 `enable2a` / `enable2b` 开关；
-  3. 同步修正 `BacktestHistoryDrawer` 筛选逻辑（也可长期在后端保留原始 `strategy` 与子策略字段）。
-
-#### `[P0-03]` 盘面「一键反手」为非原子双请求且跳过风控确认
-- **位置**：`frontend/src/pages/TerminalPage.tsx:1405-1416`
-- **实测现象与风险**：点击「反手」后前端串行调用 `await closePosition(...)` → `await placeOrder(...)`。若平仓成功但开仓失败（保证金不足、限频、网络抖动或交易所拒单），用户原仓位已被平掉且无任何状态补偿或明确引导；同时硬编码 `market: "futures"`、每次使用随机 `makeClientOrderId()` 且**绕过了 `fatFingerUsd` 与 `max_single_order_usdt` 校验**。
-- **具体修改方案**：
-  1. 最优解是由后端提供原子/受控的 `/api/v1/trading/positions/reverse` 接口（携带单一幂等 `clientOrderId`）；
-  2. 若短期维持前端编排，至少在弹窗中展示反手名义额与 `fatFingerUsd` 告警、锁定提交期间关闭弹窗，并在「平仓成功但开仓失败」分支明确提示「原仓位已平，反向开仓未成功，请立即核对当前持仓」，避免用户误以为仍在原仓或已反手成功。
-
-#### `[P0-04]` 下单与修改止盈/止损缺失方向合法性校验、单笔名义上限校验与精确解析
-- **位置**：`frontend/src/pages/TerminalPage.tsx:990-1050, 1362-1391`
-- **实测现象与风险**：
-  1. **止盈止损方向无校验**：`OrderEntryPane` 与 `handleSaveProtection` 均未校验多单 `slPrice < 参考价 < tpPrice`、空单 `tpPrice < 参考价 < slPrice`。实盘/测试网若误填反向价格，可能导致条件单提交即刻市价触发亏损平仓。
-  2. **裸浮点解析**：`handleSaveProtection`（`TerminalPage.tsx:1366-1367`）使用 `Number(rawSl)` / `Number(rawTp)` 而非 `toDec()`。
-  3. **未接入 `max_single_order_usdt`**：`settingsQuery.data?.config.max_single_order_usdt` 在下单表单中完全未校验，用户可能填写远超风控红线的下单量直达后端。
-- **具体修改方案**：
-  1. 在 `orderSchema` 与 `handleSaveProtection` 中统一使用 `toDec()` 并校验 TP/SL 相对开仓/标记价方向；
-  2. 从 `settingsQuery` 读取 `max_single_order_usdt`，在提交前给出即时红字拦截与提示；
-  3. 下单前检查 `estMargin > availableBalance` 并给出保证金不足拦截。
-
-#### `[P0-05]` `http.ts` 吞没非 JSON 代理错误与 FastAPI 422 校验详情
-- **位置**：`frontend/src/api/http.ts:38-57`（实机触发：后端离线首屏返回 12 次 `500 text/plain`）
-- **实测现象与风险**：
-  1. 当 Vite 代理或 Nginx 返回非 JSON 错误页（如 `500` / `502` / `504` 纯文本或 HTML）时，`JSON.parse(text)` 抛出 `SyntaxError`，被 `catch` 吞掉并伪装成 `status: 0, code: "NETWORK_ERROR"`，丢失真实 HTTP 状态码与原因。
-  2. FastAPI Pydantic 参数校验失败（HTTP `422`）返回 `{ detail: [{ loc, msg, type }] }`（无 `code` / `message`，且 `detail` 为数组），代码直接强转 `json.detail as Record<string, unknown>` 并回退为 `"Unprocessable Entity"`，用户完全看不到哪个字段非法。
-- **具体修改方案**：
-  1. `JSON.parse` 独立 `try/catch`，非 JSON 时保留 `resp.status` 并截取前 200 字符纯文本作为错误消息；
-  2. 兼容 FastAPI 数组型 `detail`：提取首个 `{ loc, msg }` 拼装为可读中文/字段报错，保留 `status: 422`。
-
-#### `[P0-06]` `wsClient` 切换模式漏清高频缓冲，且静默超时判定过于激进
-- **位置**：`frontend/src/services/wsClient.ts:27-28, 54-62, 229, 239-247, 255`
-- **实测现象与风险**：
-  1. `stop()` / `reconnectNow()` 清除了 `flushTimer`，但**未清空 `pendingTickers` 与 `pendingSnapshot`**。当用户在 Mock 与真实后端之间切换时，`switchMockMode` 先执行 `clearTickers()`，100ms 后新一轮 `flushTimer` 会将切换前残留的 Mock Ticker/Snapshot 重新写回真实 Store，造成假行情/假持仓闪现。
-  2. `startStaleWatcher` 只要 `Date.now() - lastMessageTs > 3500` 就直接将 `wsStatus` 置为 `STALE` 并锁定下单按钮（而心跳间隔是 2s）；浏览器后台标签页定时器节流或单次 1.6s 主线程抖动即可误触发「行情超时」锁仓告警。
-  3. `handleMessage` 中 `PONG` 未校验 `msg.ts` 是否为客户端发出时间戳；若 `msg.ts` 为 `0` 或缺失，`Number(msg.ts || Date.now())` 会掩盖异常并伪造 `0ms` 延迟。
-- **具体修改方案**：
-  1. 在 `stop()` 中重置 `this.pendingTickers = {}`、`this.pendingSnapshot = null`、`this.lastMessageTs = 0`；
-  2. 将 `STALE` 阈值放宽到合理心跳倍数（如 `6500ms`，约 3 个心跳周期）并监听 `document.visibilitychange` 在页面切回前台时立即补发 `PING` 并刷新 `lastMessageTs`；
-  3. 仅在 `typeof msg.ts === "number" && msg.ts > 0` 时更新 `latencyMs`。
-
-#### `[P0-07]` Mock API 层将 Zustand Action 函数展开进快照，且平仓/下单逻辑失真
-- **位置**：`frontend/src/api/endpoints.ts:139-249`、`frontend/src/api/mock/mockWsEngine.ts:20, 97, 122, 133, 146`
-- **实测现象与风险**：
-  1. `cancelOrder`、`cancelAllOrders`、`closePosition`、`updatePositionProtection` 均执行 `tr.applySnapshot({ ...tr, ... })`，将整个 Zustand store（含 `applySnapshot`、`appendLog` 等方法及 `logs` 数组）混入 `TradingSnapshot` 契约对象，且硬编码 `activeMarket: "futures"`。
-  2. Mock `closePosition`（`endpoints.ts:198`）仅按 `p.symbol !== req.symbol` 过滤，**忽略 `req.side`**（双向持仓模式下会同时误平多空双边）。
-  3. Mock `placeOrder`（`endpoints.ts:139-149`）返回 `status: "FILLED"` 并写日志，但完全不更新持仓/挂单/余额。
-  4. `MockWsEngine.barCache`（`mockWsEngine.ts:20, 61, 122`）键为 `${symbol}:${interval}`，缺少 `market`，导致现货与永续同名币种 K 线相互覆盖；`prev + move` 使用裸浮点加法（与第 130 行注释「全程使用 decimal.js」不符）；且 `mockDisconnectMode` 从 `DISCONNECTED` 切回 `ONLINE` 时不触发 `ws:reconnected` 快照对齐。
-- **具体修改方案**：构造显式纯数据 `TradingSnapshot`（抽取 `pickSnapshotFromStore(tr)` 辅助函数）；`closePosition` 按 `symbol + side` 精确匹配；`barCache` key 改为 `${market}:${symbol}:${interval}`；模拟断线恢复时触发 `eventBus.emit("ws:reconnected", ...)`。
+- **测试矩阵**：覆盖 `1440×900`、`1920×1080`、`1280×720` 三档视口与全部 5 大页面（`/terminal`、`/backtest`、`/optimizer`、`/records`、`/settings`）；首次加载时本地后端在线（`PAPER` 模拟模式，引擎心跳在线），随后切换至 Mock 离线演示模式逐页实测。
+- **主机核验截图**：[final_step_56.png](file:///C:/Users/ascrm/.gemini/antigravity/brain/e2552432-becb-42f5-9a1f-b9ed72b244a2/browser_evidence/dce76c7a-a574-411f-a52f-5804ee41002d/final_step_56.png)（`/settings` `1920×1080` 居中布局与 `CONNECTED`/`ALIVE`/`Spot: connected · Fut: connected · Priv: idle` 英文状态实景）。
+- **核心实机发现（均已在源码中交叉核验根因）**：
+  1. **Console Error（实测 1 类）**：在 `/optimizer` 连续发送第 2 条对话消息时，控制台报 React 重复 Key 错误（`Encountered two children with the same key ... 3`），源码溯源为 [endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L782) 直接返回了可变数组引用导致原地 `push` 污染 React 状态。
+  2. **Network 请求**：真实后端首屏出现 1 次 `/api/v1/market/klines` 请求中断（`status: 0`，紧随 200 重试，由 React 19 StrictMode 双挂载取消触发）；切 Mock 模式后 0 失败请求。
+  3. **外层视口溢出**：5 大页面在 `1440×900`、`1920×1080`、`1280×720` 外层 `html`/`body` 均无溢出（`scrollWidth === clientWidth`、`scrollHeight === clientHeight`）。
+  4. **内部局部溢出/裁切**：① `/optimizer` 右侧工作栏收窄至 `360px` 后，顶栏将关闭 `X` 按钮挤出右边界外（甚至放大回 `1920×1080` 仍卡在 `360px`）；② `/terminal` 持仓表粘性 `操作` 列在 `1440×900` 覆盖 `止损 / 止盈` 列约 `72px`，在 `1280×720` 覆盖整列并压住 `未实现盈亏` 约 `26.6px`；③ `WFA 演进` 图表底部 `500` 刻度压住 `回撤%` 轴标题；④ `SyncedEquityChart` 回撤副图 `-3.59%` 当前值标签与 Y 轴刻度叠压；⑤ `/backtest` `1440×900` KPI 副文本与成交表 `原因` 列右侧省略/裁切。
+  5. **Kill Switch 实机穿透验证**：在 `/terminal` 触发全局熔断后，**顶部未出现任何全局高危熔断横幅**，切至右侧「手动下单」Tab 后 `开多 ETHUSDT` 按钮**仍处于可点击启用状态**。
+  6. **虚拟列表验证**：`/records` → `成交明细`（5,200 行）初始渲染 `30` 个 `tbody tr`，滚动 `+2400px` 后为 `43` 个 `tbody tr`，虚拟滚动有效。
 
 ---
 
-### P1（高影响问题）
+### 1.4 七大维度量化评分与总判定
 
-#### `[P1-01]` 全站严重时区混乱：图表 UTC、表格/日志本地 UTC+8、筛选器混用
-- **位置**：`frontend/src/components/charts/KLineChart.tsx:114-144`、`frontend/src/components/charts/SyncedEquityChart.tsx:209-243`、`frontend/src/utils/format.ts:62-75`、`frontend/src/pages/RecordsPage.tsx:59, 65`、`frontend/src/pages/BacktestPage.tsx:594`
-- **实测现象与风险**：
-  - 实测 `/terminal`（`15m` / `1h`）：K 线 X 轴默认按 **UTC** 显示（如最新 1h 棒显示 `25 12月 '26 06:00`），而同屏「策略日志」与「当前委托」使用 `formatTime`（浏览器本地 **UTC+8**，显示 `12-25 15:16:52`）。
-  - 实测 `/backtest`（截图 `step_31`、`step_45`）：顶栏显示 `2026-11-17 08:00 ~ 2026-12-25 15:00`（本地时间），成交明细首行 `12-25 08:00:00`（本地时间），紧挨着的 K 线与净值图 X 轴却显示 `25日 06:00`（UTC）。
-  - `/records` 中 `today` 快捷筛选用 `Date.UTC(...)`（UTC），`custom` 自定义日期却用 `new Date("${customStart}T00:00:00")`（本地时间），`7d`/`30d` 用滚动 `Date.now()`；而 `/backtest` 自定义日期又用 `T00:00:00Z`（UTC）。同一指标跨页/跨入口差 8 小时，极易导致对账错位。
-- **具体修改方案**：全站统一时间口径（推荐中文终端统一 **UTC+8 / 浏览器本地时间**，或在图表右上角明确标注时区）：为 `KLineChart` 与 `SyncedEquityChart` 配置 `localization.timeFormatter` 与 `timeScale.tickMarkFormatter`；将 `RecordsPage` 的 `today` 与 `BacktestPage` 的 `custom` 统一为相同基准并在 `DateRangePicker` 文案中一致标注。
+| 审计维度 | 评级 | 百分制 | 核心评判依据 |
+| --- | :---: | :---: | --- |
+| 维度一：前后端 API / WS / SSE 契约对齐 | **B-** | 78 | 主体 REST/WS 契约一致，`http.ts` 已修 422/非 JSON 报错；但 S2 天数上限（28 vs 180）与归档同步接口错配，SSE 非 2xx 暴露裸 JSON 且断流无兜底 |
+| 维度二：交易终端风控防线与数值精度 | **C-** | 62 | TP/SL 方向校验、`max_single_order_usdt`、保证金校验、`Decimal` 工具链已大幅补强；但 **Kill Switch 未锁手动下单与缺全局横幅**、**切币不重置下单表单与胖手指竞态** 触及 P0 红线 |
+| 维度三：优化工作台与 AI 对话 Agent | **C** | 67 | 平级三栏、提问圆点轨、人机共决提案卡、系统状态中心视觉与功能完成度高；但存在 **解封/激活弹窗提交前即关闭、重置退化无确认、流式切线程串写、Mock 重复 Key 报错、360px 关闭按钮被挤出屏幕、`AgentChatDrawer` 缺确认/IME/提案渲染** |
+| 维度四：高频渲染性能、图表生命周期与内存安全 | **B-** | 76 | 路由懒加载、Mock 异步分包、WS 100ms 缓冲、图表卸载与 Pane 拆分改善明显；但 `KLineChart` 实时 Tick 每帧全量 $O(N \cdot P)$ 重算全部指标且切指标丢弃实时棒、回测同币切换不 `fitContent`、ECharts 仍 536 kB |
+| 维度五：全局一致性（Token/文案/口径/时区/枚举） | **B-** | 75 | V1 的两代色板、千分位、核心枚举已大幅统一；但仍存 3 处跨组件 UTC/UTC+8 时区混用、`SettingsPage`/`DriftStatusPanel`/`AntiOverfitReportDrawer` 零星英文枚举、`U`/`USDT` 与轮次 0/1 索引混用 |
+| 维度六：Mock 模式隔离与架构可维护性 | **C+** | 71 | Mock 模块代码分割彻底；但 `mockAgentMessages` 返回可变引用引发崩溃、`mockOptimizerData` 激活/重置/解封状态失真且触发 CSS 压缩告警，7 个核心文件超千行、无 lint/单测 |
+| 维度七：历史审计与重构方案闭环度 | **B** | 80 | V1 7 项 P0 中 5 项关闭、1 项部分修复、1 项被新 `TS6133` 取代再次阻断构建；`docs/优化方案.md` 约 90% 落地，但 360px 容器查询漏改顶栏、`ConfirmActionDialog` 漏包重置退化与提交态锁定 |
 
-#### `[P1-02]` `SyncedEquityChart`「重播」按钮遮挡右侧 Y 轴刻度且双轴标签叠压
-- **位置**：`frontend/src/components/charts/SyncedEquityChart.tsx:251-294, 361-389`（实测截图 `step_31`、`step_45`）
-- **实测现象与风险**：
-  1. 「重播」按钮固定在 `absolute right-2.5 top-1.5 z-10`，恰好覆盖右侧价格轴顶部刻度（`1440×900` 实测直接盖住 `580.0 U` / `570.0 U`；`1920×1080` 仍重叠）。
-  2. `equitySeries` 与 `benchSeries` 的 `lastValueVisible` 与 `title` 标签紧贴叠加（`策略净值 568.1 U` 与 `买入持有 560.6 U` 相互挤压），底部 `ddSeries` 的 `回撤% -0.7%` 压住主轴刻度后缀（视觉呈现 `回撤% -0.7% U`）。
-- **具体修改方案**：
-  1. 将「重播 / 跳过」按钮移至 `BacktestPage` 双图卡片头栏（`指标` / `重置双图视角` 旁），彻底避开价格轴区域；
-  2. 关闭 `benchSeries` 冗余轴标签（仅保留图例），增大 `dd` 副尺度与主尺度的 `scaleMargins` 间距，并将回撤图移至 Lightweight Charts v5 独立 `pane`（参考 `KLineChart` MACD 方案）以根治标签重叠。
-
-#### `[P1-03]` 残留原生 HTML 复选框控件
-- **位置**：`frontend/src/pages/TerminalPage.tsx:1141-1145`（实测截图 `step_52`）
-- **实测现象与风险**：「设置止盈 / 止损 (TP/SL)」仍使用 `<input type="checkbox" className="h-3.5 w-3.5 accent-[#2962FF]" />`，在暗色面板上呈现刺眼的系统默认浅灰边框，与全站 Radix 控件风格割裂。
-- **具体修改方案**：复用项目已有 `@/components/ui/switch`（或封装统一暗色 Radix Checkbox 组件）。
-
-#### `[P1-04]` 多处直接渲染裸英文枚举与状态色/文案不一致
-- **位置**：
-  - `frontend/src/pages/TerminalPage.tsx:466, 701, 707`：挂单价格线 `title: 挂单 ${od.side}`、挂单表直接渲染 `LIMIT` / `LONG`。
-  - `frontend/src/components/charts/BacktestCharts.tsx:252`（实测截图 `step_45`）：散点图 tooltip 显示 **`方向: CLOSE_SHORT`**，且未对动态字符串做 HTML 转义（潜在 XSS 风险）。
-  - `frontend/src/pages/RecordsPage.tsx:493, 514`（实测确认）：资金划转表显示裸 `INITIAL` / `COMPLETED`，且 `status` 徽章硬编码 `variant="up"`（若后端返回 `FAILED` / `PENDING` 也会显示绿色）。
-  - `frontend/src/pages/RecordsPage.tsx:310`：成交角色显示裸 `MAKER` / `TAKER`。
-  - `frontend/src/components/layout/AppShell.tsx:205-209` vs `KillSwitchModal.tsx:66` vs `SettingsPage.tsx:686-688`：环境标识侧栏显示 `SIM` / `TEST` / `LIVE`，弹窗显示 `PAPER` / `TESTNET` / `LIVE`，设置页显示 `PAPER（本地模拟盘）` 等。
-  - `frontend/src/utils/format.ts:144-146` 与 `KLineChart.tsx:373-376`：`PARTIAL_LONG`/`PARTIAL_SHORT` 统一塌缩为「分批平仓 / 分批」，`CLOSE_LONG`/`CLOSE_SHORT` 在图表上均显示「平仓」，丢失多空方向信息。
-- **具体修改方案**：集中维护 `formatOrderType`、`formatTransferType`、`formatTransferStatus`（含徽章 variant 映射）、`formatTradingMode`、`formatOrderSide`（区分「平多/平空/分批平多/分批平空」），并在 `BacktestCharts` tooltip 中使用格式化文案及 HTML 转义。
-
-#### `[P1-05]` 数值口径、千分位、单位、正负号与小数精度跨页不一致
-- **位置**：`frontend/src/utils/format.ts:3-60`、`frontend/src/pages/RecordsPage.tsx:220-222, 292, 369, 608-634`、`frontend/src/components/charts/SyncedEquityChart.tsx:255, 269`、`frontend/src/pages/BacktestPage.tsx:511, 1408, 1433`、`frontend/src/pages/SettingsPage.tsx:1153, 1182, 1202`、`frontend/src/components/market/SymbolPickerModal.tsx:194`
-- **实测现象与风险**：
-  1. **全站缺失千分位分隔符**（`92641.96`、`33458.90`），大额价格与资金可读性弱。
-  2. **零值符号与颜色矛盾**：`formatSignedUsdt(0)` → `"+0.00"`、`formatPct(0)` → `"+0.00%"`，而 `pnlColorClass(0)` 返回中性灰 `text-muted`。
-  3. **超低价币种精度丢失**：`formatPrice(0.0000198)`（`PEPE`）与 `formatPrice(0.00000024)`（`SATS`）在 `format.ts:9` 固定 `toFixed(6)`，截断为 `0.000020` / `0.000000`。
-  4. **成交额单位三套并存**：`KLineChart` 图例用 `K/M/B`（`formatVolume`），`SymbolPickerModal` 用 `万/亿`（`formatVolumeCn`），`SettingsPage` 用 `M USDT`（副标签又写「百万 USDT」）。
-  5. **金额单位混用**：`/terminal` 与 `/records` 用 `USDT`，`/backtest` 与 `SyncedEquityChart`、`SettingsPage` 摘要混用缩写 `U`；`/records`「累计交易成本」副行 `手续费 14.38 · 资金费 -2.14` 省略单位。
-  6. **手续费率与金额精度不一**：`/settings` 输入框展示小数 `0.0005` / `0.0008`，`/backtest` 摘要展示百分比 `0.05%` / `0.03%`；`/records` 已实现盈亏 `fee_total` 保留 2 位小数，成交明细 `fee` 与资金费 `amount` 保留 4 位；`SyncedEquityChart` 净值 Y 轴保留 1 位，卡片保留 2 位。
-  7. **「今日盈亏」口径与标签错位**：后端 `repository.py:555` 的 `todayPnl` 仅统计 UTC 当日**已实现盈亏** `closed_pnl`，但 `/records`（`RecordsPage.tsx:220-222`）副标题写「当日已实现+浮动」，且 `较昨日` 用 `todayPnl / (totalEquity - todayPnl)` 混用已实现与含浮盈总权益。
-  8. **持仓时长中英混杂**：`formatDuration` 输出 `3h 52m`、`13h 39m`，位于全中文账本列中。
-- **具体修改方案**：在 `utils/format.ts` 统一千分位格式化（`Intl.NumberFormat` 或基于 `Decimal` 的字符串分组）、修正零值无 `+` 号、支持低价币种有效数字规则；全站统一金额单位（`USDT`）、成交额缩写（`K/M/B` 或 `万/亿` 二选一）与费率百分比展示；修正 `/records`「今日盈亏」副标题与收益率口径。
-
-#### `[P1-06]` 盘面窄分屏裁切/换行、禁用态低对比度及 Mock 断线误导文案
-- **位置**：`frontend/src/pages/TerminalPage.tsx:257, 540-570, 1196-1208`、`frontend/src/components/layout/AppShell.tsx:318-323`（实测截图 `step_14`、`step_52`）
-- **实测现象与风险**：
-  1. 在较窄宽度/左拉分屏时（`step_14`），`TerminalTopBar` 左侧 `资金费率` 与倒计时被 `overflow-x-auto` 静默裁切且无滚动提示；`当前持仓` 表头「止损 / 止盈」折成「止损 / 止\n盈」，**右侧 `操作`（止盈止损 / 反手 / 市价平仓）整列滚出可视区**。
-  2. `1440×900` 实测（`step_52`），`当前持仓`「未实现盈亏 (ROE)」与「止损 / 止盈」均发生 2 行折行，行高膨胀。
-  3. 断线禁用下单按钮 `opacity-100 bg-elevated text-muted`（「行情已断开，禁止下单」）在暗色背景上对比度偏低，辨识吃力。
-  4. Mock 模式模拟 `DISCONNECTED` 时，顶部横幅仍显示「与后端 WebSocket 网关断开连接，已锁定开仓并正在自动重连…」，而实际上处于 Mock 离线模拟态、不会自动重连。
-- **具体修改方案**：给盘面持仓表头统一 `whitespace-nowrap` 与合理 `min-w`，将 `操作` 列设为右侧粘性固定列（`sticky right-0 bg-panel`）；给 `TerminalTopBar` 设定精简断点；提高禁用态锁仓按钮文字对比度并加锁图标；为 `mockMode` 区分断线提示文案。
-
-#### `[P1-07]` 弹窗/抽屉提交期间未阻止关闭，`KillSwitchModal` 文案不严谨
-- **位置**：`frontend/src/components/layout/KillSwitchModal.tsx:49, 73`、`frontend/src/pages/TerminalPage.tsx:1212, 1514, 1557`
-- **实测现象与风险**：
-  1. `KillSwitchModal`、修改止盈止损弹窗、平仓/反手/撤单确认弹窗在 `submitting / editBusy / confirmBusy === true` 时仍允许点击「取消」、遮罩或按 `Esc` 立即关闭弹窗，导致在途请求的结果与 UI 状态脱节。
-  2. `KillSwitchModal.tsx:73` 在 `wsStatus === "STALE"` 时仍提示「注意：当前 WebSocket 已断开」，且未考虑 `!health.engineAlive` 的引擎离线态。
-- **具体修改方案**：在提交态下屏蔽 `onOpenChange` 关闭与「取消」按钮；按 `wsStatus === "STALE"` / `DISCONNECTED` / `engineOffline` 准确区分告警文案。
-
-#### `[P1-08]` `KLineChart` 开关任意指标会全量重绘并销毁重建 MACD 副图
-- **位置**：`frontend/src/components/charts/KLineChart.tsx:218-353, 421-457`
-- **实测现象与风险**：
-  1. `candleSeries.setData(candleData)` 与主图叠加指标、`MACD` 副图全部合并在同一个 `useEffect` 里。用户每勾选一次 `MA` / `BOLL` / `VOL`，都会重放全部 K 线数据并**销毁重建 Pane 1**，导致用户手动拖拽调整的副图高度被重置为 `0.74/0.26`。
-  2. `eventBus.on("kline:update")`（`KLineChart.tsx:425-457`）只更新了 `candleSeries` 与 `volSeries`，**`MA`/`EMA200`/`BOLL`/`DC20`/`MACD` 在实时 Tick 与跨根收线时永不更新**，随行情推进指标曲线与最新 K 线逐渐脱节。
-  3. 仅依赖 `bars` 变更时重置 `legend` 与 `barsBySecRef`；但图例 OHLC 始终为单一灰色 `text-muted`，未按涨跌着色。
-- **具体修改方案**：拆分为 3 个独立 `useEffect`：① K 线与成交量主体数据；② 主图叠加指标序列；③ MACD 独立副图 Pane（仅在 `bars` 或 `indicators.macd` 变化时更新，保留用户 Pane 高度）。在实时 Tick 收线换棒时增量计算/刷新指标尾点。
-
-#### `[P1-09]` `useWatchlistStore` 静态引入 Mock 数据、吞没同步失败、默认分组名误导现货
-- **位置**：`frontend/src/stores/useWatchlistStore.ts:3, 10, 32-40, 56, 85, 169`
-- **实测现象与风险**：
-  1. 静态导入 `MOCK_WATCHLIST_GROUPS` 导致 `mockData.ts` 无法随代码分割剔除出生产主包，且真实后端模式下首屏加载完成前会先闪现 Mock 自选币种（若后续拉取失败则永远停留在假自选）。
-  2. `enqueueSync` 末尾 `.catch(() => undefined)`；虽然 `AppShell` 当前内部 catch 弹了 toast，但同步失败后 UI 状态与后端数据**无回滚或待同步标记**，用户刷新即丢失操作。
-  3. `DEFAULT_GROUP_NAME = "合约"` 硬编码，导致在全市场「现货」tab 收藏 `BTCUSDT (现货)` 时也提示 `已加入「合约」分组`，概念自相矛盾。
-- **具体修改方案**：将默认分组语义改为「默认自选」或支持现货默认分组；将初始空数组与 Mock 默认数据解耦（仅 `mockMode` 动态加载）；同步失败时保留错误状态并提供重试/回滚。
-
-#### `[P1-10]` `Ctrl/Cmd + K` 行为跨页割裂、`1–8` 快捷键未屏蔽修饰键、`CommandMenu` 先截断再搜索
-- **位置**：`frontend/src/components/layout/AppShell.tsx:177-194`、`frontend/src/components/layout/CommandMenu.tsx:66-70`
-- **实测现象与风险**：
-  1. 实测在 `/terminal` 按 `Ctrl+K` 打开 `SymbolPickerModal`，在 `/records` 按 `Ctrl+K` 却打开 `CommandMenu`——在最核心的交易页用户**无法通过快捷键唤起全局命令面板**。
-  2. `INTERVAL_KEYS`（`1`–`8`）监听器未排除 `e.ctrlKey || e.metaKey || e.altKey`，按 `Ctrl+1`（浏览器切标签页）或 `Alt+1` 时会副作用修改 K 线周期。
-  3. `CommandMenu.tsx:68` 对 `symbolsQuery.data` 先执行 `.slice(0, 80)` 再交给 `cmdk` 搜索，排名靠后的小市值币种永远无法在命令面板搜到。
-- **具体修改方案**：统一 `Ctrl/Cmd + K` 打开 `CommandMenu`（并在 `CommandMenu` 顶部保留选币入口，选币弹窗绑定独立快捷键如 `Ctrl/Cmd + P` 或 `/`）；快捷键判断增加 `if (e.ctrlKey || e.metaKey || e.altKey) return;`；`CommandMenu` 改为按输入关键字过滤后再 `.slice(0, 80)`。
-
-#### `[P1-11]` `/records` 搜索无防抖、提示词与后端不符、CSV 仅导当前页、币种筛选受限
-- **位置**：`frontend/src/pages/RecordsPage.tsx:162-171, 532-607, 779, 784`、`frontend/src/api/mock/mockData.ts:770`
-- **实测现象与风险**：
-  1. 关键词输入框 `onChange` 每次按键立刻修改 URL 并触发后端分页查询，缺乏防抖（Debounce）。
-  2. 占位符统一写 `搜索单号 / 原因`，但后端 `repository.py:648-653` 中 `fills` 搜索 `symbol/client_order_id/strategy`（**不搜原因**），`closed_pnl` 搜索 `symbol/close_reason/strategy`（**不搜单号**）；而 Mock 版 `mockData.ts:770` 用 `JSON.stringify(row).includes(q)`，输入 `"fee"` / `"maker"` 等字段名也会误命中。
-  3. 「导出 CSV」仅导出当前页（最多 500 条），当 `total > 500` 时未提示且未支持全量导出；且导出的 `side` 为裸英文枚举。
-  4. `dedupedSymbols` 仅读取当前自选池，若历史交易币种已被移出自选则无法筛选。
-  5. `fills` 方向筛选漏了 `BUY` / `SELL` / `PARTIAL_LONG` / `PARTIAL_SHORT`。
-- **具体修改方案**：搜索输入增加 250–300ms 防抖；按 tab 精准对齐占位符与 Mock 过滤字段；导出 CSV 时若 `total > items.length` 明确标注「当前页」或循环分页拉取；币种下拉合并自选池与 `/api/v1/market/symbols`（或支持自由输入）。
-
-#### `[P1-12]` 生产构建存在循环分包警告与两大超大 Chunk
-- **位置**：`frontend/vite.config.ts:27-37`、`frontend/src/App.tsx:6`、`frontend/src/components/charts/BacktestCharts.tsx:2`
-- **实测现象与风险**：`npx vite build` 报告 `Circular chunk: react-vendor -> table-vendor -> react-vendor`；`charts-echarts` 高达 **1,037.06 kB**（仅用了柱状、散点、热力 3 种图）；主入口 `index` 高达 **733.52 kB**（`TerminalPage` 未懒加载，且 `endpoints.ts` / `useWatchlistStore.ts` 静态引用 `mockData.ts` 及其 830 行数据生成器）。
-- **具体修改方案**：
-  1. `BacktestCharts.tsx` 改用 `echarts/core` 按需导入（`BarChart`、`ScatterChart`、`HeatmapChart` + 必要组件与 `CanvasRenderer`），体积预计可降至 ~350–450 kB；
-  2. `mockData.ts` / `mockWsEngine.ts` 改为仅在 `mockMode` 下 `await import(...)` 动态加载（将常量 `DEFAULT_WATCHLIST_GROUP_ID` 与 `INTERVAL_MS_MAP` 抽离到轻量模块）；
-  3. 调整 `manualChunks`（去掉 `react-vendor` / `table-vendor` 双向依赖或把 `react` 与 `@tanstack/*` 拆开避免循环引用），评估 `TerminalPage` 懒加载。
-
-#### `[P1-13]` `/settings` 保存模式后未同步全局状态、切换网关未清缓存、测试连接语义不明
-- **位置**：`frontend/src/pages/SettingsPage.tsx:432, 446-461, 463-485`
-- **实测现象与风险**：
-  1. 保存设置切换 `PAPER` → `TESTNET` / `LIVE` 后，仅更新了 `queryClient.setQueryData(["settings"], saved)`，**未同步更新 `useTradingStore.mode`**，侧栏环境徽章会继续停留在旧模式直到下一帧 WS 快照。
-  2. 「应用地址并重连」仅调 `wsClient.reconnectNow()`，未执行 `queryClient.invalidateQueries()`，REST 数据仍停留在旧网关缓存。
-  3. 表单修改 `proxy` / `apiKey` / `webhook` 后未点保存就点「测试连接」，后端实际测试的是**已落盘的旧配置**，界面无任何提示。
-- **具体修改方案**：保存成功后若 `saved.mode` 变更则同步触发 `fetchTradingSnapshot` 更新 `useTradingStore`；切换网关后 `invalidateQueries()`；在 `isDirty` 且涉及连接字段时，「测试连接」旁提示「测试使用已保存配置，请先保存」。
-
-#### `[P1-14]` StrictMode 下订阅计数翻倍与图表 `focusRange` 缺少边界/回放互斥保护
-- **位置**：`frontend/src/components/layout/AppShell.tsx:135-169`、`frontend/src/components/charts/KLineChart.tsx:180`、`frontend/src/components/charts/SyncedEquityChart.tsx:303`、`frontend/src/pages/BacktestPage.tsx:1613-1614`
-- **实测现象与风险**：
-  1. `AppShell` 启动 `useEffect` 调用 `wsClient.start()` 与 `wsClient.subscribe(["account", "logs", "backtest"])`，清理函数未执行对应 `unsubscribe` / `stop()`。在 React 19 `StrictMode` 开发双挂载下，这些频道引用计数变为 `2`，后续难以真正退订。
-  2. `KLineChart.focusRange` 与 `SyncedEquityChart.focusRange` 调用 `setVisibleRange` 未包 `try/catch` 且未按已加载 K 线首尾夹紧。
-  3. `BacktestPage` 点击成交明细行联动图表时未判断 `isReplayingRef.current`，若正在播放净值回放动画会与 `fitContent()` 互相抢占视角。
-- **具体修改方案**：在 `AppShell` cleanup 中正确配对 `wsClient.unsubscribe(...)`（并在卸载时停止重连/心跳定时器，或增加幂等保护）；`focusRange` 增加数据边界夹紧与 `try/catch`；回放中点击成交行时先中止回放再定位。
+> **整体可用性 / 安全总判定：暂不可直接发版 / 上实盘（NO-GO — Conditional on Wave 1 修复）**  
+> 原因：存在 **6 项 P0 级阻断与交易安全红线缺陷**（生产构建直接失败、Kill Switch 未阻断手动下单且缺全局警示、切币残留旧价/旧量错单风险、盲测解封/参数激活确认弹窗未锁定提交态且重置退化无二次确认、AI 流式对话切线程串写与重复 Key 运行时错误、全局抽屉无确认删对话）。修复 Wave 1 全部 P0 后方可进入测试网联调，修复 Wave 2 核心 P1 后方可考虑实盘放行。
 
 ---
 
-### P2（打磨与重构项）
+## 2. 分级问题清单
 
-#### `[P2-01]` 5 个核心文件职责严重膨胀（830–1,648 行）
-- **位置**：`BacktestPage.tsx` (1648 行)、`TerminalPage.tsx` (1598 行)、`SymbolPickerModal.tsx` (1335 行)、`SettingsPage.tsx` (1309 行)、`RecordsPage.tsx` (967 行)、`mockData.ts` (830 行)
-- **实测现象与风险**：单文件混杂 Zod schema、表单逻辑、表格列定义、子面板、弹窗与业务请求，局部修改影响面大、难以单测与复用。
-- **具体修改方案**：按功能拆分（如 `terminal/{TopBar,OrderEntryPane,StrategyControlPane,AccountLedgerPanel,PositionModals}.tsx`、`backtest/{ConfigSidebar,KpiBar,TradesColumns}.tsx`、`symbol-picker/{BrowseView,ManageGroupsView}.tsx`、`settings/{AccountSection,StrategyRiskSection,NotifySection}.tsx`）。
+### P0 — 阻断构建、交易安全红线与严重状态机缺陷
 
-#### `[P2-02]` 两代暗色色板并存与 70+ 处硬编码 Hex 色值
-- **位置**：`App.tsx:78-80`、`BacktestCharts.tsx`、`KLineChart.tsx`、`SyncedEquityChart.tsx`、`VirtualDataTable.tsx:97`、`dialog.tsx:19`、`popover.tsx:21,141`、`select.tsx:46`、`segmented-control.tsx:43,52`、`slider.tsx:37`、`switch.tsx:11` 及多处 `text-[#7fa4ff]` / `text-[#6694ff]` / `text-[#ff7b8e]`
-- **实测现象与风险**：`index.css` 定义了 `--bg-elevated: #1a202a`、`--border-base: #2a3340`、`--border-strong: #3a4658`，但弹窗/图表/Toast 仍硬编码旧色板 `#1C222B`、`#242B35`、`#2F3948`、`#0D1116`、`#1D2430`，蓝色辅助字号同时存在 `#7fa4ff` 与 `#6694ff`。
-- **具体修改方案**：在 `index.css` 与 `tailwind.config.ts` 补齐 `--color-accent-soft` 等语义变量，替换所有 UI 组件硬编码 hex；图表组件统一从 CSS 变量读取（封装 `getChartTheme()`）。
+#### `[P0-01]` `npm run typecheck` 与 `npm run build` 编译阻断失败（未使用的导入 `TS6133`）
+- **精准定位**：[BacktestParamsSections.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestParamsSections.tsx#L7)
+- **实测证据 / 复现路径**：执行 `npm --prefix frontend run typecheck` 与 `npm --prefix frontend run build` 均以退出码 `2` 终止，报错：`src/components/backtest/BacktestParamsSections.tsx(7,3): error TS6133: 'DEFAULT_S2_PARAMS' is declared but its value is never read.`（`tsconfig.app.json` 开启了 `noUnusedLocals: true`）。
+- **风险与影响**：CI 与本地构建门禁完全阻断，无法产出生产部署包。
+- **可直接落地的修复方案**：删除 [BacktestParamsSections.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestParamsSections.tsx#L7) 中多余的 `DEFAULT_S2_PARAMS` 导入（文件内实际使用的是 `mergeS2Params`），随后重新验证 `npm --prefix frontend run build` 退出码为 `0`。
 
-#### `[P2-03]` 工程规范与冗余依赖/静态资源
-- **位置**：`frontend/package.json:21`、`frontend/src/main.tsx:3-4`、`KLineChart.tsx` / `SyncedEquityChart.tsx`（5 处 `eslint-disable`）
-- **实测现象与风险**：`@radix-ui/react-tooltip` 已安装但未使用；`@fontsource-variable/inter` 与 `jetbrains-mono` 全量导入，构建产物携带 5 个中文终端无用语言子集（合计 ~74 kB）；缺少 ESLint 配置导致 `eslint-disable` 注释沦为死注释。
-- **具体修改方案**：移除未使用的 `@radix-ui/react-tooltip`；改用按字符集导入的 `@fontsource-variable/.../wght.css`（仅保留 `latin` / `latin-ext`）；补齐轻量 ESLint 或清理失效注释。
+#### `[P0-02]` Kill Switch 激活熔断后缺失全局高危横幅，且盘面「手动下单」与策略启动按钮未锁定
+- **精准定位**：
+  - [AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx#L105)、[AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx#L390-L469)
+  - [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L860-L945)、[TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1194-L1220)、[TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1443)
+- **实测证据 / 复现路径**：
+  1. [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1443) 仅定义 `const isLocked = isUpstreamDegraded(wsStatus, health, mockMode)`，**完全未纳入 `killSwitchState.systemHalted` 与 `dailyBreakerActive`**。
+  2. 实机在 `/terminal` 点击左下角红色熔断盾牌 → `立即全平并停机` 后：顶部**未出现任何全局高危熔断横幅**（仅左侧 52px 侧栏的 9px 环境徽章多了一圈 `ring-1 ring-down`）；切换右侧 Tab 至「手动下单」时，主按钮 `开多 ETHUSDT` 仍为可用态（`disabled === false`），且「自动策略」下的策略开关与「手动扫一轮」在 `systemHalted === true` 时同样未禁用。
+- **风险与影响**：触发紧急熔断停机或单日亏损熔断后，交易员切换页面或停留在「手动下单」标签页时看不到醒目熔断状态，甚至可能误点开新仓或在 Mock/测试网绕过前端熔断锁单。
+- **可直接落地的修复方案**：
+  1. 在 [AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx#L390) 顶栏横幅区最高优先级新增红色高危横幅：当 `killSwitchState.systemHalted || killSwitchState.dailyBreakerActive` 时全局常驻展示熔断原因，并提供跳转盘面或确认后「解除熔断」入口；
+  2. 在 [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1443) 区分 `isConnectionLocked` 与 `isHalted = killSwitchState.systemHalted || killSwitchState.dailyBreakerActive`，将 `isOrderLocked = isConnectionLocked || isHalted` 传入 `OrderEntryPane` 与 `StrategyControlPane`，熔断时按钮锁定并明确显示「系统已熔断，禁止开仓」。
 
-#### `[P2-04]` 可访问性与交互细节问题
-- **位置**：`frontend/src/components/ui/date-picker.tsx:152,257`、`frontend/src/components/backtest/BacktestHistoryDrawer.tsx:241-249`、`frontend/src/components/market/SymbolPickerModal.tsx:996-1007,1244-1261`
-- **实测现象与风险**：
-  1. `DatePicker` 与 `DateRangePicker` 在 `<button>` 触发器内部嵌套了 `<span role="button">`，属于非法嵌套交互元素（键盘/屏幕阅读器异常）。
-  2. `BacktestHistoryDrawer` 的「回填参数」按钮使用 `hidden group-hover:inline-flex`，触屏与纯键盘用户无法触发（缺少 `group-focus-within:inline-flex`）。
-  3. `SymbolPickerModal` 的 HTML5 拖拽排序缺少 `onDragEnd` 清理；若拖到容器外取消，`dragGroupIdxRef` / `dragSymbolIdxRef` 会残留旧索引。
-- **具体修改方案**：将清空按钮与触发按钮改为同级兄弟元素；给「回填参数」增加 `group-focus-within:inline-flex`；在拖拽节点补充 `onDragEnd` 重置 ref。
+#### `[P0-03]` 盘面切换交易对时未清空手动下单表单，且胖手指二次确认弹窗存在标的竞态错单风险
+- **精准定位**：[TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L986-L1080)、[TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1131)、[TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1324-L1366)
+- **实测证据 / 复现路径**：
+  1. `OrderEntryPane` 无任何监听 `[activeSymbol, activeMarket]` 重置表单的 `useEffect`。若用户在 `DOGEUSDT`（约 0.36 USDT）填写数量 `1000` 或在 `BTCUSDT`（约 94,000 USDT）填写限价 `93000` / 止盈 `98000` / 止损 `91000`，再通过选币弹窗或 `Ctrl+K` 切换至 `ETHUSDT` / `BTCUSDT`，**旧币种的价格、数量、止盈止损全部原样残留在输入框中**。
+  2. `pendingFatFinger` state 仅保存 `{ values, notionalText }`，**未快照 `symbol` 与 `market`**，提交时 [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1051-L1060) 直接读取最新的 `activeSymbol` / `activeMarket` props；若弹窗打开期间通过快捷键切换标的，将向错误标的发单。
+  3. 同样地，持仓修改止盈止损弹窗 [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1486-L1520) 校验方向时使用的是打开弹窗瞬间快照的 `editingPos.markPrice`，而非实时最新标记价。
+- **风险与影响**：典型高频量化终端“串币/错价/错量”胖手指事故源（例如 `DOGE` 数量 `1000` 切到 `BTC` 直接提交千万级委托或用 `BTC` 价挂 `ETH` 限价单即刻穿价成交）。
+- **可直接落地的修复方案**：
+  1. 在 `OrderEntryPane` 中新增 `useEffect(() => { form.reset({ side: form.getValues("side"), type: form.getValues("type"), price: "", quantity: "", tpPrice: "", slPrice: "" }); setSizePct(0); setPendingFatFinger(null); }, [activeSymbol, activeMarket])`；
+  2. `pendingFatFinger` 增加 `symbol` / `market` 快照字段，并在 `executeOrder` 中强制使用快照内的 `symbol`/`market`（或在标的变更时自动关闭弹窗）；
+  3. `handleSaveProtection` 实时从 `useTradingStore` / `useMarketStore` 读取该持仓当前 `markPrice` 进行方向校验。
 
-#### `[P2-05]` 其余视觉、边界与代码坏味道清单
-- **`1920×1080` 大屏 `/settings` 留白过大**（截图 `final_step_63.png`）：内容左对齐且 `max-w-5xl` 受限，右侧出现近半屏空洞，可增加双栏诊断/当前生效摘要侧栏或合理居中/扩宽。
-- **`/backtest` `1440×900` 视图折叠与 Toast 遮挡**（截图 `step_31`）：底部 3 张 ECharts 诊断图初始位于 900px 视口以下需滚动才完整可见；右下角 Sonner Toast 弹出时会遮盖成交明细 `净盈亏` 与 `原因` 列（可调整 Toast 位置至 `top-right` 或减小默认高度分配）。
-- **`BacktestPage` 摘要截断 & 缺失 `market` prop**：左侧折叠摘要 `500 U · 允许做空 · 费率 0.05% · 滑点 ...` 发生省略（`step_31`）；`<KLineChart>`（`BacktestPage.tsx:1524`）未传 `market={resultMarket}`；`tradeRowKey`（`BacktestPage.tsx:209`）未包含索引，同时间戳同价分批成交可能触发 React key 冲突；回测页自动回退逻辑在真实后端自选水合前会用 Mock 自选初始化并可能闪现提示 Toast。
-- **`VirtualDataTable` 细节**（`VirtualDataTable.tsx:97, 104`）：`header.getSize() !== 150` 使用 TanStack 默认魔法值；筛选/翻页时未将 `scrollTop` 归零。
-- **`NumberInput` 粘贴兼容**（`number-input.tsx:103`）：粘贴带千分位逗号的数字（如 `1,234.56`）会被正则静默拒绝，建议在 `onPaste` 中先去除逗号与空格。
-- **硬编码 URL 与未接通 Mock 逻辑**：`endpoints.ts:390` 与 `mockData.ts:824-827` 写死 `127.0.0.1` 代理/Redis；`endpoints.ts:331` `fetchBacktestDetail` Mock 实现仅凭 `runId.includes("2")` 决定币种；`endpoints.ts:370` `updateSettings` Mock 不持久化内存状态导致刷新即还原；`AppShell.tsx:155` 与 `RecordsPage.tsx:194` 的 15s 轮询在页面隐藏（`document.hidden`）和 Mock 模式下仍持续触发。
+#### `[P0-04]` 盲测锁箱一次性解封与参数包激活确认弹窗在提交前即关闭（锁失效）；重置实盘退化监控无二次确认
+- **精准定位**：
+  - [DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx#L386-L391)（`HoldoutVaultSection`）
+  - [DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx#L752-L760)（`StrategyProfilesSection`）
+  - [DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx#L465-L476)（`DriftMonitorSection`）
+  - [OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L583-L633)
+- **实测证据 / 复现路径**：
+  1. `HoldoutVaultSection` 的 `ConfirmActionDialog` `onConfirm` 写为 `setConfirmUnsealOpen(false); onUnseal();`；`StrategyProfilesSection` 写为 `setPendingProfile(null); onActivateProfile(pid);`。两者均在异步请求发起前**立刻关闭确认弹窗**，导致传入的 `loading={unsealing}` / `loading={activatingId === ...}` 与 `preventClose={loading}` 形同虚设（而 `unsealOptimizerHoldout` 超时高达 `120s`）。
+  2. `DriftMonitorSection` 的「复盘后重置为正常」按钮直接 `onClick={onResetDrift}`，**完全未经过 `ConfirmActionDialog` 二次确认**！后端 [drift_monitor.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/drift_monitor.py#L85-L98) 会将 L2（降仓 0.5x）或 L3（因实盘显著负期望而自动停策略）直接重置为 `NORMAL`（恢复 1.0x 满仓风险）。
+- **风险与影响**：① 解封（全局永久消耗 1 次）与激活实盘参数包在途状态丢失反馈、可能误操作其他入口；② 误点「复盘后重置为正常」会在未复盘时直接解除 L2/L3 自动退化风控保护，触及人机共决安全红线。
+- **可直接落地的修复方案**：
+  1. 将 `onUnseal` / `onActivateProfile` / `onResetDrift` 签名改为返回 `Promise<void>`，在确认弹窗 `onConfirm` 中 `await onUnseal()` 成功后再关闭弹窗（失败则保留弹窗以便重试，提交期间由 `loading` + `preventClose` 锁死）；
+  2. 为 `DriftMonitorSection` 的「复盘后重置为正常」接入 `ConfirmActionDialog`（`tone="danger"`，摘要展示当前退化等级、风险倍率与触发原因列表，明确警示将恢复 1.0x 满仓风险）。
+
+#### `[P0-05]` 流式对话状态机切线程跨会话串写、并发覆盖与 Mock 可变引用引发 React Duplicate Key 报错
+- **精准定位**：
+  - [AgentWorkspace.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentWorkspace.tsx#L136-L175)、[AgentWorkspace.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentWorkspace.tsx#L309-L420)
+  - [endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L780-L785)、[endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L912-L915)、[endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L991)
+- **实测证据 / 复现路径**：
+  1. **实机复现 Console Error**：在 `/optimizer` 连续发 2 条消息，第 2 条触发 `Encountered two children with the same key ... 3`。根因：[endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L782) `fetchAgentMessages` 直接返回 `mockAgentMessages.get(threadId)` 内部可变数组引用，`AgentWorkspace.tsx:169` 将其直接存入 React state；发第 2 条消息时 `endpoints.ts:913` 执行 `list.push(userMsg)` 原地修改了 React state，随后 `meta` 回调又把 `tempUser` 替换为同一个 `userMsg`，导致 `messages` 出现重复 `id: 3`（同理 `done` 时出现重复助手消息）。
+  2. **跨线程串写与流锁破坏（Real 与 Mock 均存在）**：当用户在线程 A 流式生成中途切换到线程 B（或新建/删除线程）时，`useEffect`（[AgentWorkspace.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentWorkspace.tsx#L138-L162)）调用 `abortRef.current?.abort(); abortRef.current = null;` 并加载线程 B 消息；但异步 `catch (err)`（L391-L418）**未校验当前会话与流代际（generation/controller 归属）**，紧接着把线程 A 已生成的部分文本及 `OptimizerProposalCard` **直接 `setMessages(prev => [...prev, ...])` 写入线程 B**，并弹出误导性 `已停止生成` Toast！更严重的是，若用户在线程 B 已发起新流，旧流的 `finally`（L418-L419）会执行 `abortRef.current = null; setStreaming(false);`，**直接破坏线程 B 的停止按钮与流式状态机**。
+  3. **非 Abort 错误残留脏消息**：`sendMessage` 遇到网络错误或 400 校验错时（L411-L414），未移除乐观插入的 `tempUser` 也未回填用户输入（导致输入内容永久丢失且页面残留伪发送成功气泡）。
+- **风险与影响**：实机直接产生 React 重复 Key 崩溃隐患；真实流式对话中切换/删除线程会把错误会话的 AI 优化提案卡片串写到当前线程（携带错误 `threadId`），或造成流状态机永久失控。
+- **可直接落地的修复方案**：
+  1. 在 `AgentWorkspace` 引入单调递增 `streamRunIdRef`（或在 `catch`/`finally`/`onEvent` 全链路校验 `if (abortRef.current !== controller) return;`），切线程/删除/卸载时先递增代际再 `abort()`，旧流的任何回调、`catch`、`finally` 一律静默忽略；
+  2. 仅当用户显式点击「停止」按钮（`manualStopRef.current = true`）触发 `AbortError` 且仍处于当前流代际时，才保留截断消息并提示「已停止生成」；非中止异常时移除 `tempUser` 并恢复输入框文本；
+  3. [endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L782) 改为返回浅拷贝 `[...(mockAgentMessages.get(threadId) ?? [])]`，且 `AgentWorkspace` 合并 `done` 消息时按 `id` 去重。
+
+#### `[P0-06]` 全局 `AgentChatDrawer`（`Ctrl+J`）删除对话无二次确认、中文 IME 误发且丢弃提案卡片与线程隔离
+- **精准定位**：[AgentChatDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentChatDrawer.tsx#L120-L173)、[AgentChatDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentChatDrawer.tsx#L276-L336)、[AgentChatDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentChatDrawer.tsx#L369)
+- **实测证据 / 复现路径**：
+  1. **删除无二次确认**：L169 `handleDeleteThread` 点击垃圾桶图标即直接 `await deleteAgentThread(activeThreadId)`，无 `ConfirmActionDialog` 保护。
+  2. **中文 IME 误发**：L369 仅判断 `e.key === "Enter" && !e.shiftKey`，未排除 `e.nativeEvent.isComposing || e.keyCode === 229`，拼音选词回车直接发残句。
+  3. **吞掉提案卡片与 `system_card`**：非 `/optimizer` 页面打开全局抽屉后，虽然复用同一后端线程与 `/api/v1/agent/chat`（后端 [chat_agent.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/chat_agent.py#L645-L648) 会返回 `metadata.proposals` 与 `metadata.reasoning`），但抽屉渲染层**完全忽略了 `proposals`、`reasoning` 与 `role === "system_card"`**（把系统卡片当普通助手气泡渲染）。
+  4. **切线程串写**：发送等待期间（最长 120s，无取消按钮）切换下拉线程，旧响应返回后 L139 强行 `setActiveThreadId(reply.threadId)` 并把旧消息写回当前列表。
+- **风险与影响**：一键误删全部审计历史对话；跨页查看同一线程时丢失关键优化提案与会话卡片；中文输入体验严重受损。
+- **可直接落地的修复方案**：接入 `ConfirmActionDialog` 保护删除；补齐 IME 保护与 `Esc` 关闭；复用 `OptimizerProposalCard` / `SessionSummaryCard` 渲染逻辑（或统一复用到同一轻量对话组件），为请求补充请求代际守卫与取消支持。
 
 ---
 
-## 三、主动优化建议（高投入产出比体验升级）
+### P1 — 高危交互、契约对齐、性能与安全隐患
 
-站在高频量化交易用户视角，推荐以下 5 项超越「修 Bug」的升级：
+#### `[P1-01]` 优化工作台右侧平级工作栏在 `360px` 宽度下顶栏溢出，关闭 `X` 按钮被挤出屏幕外且宽度单向锁死
+- **精准定位**：
+  - [AntiOverfitReportDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/AntiOverfitReportDrawer.tsx#L136-L188)
+  - [OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L206-L247)
+- **实测证据 / 复现路径**：
+  1. 实机在 `1280×720` / `1440×900` / `1920×1080` 验证：当右侧栏收缩至下限 `360px` 时，[AntiOverfitReportDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/AntiOverfitReportDrawer.tsx#L176) 中 `<span className="hidden sm:inline">问 AI 审计</span>` 误用**视口媒体查询 `sm:inline`** 而非 `@container inspector` 查询；在桌面视口下该文字始终显示，导致顶栏子项总宽约 `394px > 360px`，**将关闭按钮 `X` 挤出视口右侧边缘（实测 `1280px` 视口下 `X` 位于 `x=1270..1298`、`1920px` 视口下位于 `x=1909..1937`）**，用户无法点击关闭。
+  2. 同时 [OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L206-L227) `clampPanelsToContainer` 在窗口缩窄时直接覆写 `rightWidth` 状态到 `360`，但未区分“用户偏好宽度 (`preferredRightWidth`)”与“有效渲染宽度”，导致窗口重新放大到 `1920×1080` 后右侧栏永久锁死在 `360px`（且粘性 6 Tab 在 `360px` 宽度下截断后两个 Tab 且无横向滚动渐隐提示）。
+- **风险与影响**：直接违反 [docs/优化方案.md](file:///e:/Workspace/Github/Auto-Trading-Bot/docs/优化方案.md#L12)“360px~860px 全宽段容器自适应无裁切”验收要求，窄屏或拖拽至最小宽度时右侧栏丧失关闭入口。
+- **可直接落地的修复方案**：
+  1. 在 [index.css](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/index.css#L250) 中添加 `@container inspector (max-width: 440px) { .inspector-ai-label { display: none; } }`，将 `AntiOverfitReportDrawer.tsx:176` 的 `hidden sm:inline` 替换为 `inspector-ai-label`，并精简分段按钮在窄容器下的水平 padding（确保 `360px` 宽时总宽 `<= 330px`，`X` 按钮始终稳居框内）；
+  2. 将 `OptimizerPage` 的 `leftWidth`/`rightWidth` 改为保存**用户偏好宽**，渲染时由 `useMemo` 根据最新 `containerWidth` 动态派生 `effectiveLeftWidth` / `effectiveRightWidth`，窗口放宽时自动平滑恢复默认/偏好宽度。
 
-1. **统一键盘流（TradingView / Hyperliquid 级操作效率）**：保留 `Ctrl/Cmd + K` 统一唤起全局命令面板（集切页、切币、调杠杆、暂停策略、熔断于一体），新增 `Alt+S` / `/` 专注切币、`B` / `S` 切多空面板、`Shift+Esc` 一键撤当前币种挂单，并在命令面板底部或帮助浮层提供快捷键速查表。
-2. **盘面与账本双向联动 + 持仓行内微交互**：在 `/terminal` 点击持仓或委托行，自动切换至对应交易对并在 K 线图上高亮对应均价/止损/止盈线；支持在 K 线图上「按住拖拽」SL/TP 虚线直接修改保护价（确认后提交），大幅降低紧急风控操作路径。
-3. **回测多结果横向对比（A/B 基准模式）**：在 `BacktestHistoryDrawer` 增加「固定为基准」勾选项，在 `SyncedEquityChart` 上叠加另一条半透明历史净值曲线，并展示收益率 / 回撤 / 夏普差值，避免量化调参时靠记忆来回切换。
-4. **图表状态与用户工作区持久化**：将盘面指标开关（`MA`/`EMA200`/`BOLL`/`DC20`/`VOL`/`MACD`）、MACD 副图拉伸比例、右侧栏当前 Tab、回测底栏高度与时区偏好（`UTC` / `UTC+8` 切换器）统一持久化至 `localStorage`（按 schema 版本号管理），刷新不丢工作台。
-5. **非侵入式实时风控 HUD 与连接质量面板**：将侧栏左下角仅悬停可见的 WS 状态点升级为点击展开的诊断 Popover（展示前端 WS RTT、币安 API RTT、时钟偏移、引擎最后心跳时间、重连计数、Spot/Futures/Private 三流状态），断线或严重告警发生时无需跳去 `/settings` 即可秒级定位根因。
+#### `[P1-02]` 前后端 S2 回测周期天数上限（28 天 vs 180 天）与历史归档同步接口契约错配
+- **精准定位**：
+  - 后端：[rest_routes.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L362)、[rest_routes.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L811-L828)、[schemas.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/config/schemas.py#L394)
+  - 前端：[BacktestParamsSections.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestParamsSections.tsx#L41-L45)、[BacktestPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/BacktestPage.tsx#L689-L696)、[BacktestPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/BacktestPage.tsx#L1005-L1010)、[strategyMeta.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/strategyMeta.ts#L6)
+- **实测证据 / 复现路径**：后端 `BacktestRunRequest.days` 允许 `2–180` 天、`/backtest/strategies` 元数据声明 options 为 `[3, 7, 14, 28, 60, 90, 180]` 并新增了 `POST /api/v1/market/sync-s2-archive` 用于同步长达 180 天的 Binance Vision OI/买卖比归档数据。但前端 Zod schema 硬编码 `.max(28, "回测天数须在 2–28 之间")`，下拉框仅有 `3/7/14/28/custom`，且 `endpoints.ts` 完全未接入 `/api/v1/market/sync-s2-archive`。
+- **风险与影响**：前端既无法利用后端已实现的 60/90/180 天 S2 长周期回测与归档同步，在「历史回测抽屉」点击「回填参数」载入 `days > 28` 的真实后端历史记录时，还会直接触发表单 Zod 校验失败无法运行。
+- **可直接落地的修复方案**：将 `BacktestParamsSections.tsx:45` `days` 上限放宽至 `180`，在 `strategyMeta.ts` 与 `BacktestPage.tsx` 补齐 `60 / 90 / 180` 选项，并在 [endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts) 接入 `syncS2Archive(symbol, days)`（在 S2 选择 `>28` 天或自定义早于 30 天时提供一键同步历史归档按钮）。
+
+#### `[P1-03]` 同屏/跨页仍残留三处 UTC 与 UTC+8 本地时区混用
+- **精准定位**：
+  1. 回测页头栏 vs 图表/表格：[BacktestPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/BacktestPage.tsx#L1228) vs 后端 [backtest.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/core/backtest.py#L31) & [backtest_worker.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/backtest_worker.py#L249)
+  2. 优化器 WFA 净值曲线 vs 亏损单/盲测窗：[OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L126-L133) vs [AntiOverfitReportDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/AntiOverfitReportDrawer.tsx#L641) & [DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx#L254)
+  3. 账本页「今日」筛选 vs「今日已实现盈亏」KPI：[RecordsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/RecordsPage.tsx#L65-L68) vs [RecordsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/RecordsPage.tsx#L735) & 后端 [repository.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py#L1170)
+- **实测证据 / 复现路径**：
+  - 真实后端下，回测顶栏直接渲染后端 UTC 字符串 `metrics.startTime ~ metrics.endTime`，而紧邻的 K 线、净值图与成交明细已改为浏览器本地 UTC+8（同屏相差 8 小时；Mock 模式 [mockData.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/mock/mockData.ts#L554) 用本地时间掩盖了该问题）。
+  - 优化器 [OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L126) 直接截断 `c.time.slice(5, 16)`（后端 [portfolio_sim.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/portfolio_sim.py#L32) 与 Mock 均产出 UTC 字符串），与同面板下方 `formatFullTime`（UTC+8）差 8 小时。
+  - `/records` 上方 KPI 写明 `UTC 当日已平仓`，下方「今日」快捷按钮却按本地 00:00（UTC+8）截断，每日 00:00–08:00 北京时间对账必然出现 8 小时偏差。
+- **风险与影响**：复盘定位 K 线时间、核算当日盈亏与审计盲测截断点时容易出现 8 小时错位。
+- **可直接落地的修复方案**：① `BacktestPage` 优先用 `result.klines[0].ts` / 尾棒 `ts` 经 `formatTime`/`formatFullTime` 格式化显示区间；② `OptimizerCharts` 的 X 轴改用 `formatTime(c.ts)` 而非字符串切片 `c.time.slice(5, 16)`；③ `/records` 明确统一口径（要么后端 `todayPnl` 支持传 `tzOffsetMin` 按本地日切，要么前端「今日」筛选标注并与 `todayPnl` 保持同一日切基准）。
+
+#### `[P1-04]` 盘面「当前持仓」粘性 `操作` 列在 `1440×900` 与 `1280×720` 下默认覆盖关键风控数值列
+- **精准定位**：[TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L573)、[TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L648-L659)
+- **实测证据 / 复现路径**：实机测量显示 `当前持仓` 9 列总宽约 `1,069px`，而盘面左侧分栏在 `1440×900` 默认宽约 `999px`、在 `1280×720` 约 `884px`。因为 `操作` 列宽达 `234px` 且设置 `sticky right-0 bg-panel`：
+  - `1440×900` 下 `操作` 列直接覆盖 `止损 / 止盈` 列约 `72px`（SL/TP 保护价被截断仅剩半截）；
+  - `1280×720` 下完全盖住 `止损 / 止盈` 且压住 `未实现盈亏 (ROE)` 约 `26.6px`。
+- **风险与影响**：交易员在最常用的 1440p/1280p 屏幕一眼看不到持仓止损/止盈价与完整浮盈，存在漏盯保护价的实盘操作风险。
+- **可直接落地的修复方案**：收紧持仓表格列内边距（`px-2` 替代 `px-3`）、合并「开仓均价 / 标记价」或将 `操作` 列 3 个文字按钮改为紧凑形态（如 `SL/TP` 图标按钮 + `反手` + `平仓`，将操作列宽从 `234px` 压降至 `~145px`），使 9 列总宽在 `960px` 内完整免遮挡展示。
+
+#### `[P1-05]` `KLineChart` 实时 Tick 每帧全量 $O(N \cdot P)$ 重算全部指标、数组无限增长且切指标丢弃实时 K 线；回测同币切换不重置视角
+- **精准定位**：
+  - [KLineChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/KLineChart.tsx#L375-L378)（`fitKey` 判断）
+  - [KLineChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/KLineChart.tsx#L395-L495)（指标 `useEffect` 依赖旧 `bars` prop）
+  - [KLineChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/KLineChart.tsx#L595-L662)（实时 `kline:update` 回调）
+- **实测证据 / 复现路径**：
+  1. `kline:update` 高频回调中，每来一次 Tick 就对整个 `workingBars` 调用全量 `calcSMA`×3、`calcEMA`、`calcBollingerBands`（嵌套双循环 $O(N \cdot 20)$）、`calcDonchian`（$O(N \cdot 20)$）与 `calcMACD` 并仅取最后 1 个元素；且 `workingBars.push(evt.bar)` 没有任何长度上限，长时间开盘（如 1m 周期运行 24h）内存与 CPU 随棒数线性恶化。
+  2. 主图叠加指标与 MACD 的 `useEffect` 依赖的是 REST 传入的静态 `[bars, ...]`，而非 `barsRef.current`。实时盘面运行一段时间后，用户勾选/取消任意指标，**所有指标曲线会瞬间回退截断到初始 REST 长度，丢失全部新收线 K 线**。
+  3. `lastFitTargetRef` 仅按 `${market}:${symbol}:${interval}` 判断是否调用 `fitContent()`。在 `/backtest` 同一币种同一周期（如 `ETHUSDT 1h`）重新运行不同时间区间或加载另一条历史记录时，`fitKey` 不变，**K 线图不会重置视角**，可能停留在旧时间区间导致画面错位或空白。
+- **风险与影响**：长时运行卡顿、指标与最新 K 线脱节、回测历史切换视角错乱。
+- **可直接落地的修复方案**：
+  1. 为 `workingBars` 设置滑动上限（如 `MAX_LIVE_BARS = 1000`）；对 `SMA`/`BOLL`/`DC20` 尾点计算改为仅取最后 `period` 根的 $O(P)$ 增量计算，对 `EMA`/`MACD` 缓存倒数第 2 根状态实现 $O(1)$ 增量更新；
+  2. 指标开关切换时读取 `barsRef.current`（并仅在新 `bars` prop 引用变化时重置 `barsRef.current`）；
+  3. 为 `KLineChart` 新增可选 `fitTriggerKey?: string`（在 `BacktestPage` 传入 `result.runId`），变化时必定执行 `fitContent()`。
+
+#### `[P1-06]` SSE 流式对话非 2xx 错误暴露裸 JSON、损坏帧与中途断流静默丢内容；`OptimizerProposalCard` 提交态刷新丢失
+- **精准定位**：
+  - [endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L1014-L1038)
+  - [AgentWorkspace.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentWorkspace.tsx#L380-L418)
+  - [OptimizerProposalCard.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/OptimizerProposalCard.tsx#L21-L23)、[useOptimizerStore.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/stores/useOptimizerStore.ts#L25)
+- **实测证据 / 复现路径**：
+  1. `streamAgentChatMessage` 在 `!resp.ok` 时直接 `throw new Error(errText.slice(0, 200))`，未像 `http.ts` 一样解析 FastAPI 返回的 `{ code, message }`，导致如超 4000 字符报错时 Toast 直接弹出原始 JSON 字符串 `{"code":"MESSAGE_TOO_LONG","message":...}`。
+  2. 若网络代理中途正常断开连接或 `done` 帧 JSON 损坏被 L1036 `catch {}` 吞掉，`streamAgentChatMessage` 正常 resolve 却未触发 `done` 回调：`AgentWorkspace` 退出 `try` 后 `finally` 设 `streaming = false`，**既未清空 `streamContent`/`streamProposals` 也未将其落入 `messages` 列表**，已流式输出的全部内容在界面瞬间消失！
+  3. `submittedProposals` 仅存于非持久化 Zustand 内存，刷新页面后历史消息中已启动过的提案卡片重新变回「待人工确认」并开放「确认并启动优化」按钮，易触发重复启动。
+- **风险与影响**：断流时丢弃 AI 审计结论与提案卡；刷新后可能重复提交相同优化实验（触发后端盲测区间防重叠报错或浪费算力）。
+- **可直接落地的修复方案**：
+  1. SSE `!resp.ok` 复用 `http.ts` 的错误体解析逻辑提取 `message`；`streamAgentChatMessage` 返回是否收到 `done` 帧（或在 `AgentWorkspace` 维护 `receivedDone` 标记），若流正常结束却未收到 `done` 且有累计内容，保留截断消息并主动 `invalidateQueries(["agent-messages", resolvedTid])` 与后端对账；
+  2. 在 `AgentWorkspace` / `OptimizerProposalCard` 中将 `submittedProposals` 持久化至 `localStorage`（或依据当前线程后续 `system_card` 消息的 `session_launched` 自动识别已提交状态），并为 `handleLaunch` 增加同步 `ref` 锁防同帧连点。
+
+#### `[P1-07]` 优化工作台隐藏侧栏缺少 `inert` 导致键盘 Tab 焦点穿透不可见 DOM，且 `< 992px` 视口右侧栏裁切
+- **精准定位**：[OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L661-L671)、[OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L860)、[OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L1083-L1094)
+- **实测证据 / 复现路径**：
+  1. 左右侧栏收起时通过 `width: 0; opacity: 0; pointer-events-none` 保持 DOM 常驻，但未加 `inert` 属性与 `aria-hidden="true"`，按 `Tab` 键仍可聚焦到不可见的搜索框、删除按钮、6 个 Tab 及参数包激活按钮，按 `Enter` 会盲触发隐藏按钮！
+  2. 当三栏同时展开且浏览器窗口宽度 `< 992px`（`52 + 200 + 380 + 360 = 992px`）时，`clampPanelsToContainer` 受下限限制停止收缩，外层 `overflow-hidden` 直接裁切掉右侧工作栏右半边（包含关闭按钮）。
+- **风险与影响**：键盘可访问性破损且存在盲触发风险；半屏分屏窗口下右侧栏被截断不可操作。
+- **可直接落地的修复方案**：在收起态的外层容器同步设置 `aria-hidden={!open}` 与原生 `inert={!open}`（React 19 原生支持 boolean `inert`）；在 `< 1040px` 视口展开右侧栏时自动收起左侧对话栏（互斥优先），确保三栏总宽永不超容器。
+
+#### `[P1-08]` 图表轴标签压盖、优化轮次 0/1 索引混用与退化阈值文案与后端判定存在漂移
+- **精准定位**：
+  - [OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L118-L154)、[OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L211)
+  - [SyncedEquityChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/SyncedEquityChart.tsx#L305-L315)
+  - [AiAuditTimeline.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/AiAuditTimeline.tsx#L66)
+  - [DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx#L416-L443)、[DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx#L533-L585) vs 后端 [drift_monitor.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/drift_monitor.py#L254-L270)
+- **实测证据 / 复现路径**：
+  1. **实机验证压盖**：`WfaEvolutionCharts` 上网格 `top: 28, height: "54%"` 结束于 `185px`，下网格 `top: "70%"` 始于 `203px`，`yAxis[1].name = "回撤%"` 直接叠压在上图底部刻度 `500` 上；`SyncedEquityChart` 回撤 Pane 仅高 `58px`，`lastValueVisible: true` 红色标签压住 Y 轴刻度。
+  2. **轮次编号同屏矛盾**：顶栏与 `SessionSummaryCard` 均按 1-based 显示 `R1/3`、`R2/3`、`R3/3`，而 `OptimizerCharts.tsx:211` 显示 `R0 / R1 / R2`，`AiAuditTimeline.tsx:66` 显示 `Round 0 · Attempt 1`。
+  3. **退化阈值文案与后端逻辑不一致**：后端 `drift_monitor.py:255-266` 实际判定为：滑点 L1 `> 1.8x`、连亏 L1 `>= ceil(1.1×MCL)` / L2 `>= ceil(1.4×MCL)`、PF L1 `< 0.85` / L2 `< 0.70`、Page-Hinkley 仅 L2 `>= 4.5`（无 L1 线）；而前端卡片写为 `警示 1.5x / 越界 2.0x`、`警示 80% / 越界 100%`、`L1 ≥ 3.0 / L2 ≥ 4.5`，可能误导用户对告警触发时机的理解。
+- **风险与影响**：图例刻度遮挡影响读数；轮次编号混乱导致对照审计轨迹错位；退化红线文案与实盘自动降仓阈值不符。
+- **可直接落地的修复方案**：① `WfaEvolutionCharts` 上网格改为 `height: "48%"`、下网格 `top: "72%", height: "18%"` 或将「回撤%」移至标题；`SyncedEquityChart` 关闭 `ddSeries` 的 `lastValueVisible`（左上角图例已展示最大回撤）或增大容器高度；② 全站统一 1-based 轮次显示 `第 {roundIndex + 1} 轮` / `R{roundIndex + 1}`；③ 将 `DriftStatusPanel` 4 项阈值与提示文案精确对齐 `drift_monitor.py` 规则。
+
+#### `[P1-09]` 参数包激活漏清 `["settings"]` 缓存，且 Mock 模式下参数包激活/盲测解封/退化重置/LLM 设置保存均失真
+- **精准定位**：
+  - [OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L615-L620)
+  - [endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L698-L742)
+  - [mockOptimizerData.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/mock/mockOptimizerData.ts#L606-L650)
+  - [mockData.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/mock/mockData.ts#L996-L1030)
+- **实测证据 / 复现路径**：
+  1. **真实模式缓存不一致**：在 `/optimizer` 激活新参数包后，`OptimizerPage.tsx:615` 刷新了 `optimizer-profiles`/`optimizer-meta`/`optimizer-detail`，**唯独漏了 `queryClient.invalidateQueries({ queryKey: ["settings"] })`**，导致跳转到 `/settings` 时「当前 S1 参数包」仍显示旧值（直到 60s 过期）。
+  2. **Mock 状态失真**：① `unsealOptimizerHoldout(sessionId)` 未传 `sessionId` 给 `unsealMockHoldout()`，且硬编码 `profileId: "s1_donchian_20261227_demo01"`（解封 2 次即产生重复 React Key）；② `activateStrategyProfile` 在 Mock 下未修改 `mockProfiles` 数组，触发 refetch 后状态立刻回退回 `CANDIDATE`；③ `updateMockSettings` 漏保存 `optLlmBaseUrl`/`optLlmApiKey`/`optLlmModel`/`optLlmTimeoutSec`。
+- **风险与影响**：真实模式下设置页显示过期生效参数包；Mock 模式下核心人机共决闭环（解封 → 激活 → 配置验证）无法真实演练。
+- **可直接落地的修复方案**：在 `OptimizerPage.tsx:615` 补充 `queryClient.invalidateQueries({ queryKey: ["settings"] })`；修复 `mockOptimizerData.ts` 按 `sessionId` 解封、动态生成唯一 `profileId`、在内存持久化激活状态，并在 `updateMockSettings` 同步持久化 LLM 4 个字段。
+
+#### `[P1-10]` `CreateOptimizerModal` 越界输入被静默钳制；盘面「一键反手」仍为前端非原子编排
+- **精准定位**：
+  - [CreateOptimizerModal.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/CreateOptimizerModal.tsx#L119-L125)
+  - [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1577-L1605)
+- **实测证据 / 复现路径**：
+  1. `CreateOptimizerModal` 使用 `Math.max(6, Math.min(24, Number(lookbackMonths) || 12))` 等语句，若用户输入 `3`（月）或 `50`（USDT）或清空为空串，界面**无红框、无错误提示**，提交时直接静默按 `6` 月 / `500` USDT 发出请求。
+  2. 盘面「一键反手」虽已补齐 `maxSingleOrderUsdt` 拦截、胖手指提示、提交期间禁关弹窗与半失败告警，但本质仍是前端串行 `closePosition` → `placeOrder`，后端尚未提供原子/单幂等 ID 的 `/api/v1/trading/positions/reverse` 接口（若平仓后浏览器断网/刷新则无恢复跟踪）。
+- **风险与影响**：用户在优化弹窗以为按自己输入的参数运行，实际跑了完全不同的默认/钳制值；反手在极端网络抖动下仍有半成功风险。
+- **可直接落地的修复方案**：为 `CreateOptimizerModal` 全部基础数字字段补齐显式范围校验、`invalid` 态与底部报错汇总（禁止越界时提交而非静默钳制）；中长期在后端增加 `/api/v1/trading/positions/reverse` 原子编排接口替代前端两步请求。
 
 ---
 
-## 四、推荐修复路线图
+### P2 — 中等一致性、Markdown 稳定性、IME 与交互体验缺陷
 
-按风险从低到高、收益从大到小拆分为 3 个批次，确认后可逐批推进：
+#### `[P2-01]` 生产构建触发 CSS 压缩语法警告（正则被 Tailwind 误扫）且 `charts-echarts` 仍超 500 kB
+- **精准定位**：[mockOptimizerData.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/mock/mockOptimizerData.ts#L519)、[vite.config.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/vite.config.ts#L30-L35)
+- **实测证据 / 复现路径**：`mockOptimizerData.ts:519` 的 `.replace(/[-:T.Z]/g, "")` 中的 `[-:T.Z]` 被 Tailwind v3 内容扫描器误识别为任意 CSS 属性语法，生成非法规则 `.\[-\:T\.Z\] { -: T.Z; }`，导致 Vite `esbuild css minify` 报 `[css-syntax-error]` 告警；同时 `charts-echarts` 合并了回测页与优化页 4 种图类，产物 `536.04 kB` 仍触发 Rollup `> 500 kB` 警告。
+- **风险与影响**：构建日志存在 CSS 语法错误告警与垃圾规则注入；大 Chunk 影响首次访问图表页解析速度。
+- **可直接落地的修复方案**：将正则改为 `new RegExp("[-:T.Z]", "g")` 或 `/[\-:T\.Z]/g`（打破 `[prop:val]` 匹配模式）即可彻底消除 CSS 告警；可按需将 `ScatterChart` / `LineChart` 与 `HeatmapChart` 或按路由保留独立分包以压至 `< 500 kB`。
 
-### Batch 1：止血修复（全部 P0，恢复可构建、契约正确与风控安全）
-1. `[P0-01]` 修复 `BacktestPage.tsx:387` 类型收窄，恢复 `npm run build` / `tsc -b --noEmit` 通过。
-2. `[P0-02]` 统一 S2 策略 ID 映射与回填逻辑，修复真实后端回测历史筛选丢失与错填为 S1。
-3. `[P0-03]` & `[P0-04]` 补齐反手风控提示与非原子失败保护、SL/TP 方向校验（走 `Decimal`）、`max_single_order_usdt` 与保证金校验。
-4. `[P0-05]` 强化 `http.ts` 对非 JSON 5xx 与 FastAPI 422 数组详情的解析。
-5. `[P0-06]` 修复 `wsClient` 切换模式残留缓冲、`STALE` 阈值与 `visibilitychange` 补心跳、`PONG` RTT 校验。
-6. `[P0-07]` 清理 `endpoints.ts` Mock 快照污染、修复 `closePosition` 忽略 `side`、`MockWsEngine.barCache` 补 `market` 维度与恢复对齐事件。
+#### `[P2-02]` `MarkdownRenderer` 存在流式代码块跳动、公式乘号误转斜体与表格转义缺陷
+- **精准定位**：[MarkdownRenderer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/MarkdownRenderer.tsx#L5-L33)、[MarkdownRenderer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/MarkdownRenderer.tsx#L69-L73)、[MarkdownRenderer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/MarkdownRenderer.tsx#L200-L235)、[MarkdownRenderer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/MarkdownRenderer.tsx#L268)
+- **实测证据 / 复现路径**：
+  1. **XSS 安全审计结论**：组件全程采用 React JSX 渲染，**未渲染任何 `<a>`/`<img>`/`dangerouslySetInnerHTML`**，无 XSS 注入面。
+  2. **流式未闭合代码块抖动**：L268 `content.split(/```([\s\S]*?)```/g)` 仅匹配完整闭合块；流式输出代码段尚未收到尾部 ```` ``` ```` 前，Python 注释 `# ...` 会被误渲染为 `<h1>`、`-` 误渲染为列表，闭合瞬间剧烈跳动。
+  3. **量化公式乘号损坏**：L6 正则 `\*[^*\n]+\*` 会把 AI 解释公式中的 `2 * ATR * 1.5` 误解析为 `2 `<em>` ATR `</em>` 1.5`，直接吞掉两个乘号 `*`！
+  4. **嵌套与扩展缺口**：`` **`adx_threshold`** `` 在 `<strong>` 内保留原始反引号；`#### 四级标题` 未处理直接原样显示 `####`；`parseTableRow` 直接 `.split("|")` 会切碎表格单元格内的 `` `a | b` `` 或 `\|`；超长 64 位 SHA256 在 `<code>` / 列表项内缺 `break-all`。
+- **风险与影响**：量化策略公式被破坏（乘号消失引发严重语义误读），流式输出闪烁，长指纹撑破布局。
+- **可直接落地的修复方案**：改为状态机按行解析（遇到未闭合 ```` ``` ```` 立即进入流式 `CodeBlock`）；斜体正则限制起止边界不邻接空格（`/(?<!\s)\*(?!\s)[^*\n]+?(?<!\s)\*/`）；支持 `####`、`~~删除线~~`、安全白名单 `https?://` 链接、加粗内部递归 `renderInline` 及 `<code>` 的 `break-all`。
 
-### Batch 2：一致性、视觉与交互体验修复（P1 核心项）
-1. `[P1-01]` 统一全站时区展示与筛选基准（图/表/日志/回测/账本零偏差）。
-2. `[P1-02]` 移出 `SyncedEquityChart`「重播」按钮并重构回撤副图 Pane，彻底解决刻度与标签叠压。
-3. `[P1-03]` & `[P1-04]` 替换原生复选框为 `Switch`，清理全站裸英文枚举并补齐 `BacktestCharts` tooltip 转义。
-4. `[P1-05]` 统一千分位、零值符号、低价币种精度、金额/成交额/费率单位及「今日盈亏」口径文案。
-5. `[P1-06]` & `[P1-07]` 优化窄分屏持仓表头与粘性 `操作` 列、提升锁仓按钮对比度、区分 Mock 断线文案、提交态锁定弹窗关闭。
-6. `[P1-10]` & `[P1-11]` & `[P1-13]` & `[P1-14]` 修正 `Ctrl/Cmd+K` 与 `1–8` 修饰键、`CommandMenu` 先搜后截、`/records` 防抖与导出提示、`/settings` 同步 mode 与清缓存、`AppShell` StrictMode 订阅配对与 `focusRange` 保护。
+#### `[P2-03]` 全站仍残留零星裸英文枚举、状态词与单位不一致
+- **精准定位**：
+  - [SettingsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/SettingsPage.tsx#L954)、[SettingsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/SettingsPage.tsx#L1166-L1185)（实机截图 [final_step_56.png](file:///C:/Users/ascrm/.gemini/antigravity/brain/e2552432-becb-42f5-9a1f-b9ed72b244a2/browser_evidence/dce76c7a-a574-411f-a52f-5804ee41002d/final_step_56.png) 直接可见 `CONNECTED`、`ALIVE`、`Spot: connected · Fut: connected · Priv: idle`）
+  - [DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx#L236)（`已密封 (SEALED)`）、[DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx#L453-L458)（裸 `s1_donchian` 与 `PAPER`/`LIVE`）
+  - [AntiOverfitReportDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/AntiOverfitReportDrawer.tsx#L503)（`Fold #1`）、[AntiOverfitReportDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/AntiOverfitReportDrawer.tsx#L577)（`净盈亏(U)`）、[AntiOverfitReportDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/AntiOverfitReportDrawer.tsx#L626)（`2.0h` 未复用 `formatDuration`）
+  - [OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L139)、[OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L578)、[OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L636)（混用 `U` 与 `USDT`）
+- **风险与影响**：破坏全站中文化专业终端一致性。
+- **可直接落地的修复方案**：复用 `formatStrategyName`、`formatTradingMode`、`formatDuration`，在 `format.ts` 补充 `formatWsStatus` / `formatStreamState`，全站金额单位统一为 `USDT`、`Fold #N` 改为 `第 N 折`、移除 `(SEALED)` 裸枚举。
 
-### Batch 3：性能、包体与架构重构（P1 性能 + P2 打磨）
-1. `[P1-08]` 拆分 `KLineChart` 指标副作用与副图 Pane 生命周期，实时 Tick 增量更新指标尾点。
-2. `[P1-09]` & `[P1-12]` `mockData` 动态懒加载与 `useWatchlistStore` 解耦、`BacktestCharts` 按需引入 ECharts、修复 `vite.config.ts` 循环分包警告。
-3. `[P2-01]`–`[P2-05]` 逐步拆分 5 个超大文件、统一 CSS 变量色板（清零两代色板混用）、移除未使用依赖与多余字体子集、补充 ESLint、修复可访问性与大屏留白细节。
+#### `[P2-04]` 多处文本输入缺失中文 IME 防误发保护与残留 2 处裸 `<input>`
+- **精准定位**：
+  - [OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L777-L788)（对话重命名：裸 `<input>` 且 `Enter` 无 IME 保护）
+  - [SymbolPickerModal.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/market/SymbolPickerModal.tsx#L627)、[SymbolPickerModal.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/market/SymbolPickerModal.tsx#L690)、[SymbolPickerModal.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/market/SymbolPickerModal.tsx#L934)、[SymbolPickerModal.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/market/SymbolPickerModal.tsx#L1029)（选币搜索框为裸 `<input>`；新建分组/重命名分组/搜索回车均无 `!e.nativeEvent.isComposing && e.keyCode !== 229` 判断）
+- **风险与影响**：中文拼音输入分组名或重命名对话时，按回车确认候选词直接提交未拼完的拼音字母。
+- **可直接落地的修复方案**：统一抽离 `isImeEnter(e)` 辅助函数接入上述 4 处 `Enter` 处理，并将 2 处裸 `<input>` 替换为 `Input` 封装或统一暗色输入样式类。
+
+#### `[P2-05]` 跨页入口衔接、筛选滚动重置与小屏截断细节
+- **精准定位 & 实测证据**：
+  1. [AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx#L462-L466)：L2/L3 全局退化横幅点击「查看退化监控」仅调用 `navigate("/optimizer")`，未调用 `useOptimizerStore.getState().openDriftModal("drift")`，用户落地后看不到退化面板。
+  2. [AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx#L166-L175)：后端 [drift_monitor.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/drift_monitor.py#L304) 对 `DRIFT_RECOVERED` 发送 `level: "INFO"`，前端将其落入 `else` 弹黄色 `toast.warning`（应为 `toast.success` / `toast.info`）。
+  3. [CommandMenu.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/CommandMenu.tsx#L222)：在 `/optimizer` 按 `Ctrl+K` 选择「打开 AI 量化审计助手」调用 `setAgentOpen(true)`，当下无效果（该路由不渲染 `AgentChatDrawer`），但切去其他页面时会突然意外弹出抽屉；应像 [AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx#L228) 一样区分路由。
+  4. [AgentChatDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentChatDrawer.tsx#L180)：未监听 `Escape` 键关闭（实机确认按 `Esc` 无效）。
+  5. [OptimizerSessionsDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerSessionsDrawer.tsx#L73-L79) 与 [BacktestHistoryDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestHistoryDrawer.tsx#L98-L103)：筛选条件变更时未重置 `scrollRef.current.scrollTop = 0`，下滚后切小结果集可能白屏。
+  6. [BacktestPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/BacktestPage.tsx#L1318-L1324)：实机验证 `1440×900` / `1280×720` 下 KPI 卡片 1 副文本截断（`基准 +1...`），`成交明细` 最右 `原因` 列裁切。
+
+---
+
+### P3 — 工程债务与细节打磨
+
+#### `[P3-01]` 核心页面与 API 文件体积严重膨胀（7 个文件 > 1,000 行）
+- **精准定位**：`TerminalPage.tsx` (1,735)、`BacktestPage.tsx` (1,512)、`SettingsPage.tsx` (1,385)、`SymbolPickerModal.tsx` (1,271)、`OptimizerPage.tsx` (1,091)、`endpoints.ts` (1,036)、`RecordsPage.tsx` (1,025)。
+- **风险与影响**：单文件耦合多个业务领域与状态，重构冲突率高、难以编写细粒度单测。
+- **可直接落地的修复方案**：按领域拆分 `api/{market,trading,backtest,records,settings,optimizer,agent}.ts` 与 `pages/terminal/*`、`pages/settings/*`、`pages/optimizer/*` 子模块。
+
+#### `[P3-02]` 工程质量门禁缺位与残留细项
+- **精准定位**：[package.json](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/package.json#L6-L11)、[AgentWorkspace.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentWorkspace.tsx#L428)、[BacktestCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/BacktestCharts.tsx#L153)、[OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L419)、[KLineChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/KLineChart.tsx#L431)
+- **实测证据 & 建议**：
+  1. 缺少 ESLint 与 Vitest（至少应为 `math.ts`、`format.ts`、`http.ts`、`MarkdownRenderer.tsx`、S2 回测回填映射与 SSE 解析补单测）；清理 `AgentWorkspace.tsx:428` 失效 `eslint-disable` 注释（用 `useCallback` 或 ref 封装 `sendMessage`）。
+  2. 将 3 处图表硬编码色（热力图过渡色 `#3b1d24`/`#0e3325`、MA25 紫色 `#a855f7`）收入 `index.css` / `chartTheme.ts`。
+  3. 后端已提供 `GET /api/v1/settings/audit`（配置审计日志）与 `POST /api/v1/market/sync-s2-archive`，可在设置页/回测页按需接入。
+
+#### `[P3-03]` 细微精度、语义地标与冗余请求优化
+- **精准定位**：
+  - [SettingsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/SettingsPage.tsx#L232)、[SettingsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/SettingsPage.tsx#L456) 与 [RecordsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/RecordsPage.tsx#L254)（百万成交额/累计成本仍用原生浮点运算，建议改用 `toDec`）；
+  - [RecordsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/RecordsPage.tsx#L622)（CSV 导出文件名 `new Date().toISOString().slice(0, 10)` 使用 UTC 日期，应改为本地日期）且页面外层缺少 `<main>` 语义地标；
+  - [endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L965)（Mock 提案文案写「请点击**上方**卡片确认」，但卡片实际渲染在正文**下方**）；
+  - [OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx#L557-L660)（`AttributionCharts` 在空数据时未清空并显示「暂无数据」空态占位）；
+  - [OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx#L369-L374)（`detailQuery` 在右侧栏关闭时仍每 4s 轮询运行中详情，且 `AppShell` 与 `OptimizerPage` 对 `["drift-status"]` 双重轮询）；
+  - [MarkdownRenderer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/MarkdownRenderer.tsx#L44)（`CodeBlock` 的 `1500ms` `setTimeout` 卸载未清理）。
+
+---
+
+## 3. 历史审计（`FRONTEND_GLOBAL_AUDIT.md`）回归与 `docs/优化方案.md` 闭环核查表
+
+### 3.1 `FRONTEND_GLOBAL_AUDIT.md` 逐项回归核查
+
+| 原编号 | 历史问题摘要 | 当前状态 | 核查定位与说明 |
+| :---: | --- | :---: | --- |
+| `P0-01` | `BacktestPage.tsx:387` 类型错误阻断 `build` | **回归（新阻断点）** | 原 `BacktestPage.tsx` `S1Timeframe` 已修复，但新增的 [BacktestParamsSections.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestParamsSections.tsx#L7) 未使用 `DEFAULT_S2_PARAMS` 再次阻断 `typecheck` 与 `build`（见 `P0-01`） |
+| `P0-02` | S2 回测历史契约错配（筛选消失/裸ID/错填S1） | **已关闭** | [strategyMeta.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/strategyMeta.ts#L106-L157)、[BacktestHistoryDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestHistoryDrawer.tsx#L85)、[BacktestPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/BacktestPage.tsx#L653) 统一映射（新增 S2 `days>28` 契约缺口记入 `P1-02`） |
+| `P0-03` | 盘面「一键反手」非原子双请求且跳风控 | **部分修复** | [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1560-L1605) 已补齐 `maxSingleOrderUsdt` 拦截、胖手指告警、提交锁与半失败告警+快照重拉；仍缺后端原子接口（见 `P1-10`） |
+| `P0-04` | 下单/改 TP/SL 缺方向校验、单笔上限与 `Decimal` | **已关闭** | [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1085-L1135) 与 [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1486-L1538) 已接入 `toDec`、多空方向校验、`maxSingleOrderUsdt` 与保证金校验 |
+| `P0-05` | `http.ts` 吞没非 JSON 5xx 与 FastAPI 422 数组详情 | **已关闭** | [http.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/http.ts#L50-L97) 已独立 `try/catch` 解析并兼容 FastAPI 数组型 `detail`（SSE 流报错解析欠缺记入 `P1-06`） |
+| `P0-06` | `wsClient` 切模式漏清缓冲、STALE 过激、PONG 假 0ms | **已关闭** | [wsClient.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/services/wsClient.ts#L92-L96)、[wsClient.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/services/wsClient.ts#L283)、[wsClient.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/services/wsClient.ts#L317) 已清缓冲、放宽至 `6500ms` + `visibilitychange` 补心跳、校验 `msg.ts` |
+| `P0-07` | Mock 快照污染 Zustand Action、平仓漏 `side`、`barCache` 漏 `market` | **已关闭** | [endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts#L78-L93) 已抽离 `pickSnapshotFromStore`、`closePosition` 匹配 `side`、[mockWsEngine.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/mock/mockWsEngine.ts#L70) 已补 `market` 维度与重连事件 |
+| `P1-01` | 全站时区混乱（UTC vs UTC+8） | **部分修复** | `KLineChart`/`SyncedEquityChart` 已本地化、`RecordsPage`/`BacktestPage` 自定义日期统一本地；但仍残留 3 处 UTC/UTC+8 混用（见 `P1-03`） |
+| `P1-02` | `SyncedEquityChart` 重播按钮压 Y 轴与双轴叠压 | **部分修复** | 重播按钮已迁至顶栏、回撤迁至独立 Pane 1、关闭 `benchSeries` 轴标；但回撤 Pane 高度仅 58px 导致 `-3.59%` 标签仍压 Y 轴刻度（见 `P1-08`） |
+| `P1-03` | 盘面 TP/SL 残留原生 checkbox | **已关闭** | [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx#L1217) 已替换为 Radix `Switch` |
+| `P1-04` | 多处裸英文枚举与 ECharts tooltip 未转义 | **部分修复** | `TerminalPage` 挂单、`BacktestCharts`（含 `escapeHtml`）、`RecordsPage` 划转/角色均已修复；但 `SettingsPage` / `DriftStatusPanel` / `AntiOverfitReportDrawer` 仍有残留（见 `P2-03`） |
+| `P1-05` | 缺千分位、零值符号、低价截断、单位/口径不一 | **已关闭** | [format.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/utils/format.ts#L5-L75) 已补千分位、去零值 `+`、动态低价精度（最高 10 位）、统一 `K/M/B` 与中文时长、修正 `/records`「今日已实现盈亏」文案 |
+| `P1-06` | 盘面窄屏裁切、禁用按钮低对比度、Mock 断线误导文案 | **部分修复** | 禁用态对比度与 Mock 断线文案已修复；但持仓粘性 `操作` 列在 `1440`/`1280` 遮盖 `止损/止盈` 与 `未实现盈亏`（见 `P1-04`） |
+| `P1-07` | 弹窗提交中可关闭、`KillSwitchModal` 文案不严谨 | **部分修复** | `DialogContent` 新增 `preventClose`，`KillSwitchModal` 与 `TerminalPage` 弹窗已修；但新增的 `HoldoutVaultSection` / `StrategyProfilesSection` 确认弹窗提前关闭导致锁失效（见 `P0-04`） |
+| `P1-08` | `KLineChart` 切指标重建副图且实时 Tick 不更新指标 | **部分修复** | 已拆分 4 个独立 `useEffect` 与 MACD 复用；但引入了每帧全量重算性能退化与切指标丢弃实时棒问题（见 `P1-05`） |
+| `P1-09` | `useWatchlistStore` 静态引 Mock、同步失败无重试、默认名「合约」 | **已关闭** | 已改为动态 `import()`、增加 `retrySync` Toast 按钮、默认分组更名「默认自选」 |
+| `P1-10` | `Ctrl+K` 跨页割裂、`1–8` 缺修饰键屏蔽、`CommandMenu` 先截后搜 | **已关闭** | [AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx#L220-L256) 与 [CommandMenu.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/CommandMenu.tsx#L73-L86) 已全部修复 |
+| `P1-11` | `/records` 搜索无防抖、占位符错、CSV 仅导当前页、币种受限 | **已关闭** | [RecordsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/RecordsPage.tsx#L118-L135)、[RecordsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/RecordsPage.tsx#L597-L619) 已实现 300ms 防抖、全市场币种、多页循环导出与中文方向 |
+| `P1-12` | 循环分包警告与两大超大 Chunk | **部分修复** | 循环分包与主包 733 kB（降至 182 kB）已彻底解决；`charts-echarts` 降至 `536.04 kB` 仍略超 500 kB（见 `P2-01`） |
+| `P1-13` | `/settings` 切模式不同步、切网关不清缓存、测试连接无提示 | **已关闭** | [SettingsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/SettingsPage.tsx#L472-L480)、[SettingsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/SettingsPage.tsx#L540)、[SettingsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/SettingsPage.tsx#L774) 已全部修复 |
+| `P1-14` | StrictMode 订阅翻倍与 `focusRange`/回放互斥 | **已关闭** | [AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx#L204-L212)、[KLineChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/KLineChart.tsx#L290)、[BacktestPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/BacktestPage.tsx#L1553) 已配对清理与互斥保护 |
+| `P2-01`~`P2-05` | 大文件拆分、色板、冗余依赖/字体、A11y、大屏留白 | **部分修复** | 两代色板、冗余字体、`@radix-ui/react-tooltip`、DatePicker 嵌套 button、拖拽 `onDragEnd`、`/settings` 1920 居中、`NumberInput` 粘贴逗号、Toast 位置均已关闭；**大文件拆分、ESLint/单测与部分细节仍存在**（见 `P3-01`~`P3-03`） |
+
+### 3.2 `docs/优化方案.md` 重构落地核验
+
+| 方案承诺核心能力 | 落地状态 | 偏差定位 |
+| --- | :---: | --- |
+| 平级三栏无遮罩分屏 + 拖拽调宽 + 双击复位 + `localStorage` 持久化 + 收起防折行动画 | **基本达标（2 处缺陷）** | 缩窄后不自动恢复偏好宽（`P1-01`）；隐藏侧栏无 `inert` 且 `<992px` 裁切（`P1-07`） |
+| 左侧栏搜索图标化滑出（含 `Esc` 与筛选提示点）+ 时间分组 + 删除确认 | **已落地（1 处小缺陷）** | 内联重命名仍为裸 `<input>` 且缺 IME 保护（`P2-04`） |
+| 顶栏全控件统一 `h-8` + 增强实验选择器 + 硬风控并入「系统状态」 | **已落地** | 实机验证所有顶栏控件均为 `32px` 对齐 |
+| 对话主舞台：左侧圆点导航轨（Hover 预览 + 跳转高亮）+ 回顶/回底按钮 + 去框化流 + IME 保护 + 骨架屏 | **基本达标（2 处缺陷）** | 流式切线程串写 & Mock 重复 Key（`P0-05`）；`MarkdownRenderer` 乘号/未闭合代码块缺陷（`P2-02`） |
+| 右侧工作栏 360~860px 原生 `@container` 自适应 + 吸顶 6 Tab + 报告/记录双视图 + 图表 rAF 防抖 | **未完全达标** | 顶栏 `问 AI 审计` 误用视口 `sm:inline` 导致 `360px` 挤飞 `X` 按钮（`P1-01`）；WFA Y 轴 `500` 与 `回撤%` 叠压（`P1-08`）；记录列表筛选不回顶（`P2-05`） |
+| 全套三段式弹窗 + 统一 `ConfirmActionDialog` + 退化健康度进度条 + 硬风控只读 Tab + 4 维搜索范围条 | **未完全达标** | 解封/激活弹窗提交前即关闭导致 `loading` 锁失效、重置退化漏接 `ConfirmActionDialog`（`P0-04`）；退化阈值文案与后端微漂（`P1-08`）；基础输入框越界静默钳制（`P1-10`） |
+
+---
+
+## 4. 修复执行路线图
+
+### Wave 1：编译止血与交易/人机共决安全红线（全部 P0 — 发版前置必做）
+1. **恢复构建门禁**（`P0-01`）：清理 [BacktestParamsSections.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestParamsSections.tsx#L7) 未使用导入。
+   - **验收**：`npm --prefix frontend run typecheck` 与 `npm --prefix frontend run build` 均退出码 `0`。
+2. **交易终端熔断与防错单防线**（`P0-02`、`P0-03`）：修改 [AppShell.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/layout/AppShell.tsx)、[TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx)。
+   - **验收**：触发 Kill Switch 后所有路由顶部显示红色高危横幅，「手动下单」与「自动策略」启动按钮立即锁死；切换币种自动清空旧价格/数量/TP/SL 并关闭胖手指确认框；保护价校验使用实时标记价。
+3. **优化工作台危险操作确认锁闭环**（`P0-04`）：修改 [DriftStatusPanel.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/DriftStatusPanel.tsx)、[OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx)。
+   - **验收**：盲测解封、参数包激活在请求完成前确认弹窗保持打开并锁定关闭；点击「复盘后重置为正常」必须经 `ConfirmActionDialog` 二次确认。
+4. **AI 对话状态机与全局抽屉安全加固**（`P0-05`、`P0-06`）：修改 [AgentWorkspace.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentWorkspace.tsx)、[AgentChatDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/AgentChatDrawer.tsx)、[endpoints.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/endpoints.ts)。
+   - **验收**：连续多轮对话 0 Console Error；流式输出中途切换/新建/删除线程不串写内容、不破坏新流停止按钮；全局 `Ctrl+J` 抽屉删除有二次确认、IME 回车不误发、支持提案卡渲染与 `Esc` 关闭。
+
+### Wave 2：契约对齐、核心布局与高频图表修复（全部 P1）
+1. **优化工作台自适应与状态完整性**（`P1-01`、`P1-06`、`P1-07`、`P1-08`、`P1-09`、`P1-10`）：修改 [index.css](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/index.css)、[AntiOverfitReportDrawer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/AntiOverfitReportDrawer.tsx)、[OptimizerPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/OptimizerPage.tsx)、[OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx)、[CreateOptimizerModal.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/CreateOptimizerModal.tsx)、[OptimizerProposalCard.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/OptimizerProposalCard.tsx)、[mockOptimizerData.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/mock/mockOptimizerData.ts)、[mockData.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/mock/mockData.ts)。
+   - **验收**：右侧栏拖至 `360px` 关闭 `X` 按钮完全可见且窗口放大自动恢复偏好宽；隐藏侧栏 `inert` 生效；WFA 与回撤图零轴标重叠；参数包激活联动刷新 `["settings"]`；越界表单显式拦截。
+2. **S2 回测契约与全站时区统一**（`P1-02`、`P1-03`）：修改 [BacktestParamsSections.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/BacktestParamsSections.tsx)、[BacktestPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/BacktestPage.tsx)、[strategyMeta.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/backtest/strategyMeta.ts)、[RecordsPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/RecordsPage.tsx)、[OptimizerCharts.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/optimizer/OptimizerCharts.tsx)。
+   - **验收**：S2 支持 `2–180` 天并可一键同步归档；5 大页面同屏图表/表头/表格/筛选器时间零 8 小时偏差。
+3. **盘面窄屏持仓表与 `KLineChart` 性能重构**（`P1-04`、`P1-05`）：修改 [TerminalPage.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/pages/TerminalPage.tsx)、[KLineChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/KLineChart.tsx)、[SyncedEquityChart.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/charts/SyncedEquityChart.tsx)。
+   - **验收**：`1440×900` 与 `1280×720` 下持仓 `止损 / 止盈` 与 `未实现盈亏` 零遮挡；实时 Tick 仅做 $O(1)/O(P)$ 增量指标更新、切指标保留实时棒、回测切历史必重设视角。
+
+### Wave 3：构建告警清零、文案/Markdown 打磨与工程门禁（P2 & P3）
+1. **消除构建告警与分包优化**（`P2-01`）：修复 [mockOptimizerData.ts](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/mock/mockOptimizerData.ts#L519) 正则写法消除 CSS 压缩报错；优化 ECharts 分包压至 `< 500 kB`。
+2. **Markdown、全局中文化、IME 与细节收口**（`P2-02`~`P2-05`、`P3-03`）：升级 [MarkdownRenderer.tsx](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/components/agent/MarkdownRenderer.tsx) 状态机与公式保护；清零 `SettingsPage`/`DriftStatusPanel`/`AntiOverfitReportDrawer` 英文枚举与 `U` 缩写；补齐 `SymbolPickerModal`/`OptimizerPage` IME 保护与抽屉滚动归零；修正 `AppShell` 退化横幅联动打开弹窗与 `INFO` 通知着色。
+3. **架构拆分与工程门禁建设**（`P3-01`、`P3-02`）：逐步拆分超千行页面与 `endpoints.ts`；引入 ESLint + Vitest 核心单测套件纳入发版门禁。

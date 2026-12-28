@@ -16,6 +16,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -256,7 +257,7 @@ def _find_missing_ranges(
 
     max_step = max(int(step_ms * gap_multiplier), step_ms + 1)
     mid_gaps: list[tuple[int, int]] = []
-    for t1, t2 in zip(existing_ts, existing_ts[1:], strict=False):
+    for t1, t2 in pairwise(existing_ts):
         if t2 - t1 > max_step:
             gap_item = (t1 + 1, t2 - 1)
             if mid_gaps and gap_item[0] <= mid_gaps[-1][1] + 50 * step_ms:
@@ -333,14 +334,14 @@ class MarketDataStore:
                 )
                 try:
                     pq.write_table(table, tmp_path, compression="snappy")
-                    for attempt in range(6):
+                    for attempt in range(12):
                         try:
                             os.replace(tmp_path, target)
                             break
                         except PermissionError:
-                            if attempt >= 5:
+                            if attempt >= 11:
                                 raise
-                            time.sleep(0.05 * (attempt + 1))
+                            time.sleep(min(0.5, 0.05 * (attempt + 1)))
                 finally:
                     if tmp_path.exists():
                         try:
@@ -587,7 +588,11 @@ class MarketDataStore:
                         raw = await resp.read()
                 except (aiohttp.ClientError, TimeoutError, OSError):
                     return
-            oi_rows, ratio_rows = await asyncio.to_thread(_parse_metrics_zip, raw)
+            try:
+                oi_rows, ratio_rows = await asyncio.to_thread(_parse_metrics_zip, raw)
+            except (zipfile.BadZipFile, OSError, ValueError) as exc:
+                self._logger.warning("vision_metrics_zip_skipped", symbol=sym, day=day_str, error=str(exc))
+                return
             if oi_rows:
                 oi_collected.extend(oi_rows)
             if ratio_rows:

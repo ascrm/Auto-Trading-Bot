@@ -36,6 +36,9 @@ class RedisBus:
         self.redis_url = redis_url
         self._client: Any = None
         self._stopping = False
+        self._reply_futures: dict[str, asyncio.Future[BusReply]] = {}
+        self._reply_task: asyncio.Task[Any] | None = None
+        self._reply_ready = asyncio.Event()
         self._logger = get_logger("bus.redis")
 
     def _require_client(self) -> Any:
@@ -83,8 +86,17 @@ class RedisBus:
         raise RuntimeError(f"连接 Redis 失败 ({masked}): {last_exc}")
 
     async def close(self) -> None:
-        """优雅关闭 Redis 连接池。"""
+        """优雅关闭 Redis 回复监听任务与连接池。"""
         self._stopping = True
+        if self._reply_task is not None:
+            self._reply_task.cancel()
+            await asyncio.gather(self._reply_task, return_exceptions=True)
+            self._reply_task = None
+        for fut in list(self._reply_futures.values()):
+            if not fut.done():
+                fut.cancel()
+        self._reply_futures.clear()
+        self._reply_ready.clear()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -141,7 +153,7 @@ class RedisBus:
 
     async def set_snapshot(self, key: str, payload: dict[str, Any]) -> None:
         client = self._require_client()
-        await client.set(key, json.dumps(payload, ensure_ascii=False))
+        await client.set(key, json.dumps(payload, ensure_ascii=False), ex=3600)
 
     async def get_snapshot(self, key: str) -> dict[str, Any] | None:
         try:
@@ -160,7 +172,10 @@ class RedisBus:
 
     async def set_hash_field(self, key: str, field_name: str, payload: dict[str, Any]) -> None:
         client = self._require_client()
-        await client.hset(key, field_name, json.dumps(payload, ensure_ascii=False))
+        pipe = client.pipeline(transaction=False)
+        pipe.hset(key, field_name, json.dumps(payload, ensure_ascii=False))
+        pipe.expire(key, 3600)
+        await pipe.execute()
 
     async def get_hash_field(self, key: str, field_name: str) -> dict[str, Any] | None:
         try:
@@ -195,18 +210,66 @@ class RedisBus:
                 self._logger.warning("redis_hash_json_error", key=key, field=key_str, error=str(exc))
         return out
 
+    async def _ensure_reply_listener(self) -> None:
+        if self._reply_task is not None and not self._reply_task.done():
+            return
+        self._reply_ready.clear()
+        self._reply_task = asyncio.create_task(self._reply_listener_loop(), name="redis-reply-mux")
+        try:
+            await asyncio.wait_for(self._reply_ready.wait(), timeout=2.0)
+        except TimeoutError:
+            pass
+
+    async def _reply_listener_loop(self) -> None:
+        backoff = 0.5
+        pattern = f"{CMD_REPLY_PREFIX}*"
+        while not self._stopping:
+            pubsub = None
+            try:
+                client = self._require_client()
+                pubsub = client.pubsub(ignore_subscribe_messages=True)
+                await pubsub.psubscribe(pattern)
+                self._reply_ready.set()
+                backoff = 0.5
+                while not self._stopping:
+                    msg = await pubsub.get_message(timeout=1.0)
+                    if msg is None or not isinstance(msg.get("data"), (str, bytes)):
+                        continue
+                    channel = _as_text(msg.get("channel") or "")
+                    cmd_id = channel.removeprefix(CMD_REPLY_PREFIX)
+                    fut = self._reply_futures.get(cmd_id)
+                    if fut is not None and not fut.done():
+                        fut.set_result(self._parse_reply(cmd_id, _as_text(msg["data"])))
+            except asyncio.CancelledError:
+                raise
+            except (RedisError, OSError, json.JSONDecodeError) as exc:
+                if self._stopping:
+                    break
+                self._logger.warning("redis_reply_mux_retry", error=str(exc), backoff=backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 5.0)
+            finally:
+                if pubsub is not None:
+                    try:
+                        await pubsub.punsubscribe(pattern)
+                        await pubsub.aclose()
+                    except (RedisError, OSError) as exc:
+                        self._logger.debug("redis_reply_pubsub_close_error", error=str(exc))
+
     async def send_command(
         self, action: str, payload: dict[str, Any] | None = None, timeout: float = 5.0
     ) -> BusReply:
-        """向 engine 发送控制指令并等待回执（先订阅再投递，杜绝竞态丢回执）。"""
+        """向 engine 发送控制指令并等待回执（复用单连接多路复用 PubSub + GET 兜底）。"""
         client = self._require_client()
+        await self._ensure_reply_listener()
         cmd = BusCommand.new(action=action, payload=payload)
         cmd.expires_at_ms = cmd.created_at_ms + int(timeout * 1000) + 2000
         reply_key = f"{CMD_REPLY_PREFIX}{cmd.cmd_id}"
-        pubsub = client.pubsub(ignore_subscribe_messages=True)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[BusReply] = loop.create_future()
+        self._reply_futures[cmd.cmd_id] = fut
 
         try:
-            await pubsub.subscribe(reply_key)
             await client.xadd(
                 CMD_STREAM,
                 {
@@ -220,27 +283,19 @@ class RedisBus:
                 approximate=True,
             )
 
-            cached = await client.get(reply_key)
-            if cached:
-                return self._parse_reply(cmd.cmd_id, _as_text(cached))
-
-            deadline = asyncio.get_running_loop().time() + timeout
+            deadline = loop.time() + timeout
             while True:
-                remain = deadline - asyncio.get_running_loop().time()
+                remain = deadline - loop.time()
                 if remain <= 0:
                     raise TimeoutError(f"引擎处理指令超时 ({action}, timeout={timeout:.1f}s)")
-                msg = await pubsub.get_message(timeout=min(remain, 0.5))
-                if msg is not None and isinstance(msg.get("data"), (str, bytes)):
-                    return self._parse_reply(cmd.cmd_id, _as_text(msg["data"]))
-                polled = await client.get(reply_key)
-                if polled:
-                    return self._parse_reply(cmd.cmd_id, _as_text(polled))
+                try:
+                    return await asyncio.wait_for(asyncio.shield(fut), timeout=min(remain, 0.5))
+                except TimeoutError:
+                    polled = await client.get(reply_key)
+                    if polled:
+                        return self._parse_reply(cmd.cmd_id, _as_text(polled))
         finally:
-            try:
-                await pubsub.unsubscribe(reply_key)
-                await pubsub.aclose()
-            except (RedisError, OSError) as exc:
-                self._logger.debug("redis_reply_pubsub_close_error", error=str(exc))
+            self._reply_futures.pop(cmd.cmd_id, None)
 
     @staticmethod
     def _parse_reply(cmd_id: str, raw: str) -> BusReply:

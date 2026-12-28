@@ -78,6 +78,13 @@ def create_app() -> FastAPI:
                 engine.config = boot_cfg
                 await engine.start()
             await ws_hub.start()
+            if env.gateway_host not in ("127.0.0.1", "localhost", "::1"):
+                logger.critical(
+                    "gateway_non_loopback_bind_warning",
+                    host=env.gateway_host,
+                    port=env.gateway_port,
+                    message="网关未绑定在回环地址，且当前 API 无鉴权机制，存在局域网/公网暴露实盘接口风险！",
+                )
             logger.info("gateway_started", host=env.gateway_host, port=env.gateway_port, bus=env.bus_backend)
             yield
         finally:
@@ -117,12 +124,24 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(_req: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = exc.errors()
+        summary = "请求参数校验失败"
+        if errors:
+            first = errors[0]
+            loc_parts = [
+                str(part)
+                for part in (first.get("loc") or ())
+                if str(part) not in ("body", "query")
+            ]
+            field = ".".join(loc_parts)
+            msg = str(first.get("msg") or "字段校验失败")
+            summary = f"请求参数校验失败 ({field}): {msg}" if field else f"请求参数校验失败: {msg}"
         return JSONResponse(
             status_code=422,
             content={
                 "code": "VALIDATION_ERROR",
-                "message": "请求参数校验失败",
-                "detail": {"errors": exc.errors()},
+                "message": summary,
+                "detail": {"errors": errors},
             },
         )
 

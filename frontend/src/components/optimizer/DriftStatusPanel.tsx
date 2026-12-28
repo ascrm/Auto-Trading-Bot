@@ -18,7 +18,7 @@ import type {
   StrategyProfile,
 } from "@/types/optimizer";
 import { cn } from "@/utils/cn";
-import { formatFullTime } from "@/utils/format";
+import { formatFullTime, formatStrategyName, formatTradingMode } from "@/utils/format";
 
 export const DRIFT_LEVEL_META: Record<
   string,
@@ -56,7 +56,7 @@ export const RISK_LABEL_MAP: Record<string, string> = {
 
 export function formatRiskValue(key: string, val: string | number): string {
   if (key === "leverage") return `${val}x`;
-  if (key === "marginMode") return val === "ISOLATED" ? "逐仓 (ISOLATED)" : String(val);
+  if (key === "marginMode") return val === "ISOLATED" ? "逐仓" : String(val);
   if (key === "executionModel") return val === "NEXT_BAR_OPEN" ? "次根开盘成交" : String(val);
   if (typeof val === "number") {
     if (key.endsWith("Pct")) return `${val}%`;
@@ -198,7 +198,7 @@ export function HoldoutVaultSection({
 }: {
   detail: OptimizerSessionDetail | null;
   unsealing: boolean;
-  onUnseal: () => void;
+  onUnseal: () => Promise<boolean> | void;
 }) {
   const [confirmUnsealOpen, setConfirmUnsealOpen] = useState(false);
 
@@ -233,7 +233,7 @@ export function HoldoutVaultSection({
               ? audit.passed
                 ? "已解封 · 盲测通过"
                 : "已解封 · 盲测淘汰"
-              : "已密封 (SEALED)"}
+              : "已密封"}
           </Badge>
         </div>
         {canUnseal ? (
@@ -385,8 +385,9 @@ export function HoldoutVaultSection({
         confirmText="确认解封验证"
         loading={unsealing}
         onConfirm={() => {
-          setConfirmUnsealOpen(false);
-          onUnseal();
+          void Promise.resolve(onUnseal()).then((ok) => {
+            if (ok !== false) setConfirmUnsealOpen(false);
+          });
         }}
       />
     </section>
@@ -401,49 +402,55 @@ export function DriftMonitorSection({
 }: {
   drift: DriftStatus | undefined;
   resettingDrift: boolean;
-  onResetDrift: () => void;
+  onResetDrift: () => Promise<boolean> | void;
   embedded?: boolean;
 }) {
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+
   const driftMeta = DRIFT_LEVEL_META[String(drift?.level ?? "NORMAL")] ?? {
-    label: String(drift?.level ?? "NORMAL"),
+    label: String(drift?.level ?? "正常"),
     variant: "up" as const,
   };
 
   const m = drift?.metrics;
+  const rolling15Pf = m?.rolling15Pf;
   const rollingPf = m?.rolling20Pf;
   const basePf = m?.baselinePf;
   const pfTone: HealthTone =
     rollingPf === null || rollingPf === undefined
-      ? "neutral"
-      : rollingPf < 1.0
+      ? rolling15Pf !== null && rolling15Pf !== undefined && rolling15Pf < 0.85
+        ? "warn"
+        : "neutral"
+      : rollingPf < 0.7
         ? "down"
-        : basePf !== undefined && basePf > 0 && rollingPf < basePf * 0.75
+        : (rolling15Pf !== null && rolling15Pf !== undefined && rolling15Pf < 0.85) ||
+            rollingPf < 0.85
           ? "warn"
           : "up";
 
   const slippage = m?.avgSlippageRate ?? 0;
   const baseSlippage = m?.baselineSlippageRate ?? 0.001;
   const slipRatio = baseSlippage > 0 ? slippage / baseSlippage : 0;
-  const slipTone: HealthTone =
-    slipRatio >= 2 ? "down" : slipRatio >= 1.5 ? "warn" : "up";
-  const slipBarPct = Math.min(100, Math.max(0, (slipRatio / 2) * 100));
+  const slipTone: HealthTone = slipRatio > 1.8 ? "warn" : "up";
+  const slipBarPct = Math.min(100, Math.max(0, (slipRatio / 2.0) * 100));
 
   const consec = m?.consecutiveLosses ?? 0;
   const baseMcl = m?.baselineMaxConsecLosses;
-  const mclRatio = baseMcl && baseMcl > 0 ? consec / baseMcl : 0;
+  const l1Mcl = baseMcl && baseMcl > 0 ? Math.ceil(1.1 * baseMcl) : null;
+  const l2Mcl = baseMcl && baseMcl > 0 ? Math.ceil(1.4 * baseMcl) : null;
+  const mclRatio = l2Mcl ? consec / l2Mcl : 0;
   const mclTone: HealthTone =
-    baseMcl && baseMcl > 0
-      ? consec > baseMcl
+    l2Mcl && l1Mcl
+      ? consec >= l2Mcl
         ? "down"
-        : mclRatio >= 0.8
+        : consec >= l1Mcl
           ? "warn"
           : "up"
       : "neutral";
-  const mclBarPct =
-    baseMcl && baseMcl > 0 ? Math.min(100, Math.max(0, mclRatio * 100)) : 0;
+  const mclBarPct = l2Mcl ? Math.min(100, Math.max(0, mclRatio * 100)) : 0;
 
   const phScore = m?.pageHinkleyScore ?? 0;
-  const phTone: HealthTone = phScore >= 4.5 ? "down" : phScore >= 3.0 ? "warn" : "up";
+  const phTone: HealthTone = phScore >= 4.5 ? "down" : phScore >= 3.5 ? "warn" : "up";
   const phBarPct = Math.min(100, Math.max(0, (phScore / 4.5) * 100));
 
   const content = (
@@ -452,11 +459,11 @@ export function DriftMonitorSection({
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <Activity className="h-4 w-4 text-accent-soft" />
           <span className="font-medium text-ink">
-            {drift?.strategy || "s1_donchian"}
+            {formatStrategyName(drift?.strategy || "s1_donchian")}
           </span>
           {drift?.mode ? (
-            <Badge variant="muted" className="font-mono text-[10px]">
-              {drift.mode}
+            <Badge variant="muted" className="text-[10px]">
+              {formatTradingMode(drift.mode).badge}
             </Badge>
           ) : null}
           <Badge variant={driftMeta.variant}>{driftMeta.label}</Badge>
@@ -469,7 +476,7 @@ export function DriftMonitorSection({
             size="xs"
             variant="outline"
             loading={resettingDrift}
-            onClick={onResetDrift}
+            onClick={() => setConfirmResetOpen(true)}
           >
             <RotateCcw className="h-3 w-3" /> 复盘后重置为正常
           </Button>
@@ -491,14 +498,8 @@ export function DriftMonitorSection({
           >
             {rollingPf !== null && rollingPf !== undefined ? rollingPf.toFixed(2) : "--"}
           </div>
-          <div className="mt-2 text-[10.5px] text-muted">
-            {pfTone === "down"
-              ? "已低于盈亏平衡线 1.00"
-              : pfTone === "warn"
-                ? "低于样本外基线 75%"
-                : pfTone === "up"
-                  ? "位于健康基线区间"
-                  : "样本数不足，暂未评估"}
+          <div className="num mt-2 text-[10.5px] text-muted">
+            近 15 笔 PF {rolling15Pf !== null && rolling15Pf !== undefined ? rolling15Pf.toFixed(2) : "--"} · L1 &lt; 0.85 / L2 &lt; 0.70
           </div>
         </div>
 
@@ -524,7 +525,7 @@ export function DriftMonitorSection({
           </div>
           <div className="num mt-1 flex justify-between text-[10px] text-muted">
             <span>当前为基线 {slipRatio.toFixed(2)}x</span>
-            <span>警示 1.5x / 越界 2.0x</span>
+            <span>L1 预警 &gt; 1.8x</span>
           </div>
         </div>
 
@@ -550,9 +551,13 @@ export function DriftMonitorSection({
           </div>
           <div className="num mt-1 flex justify-between text-[10px] text-muted">
             <span>
-              {baseMcl ? `占比 ${(mclRatio * 100).toFixed(0)}%` : "暂无连亏基线"}
+              {l2Mcl ? `距降仓线 ${(mclRatio * 100).toFixed(0)}%` : "暂无连亏基线"}
             </span>
-            <span>警示 80% / 越界 100%</span>
+            <span>
+              {l1Mcl && l2Mcl
+                ? `L1 ≥ ${l1Mcl} 笔 / L2 ≥ ${l2Mcl} 笔`
+                : "L1 ≥ 1.1x / L2 ≥ 1.4x"}
+            </span>
           </div>
         </div>
 
@@ -578,7 +583,7 @@ export function DriftMonitorSection({
           </div>
           <div className="num mt-1 flex justify-between text-[10px] text-muted">
             <span>进度 {phBarPct.toFixed(0)}%</span>
-            <span>L1 ≥ 3.0 / L2 ≥ 4.5</span>
+            <span>L2 降仓 ≥ 4.50</span>
           </div>
         </div>
       </div>
@@ -606,6 +611,50 @@ export function DriftMonitorSection({
           <span>全部指标处于安全基线内，实盘表现与样本外预期未出现显著退化。</span>
         </div>
       )}
+
+      <ConfirmActionDialog
+        open={confirmResetOpen}
+        onOpenChange={setConfirmResetOpen}
+        tone="danger"
+        title="确认复盘后重置实盘退化监控？"
+        description={
+          <>
+            重置后将解除当前的 <strong>L2 降仓（0.5x）</strong> 或{" "}
+            <strong>L3 自动停策略</strong> 保护，恢复至 <strong>1.0x 满仓风险</strong>。请确保已完成亏损复盘并确认原因已处理。
+          </>
+        }
+        summary={
+          drift ? (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-ink">
+                  {formatStrategyName(drift.strategy)}
+                </span>
+                <Badge variant={driftMeta.variant} className="text-[10px]">
+                  {driftMeta.label}
+                </Badge>
+                <span className="num text-[11px] text-muted">
+                  当前倍率 {(drift.riskScale ?? 1).toFixed(1)}x → 1.0x
+                </span>
+              </div>
+              {drift.triggers?.length ? (
+                <ul className="list-inside list-disc space-y-0.5 text-[11px] text-down">
+                  {drift.triggers.map((t, idx) => (
+                    <li key={idx}>{t}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : undefined
+        }
+        confirmText="确认重置为正常"
+        loading={resettingDrift}
+        onConfirm={() => {
+          void Promise.resolve(onResetDrift()).then((ok) => {
+            if (ok !== false) setConfirmResetOpen(false);
+          });
+        }}
+      />
     </div>
   );
 
@@ -629,7 +678,7 @@ export function StrategyProfilesSection({
 }: {
   profiles: StrategyProfile[];
   activatingId: string | null;
-  onActivateProfile: (profileId: string) => void;
+  onActivateProfile: (profileId: string) => Promise<boolean> | void;
   embedded?: boolean;
 }) {
   const [pendingProfile, setPendingProfile] = useState<StrategyProfile | null>(null);
@@ -728,7 +777,7 @@ export function StrategyProfilesSection({
         title="激活候选参数包到交易引擎"
         description={
           <>
-            强烈建议先在 <strong>PAPER / TESTNET</strong>{" "}
+            强烈建议先在 <strong>模拟盘 / 测试网</strong>{" "}
             模式观察实盘退化监控至少 1~2 周，确认真实滑点与收益分布符合预期后，再上币安主网实盘。
           </>
         }
@@ -752,8 +801,9 @@ export function StrategyProfilesSection({
         onConfirm={() => {
           if (!pendingProfile) return;
           const pid = pendingProfile.profileId;
-          setPendingProfile(null);
-          onActivateProfile(pid);
+          void Promise.resolve(onActivateProfile(pid)).then((ok) => {
+            if (ok !== false) setPendingProfile(null);
+          });
         }}
       />
     </>
@@ -791,9 +841,9 @@ export function DriftAndHoldoutPanel({
   unsealing: boolean;
   activatingId: string | null;
   resettingDrift: boolean;
-  onUnseal: () => void;
-  onActivateProfile: (profileId: string) => void;
-  onResetDrift: () => void;
+  onUnseal: () => Promise<boolean> | void;
+  onActivateProfile: (profileId: string) => Promise<boolean> | void;
+  onResetDrift: () => Promise<boolean> | void;
 }) {
   return (
     <div className="space-y-4">

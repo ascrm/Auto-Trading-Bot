@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import {
+  controlStrategy,
   fetchDriftStatus,
   fetchHealth,
   fetchTradingSnapshot,
@@ -23,6 +24,7 @@ import {
 import { AgentChatDrawer } from "@/components/agent/AgentChatDrawer";
 import { CommandMenu } from "@/components/layout/CommandMenu";
 import { KillSwitchModal } from "@/components/layout/KillSwitchModal";
+import { ConfirmActionDialog } from "@/components/optimizer/ConfirmActionDialog";
 import { Button } from "@/components/ui/button";
 import { eventBus } from "@/services/eventBus";
 import { switchMockMode } from "@/services/switchMockMode";
@@ -35,7 +37,7 @@ import { useTradingStore } from "@/stores/useTradingStore";
 import { setWatchlistSyncHandler, useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { KLineInterval } from "@/types/market";
 import { cn } from "@/utils/cn";
-import { formatTradingMode } from "@/utils/format";
+import { formatStrategyName, formatTradingMode } from "@/utils/format";
 
 const NAV_ITEMS = [
   { to: "/terminal", label: "盘面", icon: Activity },
@@ -103,8 +105,26 @@ export function AppShell() {
 
   const mode = useTradingStore((s) => s.mode);
   const halted = useTradingStore((s) => s.killSwitchState.systemHalted);
+  const dailyBreakerActive = useTradingStore((s) => s.killSwitchState.dailyBreakerActive);
+  const haltReason = useTradingStore((s) => s.killSwitchState.haltReason);
+  const isKillHalted = halted || dailyBreakerActive;
   const applySnapshot = useTradingStore((s) => s.applySnapshot);
   const isOptimizerRoute = location.pathname.startsWith("/optimizer");
+  const [resumeConfirmOpen, setResumeConfirmOpen] = useState(false);
+  const [resumingHalt, setResumingHalt] = useState(false);
+
+  const handleResumeHalt = async () => {
+    setResumingHalt(true);
+    try {
+      await controlStrategy({ action: "RESUME_HALT" });
+      toast.success("已解除系统熔断状态");
+      setResumeConfirmOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "解除熔断失败");
+    } finally {
+      setResumingHalt(false);
+    }
+  };
 
   // 注册自选分组的串行化后端同步钩子，并在模式切换时水合对应数据源
   useEffect(() => {
@@ -168,6 +188,8 @@ export function AppShell() {
         if (useSystemStore.getState().soundEnabled) {
           playAlertBeep();
         }
+      } else if (alert.level === "INFO") {
+        toast.success(`[${alert.code}] ${alert.message}`, { duration: 4000 });
       } else {
         toast.warning(`[${alert.code}] ${alert.message}`, { duration: 5000 });
       }
@@ -286,7 +308,7 @@ export function AppShell() {
           ? "WebSocket 连接中"
           : "WebSocket 已断开",
     !mockMode && health ? `引擎心跳：${health.engineAlive ? "在线" : "离线"}` : "",
-    halted ? "状态：已熔断停机" : "",
+    isKillHalted ? "状态：已熔断停机" : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -333,11 +355,11 @@ export function AppShell() {
 
         <div className="flex w-full flex-col items-center gap-2.5 px-1">
           <div
-            title={halted ? `${modeInfo.label} · 已熔断停机` : `运行模式：${modeInfo.label}`}
+            title={isKillHalted ? `${modeInfo.label} · 已熔断停机` : `运行模式：${modeInfo.label}`}
             className={cn(
               "relative rounded border px-1 py-0.5 font-mono text-[9px] font-semibold leading-none tracking-tight",
               envBadgeClass,
-              halted ? "ring-1 ring-down ring-offset-1 ring-offset-panel" : ""
+              isKillHalted ? "ring-1 ring-down ring-offset-1 ring-offset-panel" : ""
             )}
           >
             {envLabel}
@@ -387,6 +409,33 @@ export function AppShell() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {isKillHalted ? (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-down/60 bg-down/15 px-4 py-1.5 text-xs text-down">
+            <div className="flex min-w-0 items-center gap-2">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate font-medium">
+                {halted ? "全局熔断停机已激活，已锁定开仓与策略启动" : "单日亏损熔断已触发，已锁定开仓与策略启动"}
+                {haltReason ? ` · ${haltReason}` : ""}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {!location.pathname.startsWith("/terminal") ? (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  className="border-down/50 text-down hover:bg-down/15"
+                  onClick={() => navigate("/terminal")}
+                >
+                  前往盘面
+                </Button>
+              ) : null}
+              <Button variant="danger" size="xs" onClick={() => setResumeConfirmOpen(true)}>
+                解除熔断
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         {isDegraded ? (
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-warn/40 bg-warn/10 px-4 py-1.5 text-xs text-warn">
             <div className="flex items-center gap-2 min-w-0">
@@ -451,8 +500,8 @@ export function AppShell() {
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
                 {driftQuery.data.level === "PAUSED"
-                  ? `实盘退化触发 L3：已自动暂停 ${driftQuery.data.strategy} 开新仓（保留已有保护单）`
-                  : `实盘退化触发 L2：已自动将 ${driftQuery.data.strategy} 风险倍率降至 0.5x`}
+                  ? `实盘退化触发 L3：已自动暂停 ${formatStrategyName(driftQuery.data.strategy)} 开新仓（保留已有保护单）`
+                  : `实盘退化触发 L2：已自动将 ${formatStrategyName(driftQuery.data.strategy)} 风险倍率降至 0.5x`}
                 {driftQuery.data.triggers?.[0] ? ` · ${driftQuery.data.triggers[0]}` : ""}
               </span>
             </div>
@@ -460,7 +509,10 @@ export function AppShell() {
               variant={driftQuery.data.level === "PAUSED" ? "danger" : "warn"}
               size="xs"
               className="shrink-0"
-              onClick={() => navigate("/optimizer")}
+              onClick={() => {
+                useOptimizerStore.getState().openDriftModal("drift");
+                navigate("/optimizer");
+              }}
             >
               查看退化监控
             </Button>
@@ -474,6 +526,21 @@ export function AppShell() {
 
       <CommandMenu />
       <KillSwitchModal />
+      <ConfirmActionDialog
+        open={resumeConfirmOpen}
+        onOpenChange={setResumeConfirmOpen}
+        tone="danger"
+        title="确认解除系统熔断？"
+        description="解除后将重新开放手动下单与自动策略启动权限，请确认已核查持仓、挂单与触发原因。"
+        summary={
+          haltReason ? (
+            <div className="text-xs text-down">{haltReason}</div>
+          ) : undefined
+        }
+        confirmText="确认解除熔断"
+        loading={resumingHalt}
+        onConfirm={() => void handleResumeHalt()}
+      />
       {!isOptimizerRoute ? <AgentChatDrawer /> : null}
     </div>
   );

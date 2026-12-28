@@ -1,401 +1,445 @@
-# 后端全局深度审查报告（BACKEND_GLOBAL_AUDIT）
+# 后端系统全局深度审计报告（V2）
 
-> **审查范围**：`backend/src/binance_bot/**`（37 个源码模块，共 10,938 行）、`backend/tests/**`（2 个测试文件）、`backend/pyproject.toml`、`docker-compose.yml`、`.env.example`、`data/config.json` 及运行日志 `data/logs/*.log`，并交叉核对 `docs/后端方案.md`、`docs/策略.md`、`docs/前端方案.md` 与 `frontend/src/{types,api,services,pages}/**`。  
-> **审查模式**：严格只读取证与实测诊断，**未修改任何业务代码**；运行态冒烟测试全部通过 `BOT_DATA_DIR` 隔离在临时目录执行，未污染 `data/trading.db` 与 `data/config.json`。  
-> **运行环境**：Windows 11（`win32`）、Python `3.15.3`（`.venv`）、FastAPI `0.168.4`、Uvicorn `0.58.0`、aiohttp `3.14.5`、aiosqlite `0.22.1`、DuckDB `2.0.1`、PyArrow `27.0.0`、redis-py `8.2.1`。  
-> **审查日期**：2026-12-25
+> **审计基准**：`backend/src/binance_bot/**`（53 个源码模块，约 20,900 行）、`backend/tests/**`（3 个测试文件，29 条用例）、`backend/pyproject.toml`、`docker-compose.yml`、`.env.example`，交叉核对 `frontend/src/{types,api,services}/**` 与历史报告 [BACKEND_GLOBAL_AUDIT.md](file:///e:/Workspace/Github/Auto-Trading-Bot/BACKEND_GLOBAL_AUDIT.md)。  
+> **审计铁律核验**：全程严格只读，未修改任何源码/测试文件，未读取或暴露生产 `.env` 密钥，未触碰 `data/` 目录；全部运行态冒烟与漏洞复现均通过临时 `BOT_DATA_DIR` 与临时 `.env` 隔离执行，结束后 `git status --short` 为空，无残留子进程、无未关闭 `ClientSession` 或遗留协程 Task。  
+> **实测环境**：Windows 11 (`win32`)、Python `3.15.3`（`.venv`）、FastAPI `0.168.4`、Uvicorn `0.58.0`、aiohttp `3.14.5`、aiosqlite `0.22.1`、DuckDB `2.0.1`、PyArrow `27.0.0`、redis `8.2.1`、`optuna` **未安装**。  
+> **审计日期**：2026-12-28
 
 ---
 
-## 一、执行摘要
+## 1. 执行摘要
 
-### 1.1 静态门禁、单测与核心算法变更核验结果
+### 1.1 静态门禁与测试套实测表（工作目录 `backend/`）
 
-| 检查项 | 执行命令（工作目录 `backend/`） | 退出码 | 实测结果摘要 |
+| 门禁项 | 执行命令 | 退出码 | 关键实测输出与结论 |
 | --- | --- | :---: | --- |
-| **Ruff 静态规范** | `..\.venv\Scripts\ruff.exe check .` | **`1`** | **失败：发现 44 处报错**（27 处可自动修复，1 处 unsafe fix）：`FURB157`×13、`BLE001`×9、`PLR1730`×7、`TRY004`×6、`I001`×4、`SIM114`×2、`SIM102`×2、`RUF100`×1（`bus/redis_bus.py:292` 无效 `noqa`）。 |
-| **Mypy 类型检查** | `..\.venv\Scripts\mypy.exe src/binance_bot` | **`1`** | **失败：2 个文件共 4 处类型报错**（扫描 37 个文件）：`config/settings.py:273 [arg-type]`、`launcher.py:70,72,89 [call-overload]`。（注：在仓库根目录执行未加载 `backend/pyproject.toml` 时为 6 处报错，额外报 `data/market_store.py:35-36 [import-untyped]`）。 |
-| **Pytest 单元与集成测试** | `..\.venv\Scripts\pytest.exe -vv --tb=short` | **`1`** | **失败：19 passed, 1 failed（1.40s）**。失败用例：`tests/test_backend_integration.py::test_watchlist_rest_and_engine_sync`（第 504 行 `assert engine.config.watchlist_tags[0]["id"] == "tag_core"` → `IndexError: list index out of range`）。 |
-| **核心算法 `git diff`** | `git diff 529c285:src/binance_bot/core/{strategy,risk,backtest}.py backend/src/binance_bot/core/...` | `0` | **相对重构前基线 `529c285` 无非预期公式改动**：`core/risk.py` 0 改动；`core/strategy.py` 仅 1 行类型注解（L119）；`core/backtest.py` 仅增 `UTC`、可选 `progress_cb` 及 `trades`/`equity_curve` 的 `ts` 字段。`core/` 导入校验确认 **零网络 / 零文件 IO**。 |
+| **Ruff 静态规范** | `..\.venv\Scripts\ruff.exe check .` | **`1`** | **失败：40 处报错**（9 处自动修，19 处 unsafe fix）：`RUF046`×18、`BLE001`×9、`I001`×5、`RUF022`×1、`RUF007`×1、`SIM118`×1、`SIM102`×1、`SIM117`×1、`UP041`×1、`TRY004`×1、`PYI041`×1。 |
+| **Mypy 类型检查** | `..\.venv\Scripts\mypy.exe src/binance_bot` | **`1`** | **失败：4 个文件 14 处报错**（较 V1 的 4 处**恶化**）：`optimizer/search.py:133,208`、`data/repository.py:1266,2096`、`optimizer/portfolio_sim.py:589,597-599,604-606,608`、`optimizer/chat_agent.py:779,781`。 |
+| **Pytest 测试套** | `..\.venv\Scripts\pytest.exe -vv --tb=short` | **`1`** | **失败：5 failed, 24 passed（2.37s）**（较 V1 的 1 failed **恶化**）：<br>1. `test_binance_broker_idempotency_and_algo_only_cancel_all`：`LIVE_POS_META_KEY` 已迁至 `positions` 表，测试仍查 `kv_state` 返回 `None`；<br>2. `test_watchlist_rest_and_engine_sync`、`test_backtest_run_rejects_symbol_not_in_watchlist`、`test_watchlist_groups_rest_put_and_engine_sync`：`_load_cfg(request)` 签名变更致 mock `TypeError`；<br>3. `test_next_open_no_lookahead`：`early1 == []`（构造的 `_make_candles` 在 `i=215` 处偏离 `EMA200` 达 ~17 ATR ≥ `max_stretch_atr=8.0`，全程无交易，无未来函数护栏测试实际失效）。 |
 
-### 1.2 高危模式全局扫描结果
+**测试套“假绿测试”审计结论**：
+- `test_binance_broker_emergency_close_when_sl_fails` 与 `test_binance_broker_market_result_and_ack_poll` 直接 Mock `set_protection_orders` 与 `_signed_request`，完全掩盖了真实交易所三大场景：① `MARKET` 单部分成交后第二笔 WS 成交被 `_sync_filled_cids` 吞掉；② `set_protection_orders` 重试同一 `clientAlgoId` 遇超时/`-4116` 未反查 `openAlgoOrders` 致误触发紧急平仓；③ 实盘 `LIMIT` 单异步成交后不挂保护单。
+- `test_manual_order_blocked_under_kill_switch` 仅测直接调用 `_handle_command("PLACE_ORDER")`，未覆盖 `PUT /settings {"config": {"mode": "LIVE"}}` 绕过守卫、未覆盖 0 净值毛刺经 5s 缓存连吃 3 Strike、未覆盖 `PaperBroker` 挂单撮合绕过单日熔断/并发上限。
+- `test_optimizer_guards.py` 未覆盖 6m→24m 跨长度 Holdout 重叠率绕过、未覆盖 `unseal_holdout` 并发竞态、未覆盖 WFA 下采样夏普膨胀与 `PerformanceDriftMonitor` 重置回弹。
 
-| 扫描类别 | 命中情况 | 关键定位与实证 |
-| --- | --- | --- |
-| **`asyncio` 路径内同步阻塞调用** | 存在 3 类风险 | ① `gateway/app.py:59` 停机时同步调用 `bt_manager.shutdown()` → `ProcessPoolExecutor.shutdown(wait=True)`（`backtest_worker.py:388`）；② `gateway/ws_hub.py:147` 订阅 `kline` 时在客户端读循环内同步 `await send_command(..., timeout=3.0)` 阻塞后续频道与心跳；③ `config/settings.py` 与 `data/market_store.py` 同步文件/DuckDB/PyArrow 读写在运行期已通过 `asyncio.to_thread` 包装，但进程内 `threading.Lock` 无法跨进程保护。 |
-| **裸异常 / 静默吞异常** | 命中 10+ 处 | 9 处 `except Exception` 被 Ruff `BLE001` 命中（均有日志）；**真正静默吞异常**：`engine/trading_engine.py:1066` `_scan_s2_pool` 调用 `await asyncio.gather(..., return_exceptions=True)` 后完全丢弃返回值，候选池协程异常无任何日志输出。 |
-| **绕过 `Decimal` 的原生 `float` 运算** | 大面积存在 | ① **`core/risk.py`、`core/strategy.py`、`core/backtest.py` 100% 使用原生 `float`**（零 `Decimal`）；② `data/repository.py:30-34, 72-180` 所有金额/价格/数量/盈亏字段均以 SQLite `REAL` 存储并经 `float()` 落库、SQLite `SUM()` 浮点累加；③ `trading_engine.py:625, 860, 1028, 1216` 在风控审批边界反复将 `Decimal` 强转 `float`。 |
-| **旧版 Flask / Jinja2 / SSE / 线程锁残留** | 源码已清，环境与锁有残留 | `backend/src/` 中零 Flask/Jinja2/SSE/`_trade_lock`/`_state_lock`；但 `.venv` 仍残留 `Flask 3.1.3`、`Jinja2 3.1.6`、`Werkzeug 3.1.9`、`ccxt 4.5.98`、`requests 2.34.2` 及旧入口 `binance-bot.exe`；`data/market_store.py:16` 使用 `_WRITE_LOCK = threading.Lock()`。 |
-| **硬编码密钥 / 代理 / 绝对路径** | `0` 处 | `backend/src/` 未发现硬编码 API Key/Secret、代理地址或本地绝对路径（默认端口/地址仅 `127.0.0.1:8000`、`redis://127.0.0.1:6379/0`）。 |
+### 1.2 高危模式全量 AST 静态扫描表
 
-### 1.3 运行态冒烟实测结果（`RUN_MODE=PAPER`，隔离 `BOT_DATA_DIR`）
-
-1. **`BUS_BACKEND=memory` 网关独立启动实测**（`uvicorn binance_bot.gateway.app:create_app --factory --port 18101`）：
-   - `GET /api/v1/system/health` → **HTTP 200**，返回 `{"status": "DISCONNECTED", "mode": "PAPER", "engineAlive": false, "lastEngineHeartbeatTs": 0, ...}`（证实 `memory` 模式未挂载 `TradingEngine`）。
-   - `GET /api/v1/trading/snapshot` → **HTTP 200**，仅返回静态兜底快照（`strategies: []`，`haltReason: "引擎尚未就绪或未连接"`）。
-   - `GET /api/v1/backtest/strategies` → **HTTP 200**，返回 `2` 个策略元数据（`s1_donchian`、`s2_oi_funding`）。
-   - `GET /api/v1/settings` → **HTTP 200**，API Key/Secret/Webhook 均已掩码，但 `proxy`（`http://127.0.0.1:7890`）与 `redisUrl`（`redis://127.0.0.1:6379/0`）原文明文返回。
-   - `POST /api/v1/strategy/control`（`{"action": "PAUSE"}`）→ **HTTP 504（耗时 8.01s）**，响应体 `{"code":"ENGINE_TIMEOUT","message":"","detail":{}}`（**既证实引擎缺失，又暴露 `InMemoryBus` 超时异常消息为空串**）。
-   - `/ws` 实测：`PING` → `PONG` 正常返回（`measured_rtt_ms=0`，`engineAlive=False`）；订阅 `["account","kline:futures:ETHUSDT:4h","logs","backtest"]` 后 **0 条事件推送**，且实测暴露 `kline` 频道同步等待 3s 引擎指令超时拖慢了同帧后续 `logs`/`backtest` 订阅。
-   - 短周期回测实测（`POST /api/v1/backtest/run`，`ETHUSDT 4h`，`startTs=1790000000000`, `endTs=1798000000000`，命中本地 Parquet 无外网依赖）：**HTTP 200（耗时 1.20s）**，Windows `spawn` 模式下 `ProcessPoolExecutor` 成功序列化执行并落库 `backtest_runs`（`runId=bt_1798185563_bf9452`，`barCount=355`，`tradeCount=4`，`finalEquity=502.18`）；**同时实测坐实两项定量缺陷**：`equityCurve[0]` 为 `{'ts': 1792886400000, 'time': '2026-10-25 08:00', 'equity': 500.0, 'benchmark': 427.7633}`（基准曲线首点偏差 -14.45%，且请求起期被预热吞掉 33.3 天）。
-   - 优雅停机（`CTRL_BREAK_EVENT`）：输出 `gateway_shutting_down` → `gateway_stopped`，**无 `Unclosed client session`、无未销毁 Task、无僵尸子进程**。
-2. **`TradingEngine` + `WebSocketHub` + `InMemoryBus` 联合生命周期、重启恢复与缺陷复现实测**：
-   - `SQLITE_JOURNAL_MODE=('wal',)` 确认生效；停机后 `REMAINING_TASKS_AFTER_SHUTDOWN=[]`，零 `Unclosed client session` 告警。
-   - 重启恢复验证：Boot 1 触发盈利峰值更新（`peak_equity=559.73992`）并执行 `KILL_ALL`（`system_halted=True`），关闭后 Boot 2 在同一 `trading.db` 上启动，成功从 `kv_state` 完整恢复 `peak_equity=559.73992`、`daily_start_equity=500.0`、`system_halted=True`、`running=False`。
-   - **实测坐实多项 P0/P1 缺陷**：
-     - `KILL_ALL` 熔断停机（`system_halted=True`）后发送 `PLACE_ORDER`，返回 `ok=True, status='FILLED'`（**彻底绕过 Kill Switch**）；
-     - `engine.start()` 完成 300ms 后 `bot:snap:health` 仍为 `None`（首跳健康检测被 REST `/fapi/v1/time` 重试阻塞）；
-     - 模拟盘多单 `tp_price=2100` 在 `mark=2200` 时 `evaluate_position_exit` 返回 `NONE`（**止盈永不触发**）；
-     - 同一 `client_order_id="reduce_dup_001"` 连续两次提交 `reduce_only=True` 平仓 0.1 ETH，两次均 `ok=True` 且剩余仓位归 0（**幂等失效致双倍平仓**）；
-     - 模拟限价单成交后 `orders` 表写入 `('lim_dup_001', 'FILLED')` 与 `('lim_dup_001f', 'FILLED')` 两条重复记录；
-     - 新建 `LIVE` 净值 300U（默认 `paper_initial_usdt=500`）或净值毛刺 `0.0` 均立即触发 `kill_switch_triggered=True`；
-     - `BinanceRateLimiter` 跨 65s 收到 `X-MBX-USED-WEIGHT-1M: 10` 后 `used_weight` 仍卡死在 `2200`；
-     - `query_records(tab="fills", side="LONG")` 仅返回 2 条 `OPEN_LONG`，漏掉全部 `CLOSE_LONG` 记录。
-3. **`BUS_BACKEND=redis` 双进程入口实测**（`binance_bot.engine.runner` 与 `uvicorn binance_bot.gateway.app:create_app --factory`）：
-   - 在当前沙箱网络隔离环境下（`127.0.0.1:6379` 不可达），两进程均在 `RedisBus.connect()` 阶段因 `redis.exceptions.TimeoutError` 快速退出（`engine` 退出码 `1`，`gateway` 退出码 `3`），**无启动重连退避机制**，但 `finally` 清理链完整（输出 `redis_closed` / `engine_shutdown_complete` / `gateway_stopped`，无资源泄漏）。
-   - 交叉审阅宿主机历史真实运行日志 `data/logs/{launcher,engine,gateway}.log`（2026-12-24 至 2026-12-25）：证实 Redis 存活时双进程可正常联调并由 `launcher` 优雅停机，同时暴露生产实证——前端每次切币/切周期均触发 `market_ws` 整条永续 WebSocket 断连重连（`streams` 4→6→8→10→12→10→8→6 反复断线重建）。
-
-### 1.4 六大核心维度健康度评分与总评
-
-| 审查维度 | 评分 | 核心结论 |
+| 扫描维度 | 命中数 | 关键精准定位与研判 |
 | --- | :---: | --- |
-| **1. 量化策略与资金风控准确性** | **D（45/100）** | 核心指标公式与基线一致且 `core/` 保持纯计算，但 `PLACE_ORDER` 绕过 Kill Switch、切模式/0 净值毛刺会误触发实盘全平、模拟盘 TP 失效、`core/` 与账本全链路 `float` 化、回测 S1 缺资费且基准起点错误。 |
-| **2. 交易执行安全、幂等与自愈闭环** | **F（35/100）** | **实盘不可上线**：`BinanceBroker` 市价单缺 `newOrderRespType=RESULT` 致开仓返回 `ACK` 直接跳过硬止损单与落账；`ORDER_TRADE_UPDATE` 忽略自有限价单成交；`PaperBroker` `reduce_only` 破坏幂等；对账器不清理孤儿 TP 且兜底止损未校标记价；限频器跨分钟不重置且 418 后仍放行。 |
-| **3. 全异步并发、进程隔离与性能表现** | **D+（52/100）** | 事件循环无明显同步网络 IO、Windows `spawn` 回测与停机资源释放表现良好，但 `BUS_BACKEND=memory` 未挂载引擎、`ws_hub` 串行发送无超时可被慢客户端拖死、`RedisBus` 执行过期指令、`market_ws` 每次切币整条重连。 |
-| **4. 存储层、行情数据湖与数据一致性** | **C-（58/100）** | SQLite WAL 启用且 `config.json` 原子写入到位，但账本无多表事务（单笔成交 4 次独立 commit）、无 `mode` 隔离导致 `RESET_PAPER` 可清实盘数据、Parquet 写锁仅限单进程且同步逻辑无法发现中间断档。 |
-| **5. 前后端契约对齐、WS 协议与安全边界** | **D+（50/100）** | `PUT /watchlist` 标签/分组双模型冲突直接打挂 `pytest`；`proxy`/`redisUrl` 未脱敏、无法清空 `HTTP_PROXY`、网关 `rest` 不随设置热更新、切 `LIVE` 未校空仓；422/404 错体不统一；`fills` 方向筛选漏平仓单；S2 回测历史策略名错配。 |
-| **6. 架构整洁度、跨平台兼容与可观测性** | **C（62/100）** | 整体分层清晰、Windows `1M -> 1month` 目录隔离与 `SIGBREAK` 停机已考虑，但 `ruff`/`mypy`/`pytest` 三门禁全红、`trading_engine.py` 膨胀至 1,434 行、`launcher` 退出与重启策略脆弱、日志缺敏感脱敏与完整追踪上下文。 |
+| **`asyncio` 路径内同步阻塞调用** | **4 处实锤** | ① [orchestrator.py:424-439](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L424-L439) 与 [orchestrator.py:776-783](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L776-L783) 在 `async def` 内直接同步调用 DuckDB `load_klines`/`load_derivatives`（阻塞 FastAPI 网关事件循环）；② [profiles.py:93](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/profiles.py#L93) 与 [profiles.py:251](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/profiles.py#L251) 直接调用 `path.read_text()`/`tmp.write_text()`。 |
+| **裸 `except Exception` / 异常丢失** | **17 处宽捕获 / 2 处丢异常** | 17 处 `except Exception`（0 处纯 `pass`）；**真正丢异常/吞错**：① [backtest_worker.py:815-827](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/backtest_worker.py#L815-L827) `asyncMode=True` 后台 `create_task` 无 `try/except` 与错误事件广播，异常成孤儿任务；② [trading_engine.py:716-724](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L716-L724) `_load_active_s1_profile` 吞掉 `ProfileTamperedError` 导致 `ACTIVATE_PROFILE` 返回 `ok=True`。 |
+| **绕过 `Decimal` 的原生 `float`/`REAL`** | **全量残留** | [core/strategy.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/core/strategy.py)、[core/backtest.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/core/backtest.py)、[optimizer/portfolio_sim.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/portfolio_sim.py) 仍为 100% `float`；[repository.py:173-270](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py#L173-L270) 6 张核心账本表列类型仍为 SQLite `REAL`（仅 `positions` 迁为 `TEXT`）。 |
+| **硬编码密钥 / 脱敏遗漏** | **0 硬编码 / 3 处泄露面** | 源码无硬编码 Key/Secret；但 [logging_setup.py:19-28,83-87](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/logging_setup.py#L19-L28) 漏脱 `Bearer`/`sk-`/`access_token`/Telegram Bot Token 且位于 `format_exc_info` 之前导致异常堆栈明文落盘；[chat_agent.py:812](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/chat_agent.py#L812) 与 [rest_routes.py:859](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L859) 向前端原样透传异常字符串与未掩码 `baseUrl`。 |
+| **动态 SQL 拼接** | **11 处（均受白名单/常量约束）** | [repository.py:1347,1351,1364](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py#L1347-L1364)、[ledger.py:124,509](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/ledger.py#L124) 等动态子句仅拼固定列名/表名白名单，全部用户输入经 `?` 参数化绑定，未发现 SQL 注入。 |
 
-> **总判定**：当前后端处于**“模拟盘联调基本成形、但实盘资金安全与门禁健康度严重不达标”**状态，**严禁在修复 P0 之前切入 `TESTNET`/`LIVE` 实盘运行**。
+### 1.3 隔离运行态冒烟与漏洞实测结果（临时 `BOT_DATA_DIR`）
 
----
+1. **`BUS_BACKEND=memory` 单进程全栈生命周期实测**（`uvicorn 127.0.0.1:18201`）：
+   - `GET /api/v1/system/health` → **HTTP 200**，`engineAlive: True, mode: "PAPER", status: "STALE"`（内嵌引擎已正常挂载）。
+   - `GET /api/v1/trading/snapshot` → **HTTP 200**，`strategies: 3`、`haltReason: ""`。
+   - `GET /api/v1/optimizer/meta` & `/drift` → **HTTP 200**，`activeStatus: "DEFAULT"`、`level: "NORMAL"`。
+   - `/ws` 实测：`PING` → `PONG(engineAlive=True, healthStatus="STALE")`，`SUBSCRIBE` 立即首推 `ACCOUNT_UPDATE`。
+   - 停机退出：`gateway_shutting_down` → `engine_shutting_down` → `engine_shutdown_complete` → `gateway_stopped`，`REMAINING_TASKS = []`，零 `Unclosed client session`。
+2. **关键漏洞实测坐实清单（全部隔离复现成功）**：
+   - `PUT /api/v1/settings {"config": {"mode": "LIVE"}}`（持仓中、无 `confirmLiveText`、无 API Key）→ **HTTP 200，`engine.mode == "LIVE"`**（直接击穿实盘三重守卫，随后 `_monitor_loop` 每秒报错崩溃）。
+   - `BinanceBroker` 单次返回 `0` 净值毛刺（5s 快照缓存内调用 3 次 `_monitor_once`）→ 仅发 1 次 REST 快照请求（3 次签名 GET），`system_halted=True, close_all_calls=1`（**单次毛刺 2 秒内误触发 Kill Switch 全平**）。
+   - `WebSocketHub._enqueue_client` 满载 256 条 `TICKER_UPDATE` 后投递 `CRITICAL_RISK_ALERT(droppable=False)` → **`CRITICAL_RISK_ALERT_present=False`**（关键风控告警被静默丢弃）。
+   - `simulate_s1_backtest(..., enable_drawdown_guard=False)` 与 `simulate_s2_backtest(..., enable_drawdown_guard=False)` → 均立即抛出 **`KeyError: 'daily_breaker_active'`**。
+   - `check_holdout_overlap` 对比 6m 已消费盲测与 24m 新会话 → 报告重叠率 **`0.250 <= 0.50` 放行**，但旧盲测 100% 数据被重复使用；且 WFA 折边界 `is_end == oos_start`、`oos_end[k] == oos_start[k+1]` 均存在 1-bar 重复评估。
+   - `PerformanceDriftMonitor` 实测 1.0% 真实滑点 → 检出 `avgSlippageRate = 0.0`；1500U 账户仅回撤 ~5.1% 却按硬编码 500U 算出 `20.24%` 误触发 L3 `PAUSED`；人工 `reset()` 后下次评估**立即反弹回 `PAUSED`**。
+   - `PaperBroker` 持有 `ETHUSDT LONG` 时提交 `reduce_only=True, side="BUY", type="LIMIT", price=2500` → **`ok=True, status=FILLED, fill_px=2000.0, rem_qty=0.1`**（无视错误方向与限价类型，直接市价平仓）。
+   - `StrategyProfileStore.mark_profile_active` 连续激活两个参数包 → 列表同时出现两个 `ACTIVE`；篡改数据库参数后 `ACTIVATE_PROFILE` 返回 `reply_ok=True`。
+   - `load_env_settings()` 在 `os.environ["RUN_MODE"]="TESTNET"` 且 `.env` 为 `PAPER` 时 → 返回 **`PAPER`**（`.env` 反向覆盖进程环境变量）。
+   - Windows `spawn` `ProcessPoolExecutor` 回测 + 取消实测 → `status=DONE, barCount=60, eq0.benchmark=500.0`、取消 `status=CANCELED`，均正常。
+   - `AgentChatTools` + 本地 Mock LLM `/agent/chat/stream` 中断实测 → `SEALED` 盲测拒读、`propose_optimizer_run` 不自动启动任务、客户端断连即时终止上游连接并保存 `truncated=True`，零遗留 Task；但 UTF-8 跨块拆汉字实测 `"量化审计中"` 被静默破坏为 `"化审计中"`。
 
-## 二、分级问题清单
+### 1.4 七大核心维度量化评分与实盘准入总判定
 
-### P0（致命 / 阻断）
+| 审计维度 | 等级 | 百分制 | 核心评语 |
+| --- | :---: | :---: | --- |
+| **一、量化策略核心、回测引擎与数值精度** | **C-** | **58/100** | `core/` 零 IO、Benchmark 首点与 S1 资费/强平已修复，但关回撤开关即崩、S2 回测丢时间戳、`eval_start_ts` 未透传、无步进/最小名义校验、单测无未来函数用例失效。 |
+| **二、实盘交易执行、风控闭环与故障自愈** | **F** | **42/100** | **多处实盘资金阻断**：0 净值毛刺经 5s 缓存 2 秒误触发全平、实盘限价成交零保护单裸奔、市价部分成交漏保护与漏账、保护单重试未反查误平仓、切模式漏迁 `drift_monitor`。 |
+| **三、AI 防过拟合优化器、盲测锁箱与退化监控** | **D** | **48/100** | 盲测重叠锁可被拉长回溯期 100% 绕过、解封存在 TOCTOU 竞态、DEV/HOLDOUT 与 WFA 边界 1-bar 泄露、下采样使夏普虚高 41%~100%、退化监控滑点死代码/500U 硬编码/重置必回弹。 |
+| **四、AI Advisor 与全局只读 Chat Agent 安全边界** | **B-** | **74/100** | 工具层物理只读与 `SEALED` 隔离到位、Human-in-the-Loop 严守，但存在 SSE 拆字节吞汉字、全线忽略代理配置、未限长 `context` 注入 system prompt 与异常信息直透。 |
+| **五、异步并发、双进程总线、WS/SSE 与数据层** | **D+** | **55/100** | 内存单进程与 SQLite 原子事务落地，但 `ws_hub` 满队列反丢 `RISK_ALERT`/`ACCOUNT_UPDATE`、优化器同步 DuckDB 阻塞网关循环、每笔交易全表扫账本。 |
+| **六、REST/WS 契约一致性、配置热更新与安全** | **D** | **46/100** | `PUT /settings {"config":{"mode":"LIVE"}}` 彻底绕过实盘三重守卫、`.env` 反向压过 `os.environ`、422 错体与前端不兼容、优化器/Agent 路由无 Pydantic 校验且缺 `response_model`。 |
+| **七、历史审计回归、Windows 兼容与可维护性** | **D** | **45/100** | `ruff`/`mypy`/`pytest` 三门禁全红且 `mypy`/`pytest` 较 V1 恶化、日志脱敏漏项且未覆盖堆栈、单体膨胀至 2,148 行、`.venv` 仍残留旧包且缺 `optuna`。 |
 
-#### `[P0-01]` `BinanceBroker` 市价开仓缺少 `newOrderRespType=RESULT`，实盘返回 `ACK` 将跳过硬止损单与成交落账（仓位裸奔）
-- **位置**：`backend/src/binance_bot/execution/binance_broker.py:259-270, 310-330, 378-412`；`backend/src/binance_bot/engine/trading_engine.py:468-473`
-- **实测证据与潜在后果**：
-  1. `place_order` 构造 `POST /fapi/v1/order` 参数（L259-269）时**未传 `"newOrderRespType": "RESULT"`**。币安 U 本位永续合约 `POST /fapi/v1/order` 默认 `newOrderRespType=ACK`，市价单同步响应为 `status="NEW"`、`executedQty="0"`、`avgPrice="0.00000"`。
-  2. L322 判断 `if filled_qty > ZERO and state in (OrderState.FILLED, OrderState.PARTIAL):` 为 `False`，导致后续 **交易所端 `STOP_MARKET` 硬止损单（L328-375）、`LIVE_POS_META_KEY` 策略元数据落盘（L378-401）以及 `fills` 成交落账（L402-413）全部被静默跳过**！
-  3. 即使私有流随后推送 `ORDER_TRADE_UPDATE`，`trading_engine.py:471` 判断 `if cid and existing is None:`（因 `place_order` 已在 L272 写入 `orders` 表，`existing` 非空）直接忽略该成交事件。最终导致实盘开仓后长达最多 30 秒处于**完全无交易所止损的裸奔状态**，随后由 `reconciler` 误判为 `manual` 仓位并套用写死的 3% 兜底止损（策略原定止损、追踪参数、分批止盈与冷却期全部丢失）。单测之所以未发现，是因为 `test_backend_integration.py:137-143` mock 了 `status="FILLED", executedQty="0.1"` 掩盖了真实币安默认 `ACK` 行为。
-- **具体修复方案**：
-  1. 在 `BinanceBroker.place_order` 对 `MARKET`（及需要同步结果）订单强制附加 `params["newOrderRespType"] = "RESULT"`；
-  2. 若 `MARKET` 单响应仍为 `NEW`/`PARTIALLY_FILLED`（或 `filled_qty == 0`），进行有界短轮询 `fetch_order_by_client_id`（如 3 次 × 300ms）确认最终成交量与均价后再执行 `set_protection_orders`；
-  3. 同步改造 `trading_engine.py:_on_user_event`，允许 `ORDER_TRADE_UPDATE` 按 `client_order_id` 更新自有订单状态、补写 `fills`（按成交 ID `tradeId` 去重）并在限价单首次成交时自动补挂预设的 `sl_price`/`tp_price` 保护单。
-
-#### `[P0-02]` 手动下单 `PLACE_ORDER` 彻底绕过 Kill Switch 熔断、单日亏损熔断、并发仓上限与 `_entry_lock`
-- **位置**：`backend/src/binance_bot/engine/trading_engine.py:1197-1241, 846-888`
-- **实测证据与潜在后果**：
-  1. 冒烟实测实证：触发 `KILL_ALL` 后确认 `systemHalted: True`，紧接着发送 `PLACE_ORDER`（`ETHUSDT LONG 0.05`），返回 `BusReply(ok=True, data={'orderId': 'PAPER-3', 'status': 'FILLED', 'price': 2602.08})`——**系统处于熔断停机锁死状态下仍成功开出新仓**！
-  2. 代码审查确认 `_handle_command("PLACE_ORDER")`（L1197-1241）仅检查了 `max_single_order_usdt`，完全未检查 `risk_state["system_halted"]`、`risk_state["daily_breaker_active"]`、`max_concurrent_positions` 及极端负资金费率拦截，且未加 `self._entry_lock`（非 `reduce_only` 开仓可与并发策略扫描竞态突破 3 仓上限）。
-  3. 同时 `_scan_s1_pool`（L846-888）在风控审批与下单阶段也未持有 `self._entry_lock`，与 `_scan_s2_pool`（L1020）不对称，多策略同周期并发扫描或手动干预时可击穿并发持仓上限。
-- **具体修复方案**：
-  1. 在 `PLACE_ORDER` 处理非 `reduce_only` 开仓时强制进入 `async with self._entry_lock:`，首先拦截 `system_halted`（返回 `RISK_HALTED`）与 `daily_breaker_active`（返回 `DAILY_BREAKER_ACTIVE`），并校验并发仓位上限与单币不重复持仓；`reduce_only=True` 仅允许减仓/平仓通行；
-  2. 将 `_scan_s1_pool` 的风控审批与 `place_order` 纳入 `async with self._entry_lock:` 串行化保护，并在锁内重新拉取最新 `snap["raw_positions"]`。
-
-#### `[P0-03]` 风控状态未按运行模式隔离且未防 0 净值毛刺，首次启动/切换 TESTNET·LIVE 或接口毛刺将误触发 Kill Switch 全平实盘
-- **位置**：`backend/src/binance_bot/engine/trading_engine.py:213-233, 622-635, 1141-1185`；`backend/src/binance_bot/core/risk.py:80-108`
-- **实测证据与潜在后果**：
-  1. 复现实证：`BotConfig(paper_initial_usdt=500.0, max_drawdown_pct=20.0)` 下，若以 `300.0` USDT 实盘账户首次启动，或因网络/接口毛刺某次快照返回 `total_equity=0.0`，`evaluate_drawdown_guards` 实测分别输出 `drawdown_pct=40.0, kill_switch_triggered=True` 与 `drawdown_pct=100.0, kill_switch_triggered=True`。
-  2. `_load_persisted_state`（L215-224）在无历史记录时无条件用 `paper_initial_usdt` 初始化 `peak_equity` 与 `daily_start_equity`，未按真实账户净值冷启动初始化；
-  3. `kv_state` 中 `risk_state`、`cooldowns` 均未按 `mode` 隔离（共用键 `"risk_state"`），当用户在设置页从模拟盘（如 `peak_equity=1000`）热切至 `TESTNET`/`LIVE`（如真实净值 `500`）时，`_reinit_runtime` 不重置/切换 `risk_state`，首次 `_monitor_once()` 立即算出 50% 回撤并**误触发 Kill Switch 市价强平实盘全部仓位**。
-- **具体修复方案**：
-  1. 将风控状态与冷却期按模式分键持久化：`risk_state:{mode}`、`cooldowns:{mode}`；首次无记录时在首次成功获取有效账户快照（`total_equity > 0`）后再用真实净值初始化 `peak_equity` 和 `daily_start_equity`；
-  2. 在 `_monitor_once()` 与 `evaluate_drawdown_guards()` 中防御异常零值/负值快照：当 `total_equity <= 0` 且存在活跃持仓或前一次净值远大于 0 时，先标记快照异常并强制二次校验，严禁单次 0 净值毛刺直接拉响 Kill Switch；
-  3. `_reinit_runtime` 切换模式后重新调用 `_load_persisted_state()` 加载目标模式的独立风控状态。
-
-#### `[P0-04]` `BUS_BACKEND=memory` 单进程模式未挂载 `TradingEngine`，零 Redis 入口完全不可用
-- **位置**：`backend/src/binance_bot/gateway/app.py:29-62`；`backend/src/binance_bot/launcher.py:55-93`；`backend/src/binance_bot/bus/memory_bus.py:77-86`
-- **实测证据与潜在后果**：
-  1. `docs/后端方案.md` §7.3 明确要求：`BUS_BACKEND=memory` 时单入口在同一事件循环内挂载 `engine` + `gateway`。
-  2. 实测在 `RUN_MODE=PAPER BUS_BACKEND=memory` 下启动 `gateway`：`GET /api/v1/system/health` 恒返回 `status="DISCONNECTED", engineAlive=false`；`POST /api/v1/strategy/control` 在 8.01s 后返回 `HTTP 504 {"code":"ENGINE_TIMEOUT","message":"","detail":{}}`；`/ws` 订阅无任何行情、账户与日志推送。
-  3. 若运行 `python -m binance_bot.launcher` 且 `BUS_BACKEND=memory`，`launcher.py:69-72` 仍拉起两个独立操作系统子进程，各自持有独立的进程内 `InMemoryBus`，双方彻底失联且无法通信。
-  4. 附带缺陷：`InMemoryBus.send_command`（`memory_bus.py:84`）直接透传 `asyncio.wait_for` 抛出的空消息 `TimeoutError()`，导致网关返回 `message: ""`，违背统一可读错误体契约。
-- **具体修复方案**：
-  1. 在 `gateway/app.py` 的 `lifespan` 中判断 `if env.bus_backend == "memory":` 时，实例化并启动共享同一 `bus` 与 `repo` 的 `TradingEngine`（`await engine.start()`），并在 `finally` 中先停 `ws_hub` 再 `await engine.shutdown()`；
-  2. 在 `launcher.py` 中当 `env.bus_backend == "memory"` 时仅启动单进程网关（避免误拉无通信能力的独立 `engine` 进程导致双引擎抢占 SQLite）；
-  3. `InMemoryBus.send_command` 捕获 `TimeoutError` 并重新抛出带上下文信息的 `TimeoutError(f"引擎处理指令超时 ({action}, timeout={timeout:.1f}s)")`，与 `RedisBus` 完全一致。
-
-#### `[P0-05]` 自选标签与分组双模型冲突导致 `pytest` 门禁失败，且配置重载会静默丢失 `label`/`tagIds`
-- **位置**：`backend/src/binance_bot/gateway/rest_routes.py:143-177`；`backend/src/binance_bot/engine/trading_engine.py:1379-1391`；`backend/src/binance_bot/config/settings.py:166-184, 553-560`；`backend/tests/test_backend_integration.py:504`
-- **实测证据与潜在后果**：
-  1. 运行 `pytest` 实测失败：`tests/test_backend_integration.py:504` 抛出 `IndexError: list index out of range`（`engine.config.watchlist_tags` 为空列表 `[]`）。
-  2. 根因链路清晰：`PUT /api/v1/watchlist`（`rest_routes.py:150-160`）在未传 `groups` 时更新了 `watchlist_tags` 与 `watchlist` 并置 `watchlist_groups=None`；随后 `validate_config(merged)` 触发 `BotConfig.model_post_init`（`settings.py:557-560`），自动迁移并**回填了非空的 `new_cfg.watchlist_groups`**；紧接着 `rest_routes.py:168-174` 把非空 `groups` 发给引擎；引擎 `UPDATE_WATCHLIST`（`trading_engine.py:1380`）命中 `if p.get("groups") is not None:` 分支，直接跳过更新 `self.config.watchlist_tags`！
-  3. 更隐蔽的持久化破坏：`save_config(new_cfg)` 将非空 `watchlist_groups` 写入 `data/config.json` 后，下次重启调用 `load_config()` 再次触发 `model_post_init` 的 `if self.watchlist_groups is not None: self.watchlist = flatten_watchlist_groups(self.watchlist_groups)`，而 `flatten_watchlist_groups`（`settings.py:176-183`）硬编码 `label=""`, `tagIds=[]`, `addedAtTs=0`——**每次重启都会静默清空全部自选备注、标签关联与添加时间**。
-- **具体修复方案**：
-  1. 统一自选数据模型的权威源（若以分组为权威，显式保留每个 symbol 的元数据或同步维护 `watchlist_tags`；若双轨兼容，`rest_routes.py` 仅在客户端显式提交 `body.groups is not None` 时才向引擎传 `groups`，并同时同步 `tags`）；
-  2. `flatten_watchlist_groups` 合并已有 `watchlist` 映射以保留 `label`/`tagIds`/`addedAtTs`，避免重启重载抹除用户数据；
-  3. 修复 `trading_engine.py:1379-1391`，确保 `tags` 与 `groups` 在引擎内存态与落盘配置完全一致，并使 `test_watchlist_rest_and_engine_sync` 回归通过。
-
-#### `[P0-06]` `PaperBroker` `reduce_only` 下单破坏 `client_order_id` 幂等致双倍平仓，且 `takeProfit` 在模拟盘永不触发
-- **位置**：`backend/src/binance_bot/execution/paper_broker.py:139-149, 424`；`backend/src/binance_bot/core/strategy.py:488-589`；`backend/src/binance_bot/engine/trading_engine.py:706-745`
-- **实测证据与潜在后果**：
-  1. **幂等性失效复现实证**：持有 `0.2 ETH` 多单时，用完全相同的 `client_order_id="reduce_dup_001"` 连续两次调用 `place_order(quantity=0.1, reduce_only=True)`，两次均返回 `ok=True`，但实际写入的订单号被 `close_position`（L424）替换为两个全新随机 `b_manual_cls_*`，**原 `client_order_id` 从未入库，导致同一请求重试直接把 0.2 ETH 全部双倍平光**（实测 `remaining_positions=0`）。
-  2. **模拟盘止盈彻底失效复现实证**：持多单 `entry=2000, tp_price=2100`，当 `mark=2200` 时，`evaluate_position_exit` 实测返回 `PositionExitDecision(action='NONE')`。走查确认 `core/strategy.py:488-589` 及 `trading_engine.py:640-750` 全程从未检查 `take_profit` 字段；用户在盘面或下单面板填写的止盈价在模拟盘纯属摆设，永不成交。
-  3. 附带缺陷：`PaperBroker.close_position`（L372-380）签名接收 `side: str | None = None` 却完全未校验 `side == pos["side"]`，传入反向 `side` 仍会误平当前持仓。
-- **具体修复方案**：
-  1. `PaperBroker.close_position` 增加可选 `client_order_id: str | None = None` 参数，当从 `place_order(reduce_only=True)` 转调时透传并持久化 `req.client_order_id`，确保重试命中幂等查重；同时校验 `side` 不为空时必须与 `pos["side"]` 匹配；
-  2. 在 `evaluate_position_exit`（或 `_monitor_once` 的 Paper 分支）补充 `take_profit > 0` 触发判定（`LONG`: `high_check >= tp`，`SHORT`: `low_check <= tp`），触发后执行平仓并记账。
-
-#### `[P0-07]` WebSocket 广播串行发送无超时且订阅 `kline` 同步阻塞 3s，单个慢客户端可拖死全站推送
-- **位置**：`backend/src/binance_bot/gateway/ws_hub.py:85-100, 147-153, 255-298`
-- **实测证据与潜在后果**：
-  1. `_send_json`（L85-90）直接 `await ws.send_text(...)` 无超时控制，且 `_broadcast_channels`（L92-100）和 `PUB_RISK` 分支（L290-296）在 `_fanout_loop` 与 `_ticker_flush_loop` 内对所有客户端**串行 `for ws in ...: await`**。一旦任意一个浏览器标签页后台休眠或网络拥塞导致 TCP 发送缓冲满，该 `await` 将无限挂起，**彻底卡死全站所有客户端的 `ACCOUNT_UPDATE`、`RISK_ALERT`、`KLINE_UPDATE`、`TICKER_UPDATE` 推送**。
-  2. 冒烟实测实证：客户端发送 `SUBSCRIBE ["account", "kline:futures:ETHUSDT:4h", "logs", "backtest"]` 时，`_add_subscription` 处理第 2 个频道 `kline` 时在客户端读循环内同步 `await self.bus.send_command("SUBSCRIBE_CHANNEL", ..., timeout=3.0)`（L147-153），当引擎未就绪或繁忙时直接卡死客户端 3 秒，导致同帧的 `"logs"`、`"backtest"` 订阅延迟 3 秒才注册，直接漏掉 1.2s 内完成的回测进度事件。
-  3. `_fanout_loop`（L265-298）与 `_ticker_flush_loop`（L255-263）均无顶层异常兜底，任何未捕获异常将导致后台任务静默终止，此后所有 WS 客户端彻底失声。
-- **具体修复方案**：
-  1. 为每个 WS 连接分配独立的有界 `asyncio.Queue(maxsize=256)` 与独立发送协程（Writer Task），配合 `asyncio.wait_for(ws.send_text(...), timeout=2.0)`；队列满时对 `TICKER_UPDATE`/`KLINE_UPDATE` 丢旧保新，对慢/卡死客户端主动断连清理，绝不阻塞广播主循环；
-  2. 将 `SUBSCRIBE_CHANNEL` 通知引擎操作异步化（`asyncio.create_task` 或独立后台通知队列），绝不在客户端 WS 消息解析循环内同步等待 3 秒；
-  3. 为 `_fanout_loop` 与 `_ticker_flush_loop` 添加 `except Exception` 告警与自愈重试循环。
-
-#### `[P0-08]` `RedisBus` 消费控制指令未校验 TTL 且不处理 PEL 挂起消息，引擎恢复后会延迟执行已超时的旧下单/平仓指令
-- **位置**：`backend/src/binance_bot/bus/redis_bus.py:249-302`；`docker-compose.yml:7`
-- **实测证据与潜在后果**：
-  1. 网关通过 `send_command(..., timeout=5.0~8.0)` 将 `PLACE_ORDER`/`CLOSE_POSITION`/`KILL_ALL` 写入 `bot:cmd:stream`；若引擎短暂卡顿、断连或重启超过 8 秒，网关已向用户返回 `504 ENGINE_TIMEOUT`（用户可能据此手动补单或放弃）。
-  2. 当引擎随后恢复并调用 `xreadgroup(..., streams={CMD_STREAM: ">"})`（L254-260）时，**完全未检查 `cmd.created_at_ms` 是否已过期**，直接执行几分钟甚至几小时前已超时作废的下单/平仓指令，极易在行情剧烈变化后引发非预期实盘成交或重复下单。
-  3. 此外，`consume_commands` 仅读取 `">"`，若引擎在处理指令中途崩溃未执行 `xack`（L302），该消息将永久滞留在 Redis PEL（Pending Entries List）中永不清理；配合 `docker-compose.yml:7` 的 `--maxmemory 128mb --maxmemory-policy noeviction`，长期堆积或大快照/AOF 逼近上限时 Redis 将直接报 `OOM` 拒绝所有写操作。
-- **具体修复方案**：
-  1. 在 `BusCommand` 中携带 `expires_at_ms`（如 `created_at_ms + int(timeout * 1000) + 2000`），`consume_commands` 收到已过期指令（尤其是交易类 `PLACE_ORDER`/`CLOSE_POSITION`/`CANCEL_*`）时**严禁执行**，直接回复 `COMMAND_EXPIRED` 并 `xack`；
-  2. 引擎启动时通过 `XAUTOCLAIM` / `XPENDING` 清理历史过期 PEL 积压消息并 `xack`，并在 `xadd` 保留 `maxlen=1000` 基础上对 `bot:snap:*` / `bot:cmd:reply:*` 统一设合理 TTL。
-
-#### `[P0-09]` 下单与修改止盈/止损缺方向及格式校验；`UPDATE_TP_SL` 单独改 TP 或清零 SL 在实盘完全失效
-- **位置**：`backend/src/binance_bot/config/schemas.py:178-198`；`backend/src/binance_bot/engine/trading_engine.py:1276-1305`；`backend/src/binance_bot/execution/paper_broker.py:153-201`；`backend/src/binance_bot/execution/binance_broker.py:265-269, 470-535`
-- **实测证据与潜在后果**：
-  1. **方向未校验**：`PlaceOrderRequest` 与 `UpdateProtectionRequest` 未校验 `LONG` 须满足 `slPrice < 参考价 < tpPrice`、`SHORT` 须满足 `tpPrice < 参考价 < slPrice`。实盘反向填值会导致币安条件单报 `-2021 Order would immediately trigger` 或瞬间市价止损。
-  2. **`clientOrderId` 字符集未校验**：`schemas.py:179` 仅限制长度 `4..36`，未按币安规范校验 `^[\.A-Z\:/a-z0-9_-]{1,36}$`，传入空格或中文将触发实盘 `-1100` 拒单。
-  3. **`LIMIT` 缺 `price` 静默变市价**：`PlaceOrderRequest.price` 可为 `None`，提交 `type="LIMIT", price=None` 时，`PaperBroker`（L153）直接绕过限价分支按**市价立即成交**，`BinanceBroker`（L266）发无 `price`/`timeInForce` 的限价单被交易所拒单。
-  4. **实盘 `UPDATE_TP_SL` 逻辑断层**：`trading_engine.py:1286-1303` 仅在 `if sl_in > ZERO:` 时才调用 `broker.set_protection_orders(...)`：
-     - 用户**仅修改止盈 `takeProfit`**（未改 `stopLoss` 或 `stopLoss=None`）时，`sl_in == 0`，实盘根本不会向币安下发 `TAKE_PROFIT_MARKET`，只在本地数据库自欺欺人地改了展示值；
-     - 用户将 `stopLoss` 设为 `0`（清空止损）时，实盘**未撤销交易所端旧 `STOP_MARKET` Algo 单**，前端显示“无止损”，而币安实盘依然挂着旧止损单随时触发。
-- **具体修复方案**：
-  1. 在 `PlaceOrderRequest` 添加 Pydantic `model_validator`：`clientOrderId` 正则校验、`type == "LIMIT"` 时必填 `price > 0`；
-  2. 在 `TradingEngine` 的 `PLACE_ORDER` 与 `UPDATE_TP_SL` 中基于 `order_px`/`mark` 严格校验 `sl`/`tp` 价格方向；
-  3. 拆分 `set_protection_orders` 对 SL 与 TP 的独立增改撤能力：`stopLoss == 0` 明确撤旧 SL Algo 单；仅更新 `takeProfit` 时独立下新 TP 并撤旧 TP（而非依赖 `sl_in > 0`）。
-
-#### `[P0-10]` `core/` 与 SQLite 账本大面积绕过 `Decimal` 使用原生 `float`/`REAL`，`PaperBroker` 未按步进截断且无强平机制
-- **位置**：`backend/src/binance_bot/core/risk.py:1-175`；`backend/src/binance_bot/core/backtest.py:1-686`；`backend/src/binance_bot/data/repository.py:30-34, 72-180`；`backend/src/binance_bot/execution/paper_broker.py:194-250, 553`；`backend/src/binance_bot/engine/trading_engine.py:625, 860, 1028, 1216`
-- **实测证据与潜在后果**：
-  1. 与 `docs/后端方案.md` §2/§6.1“所有资金/价格/数量/费率/盈亏/回撤内部计算全部使用 `Decimal`，严禁裸用 `float`”存在系统性违背：`core/risk.py`（以损定仓、两级回撤熔断）、`core/backtest.py` 全部采用原生 `float` 累加与比较；`repository.py` 将所有金额列建为 SQLite `REAL` 并经 `_num() -> float` 转换，长期高频成交后 `SUM(net_pnl)`、`SUM(fee)` 会产生二进制浮点累计尾差。
-  2. `PaperBroker.place_order` 未调用 `rest.get_symbol_rules` 执行 `floor_step` / `round_tick` 截断（例如自动策略算出的 `qty = Decimal("200") / Decimal("3000") = 0.066666666666...` 直接按无限小数成交），导致模拟盘与实盘最小步进与名义门槛校验口径脱节。
-  3. `PaperBroker` 仅在快照展示时计算 `liquidationPrice`（L553），**从未在价格触及强平价时触发逐仓强平**；在无止损或极端插针下，模拟盘单仓亏损可穿透初始保证金甚至将账户净值打成负数，严重失真。
-- **具体修复方案**：
-  1. 将 `core/risk.py` 的以损定仓与两级回撤计算重构为 `Decimal` 内部运算（保持外部接口兼容或统一接收 `Decimal | float` 并通过 `Decimal(str(x))` 转换，不改变数学公式口径）；
-  2. `PaperBroker` 在下单前接入交易对 `stepSize`/`tickSize` 规范化（无网络时回退默认安全精度），并在 `_monitor_once()` 中为 `PaperBroker` 增加逐仓强平检查（触及 `liquidationPrice` 强制平仓并扣除剩余保证金）；
-  3. SQLite 账本在保持兼容的同时，对精确汇总类查询改用 Python `Decimal` 汇总或将关键账本精度字段迁移为 `TEXT` 定点数字符串存储。
+> ### 实盘上线准入总判定：**严禁上线（NO-GO）**
+> 当前代码库存在 **9 项 P0 级实盘资金与防过拟合阻断缺陷**（涵盖实盘模式护栏被直接绕过、单次 0 净值毛刺 2 秒强平全仓、实盘限价成交仓位裸奔、保护单重试误触发紧急平仓、WS 丢弃关键风控告警、盲测锁箱重叠护栏被绕过等），且 `ruff` / `mypy` / `pytest` 三大工程门禁全部红灯。在 Wave 1 全部 P0 清零并通过定向回归前，**严禁接入任何 `LIVE` 或高额 `TESTNET` 资金**。
 
 ---
 
-### P1（高风险 / 影响稳定性与数据一致性）
+## 2. 分级问题清单
 
-#### `[P1-01]` 实盘 `BinanceBroker` 缺失时钟偏移补偿与 `429` 重试；挂止损重试换 ID、漏撤旧 TP；对账器漏洞多处
-- **位置**：`backend/src/binance_bot/execution/binance_broker.py:130-156, 293-305, 480-535, 725-798`；`backend/src/binance_bot/engine/reconciler.py:44-91`
-- **实测证据与潜在后果**：
-  1. `_signed_request`（L136）直接使用本机 `int(time.time() * 1000)`，未结合 `HealthMonitor` 测得的 `clock_drift_ms` 做时间校准，本机慢/快 > 500ms 即实盘报 `-1021` 拒单；遇 HTTP `429`（L150）直接抛异常未按 `Retry-After` 退避重试。
-  2. `place_order` 异常处理（L293-305）调用 `fetch_order_by_client_id` 反查时若代理刚好断连再抛 `ClientError`，异常直接未捕获溢出，订单永久僵死为 `PENDING`。
-  3. `set_protection_orders`（L480-499）3 次重试每次重新生成不同 `clientAlgoId`（`sl0`/`sl1`/`sl2`），若首次超时但币安已收单，重试会挂出重复止损单；且更新 `take_profit`（L518-534）**从未撤销旧 `take_profit_order_id`**，反复修改会堆积多张孤儿止盈单。
-  4. `fetch_account_snapshot`（L725-734）未拉取 `openAlgoOrders`，实盘挂出的 `STOP_MARKET`/`TAKE_PROFIT_MARKET` 在前端“当前委托”列表完全隐身，且 `cancel_order` 仅调 `DELETE /fapi/v1/order` 无法撤销 Algo 单。
-  5. `PositionReconciler.reconcile_once`（`reconciler.py:44-91`）存在三处漏洞：① 第 1 步发现仓位已平仅发告警，未触发快照刷新/冷却期/平仓盈亏对账；② 第 2 步补挂裸奔兜底止损基于 `entry_price * (1 ± 3%)` 而非 `mark_price`，若实盘浮亏已超 3%，补挂单直接报 `-2021` 失败；③ 第 3 步 `sl_by_sym` 只收集 `STOP_MARKET`，**仓位归零后残留的 `TAKE_PROFIT_MARKET`/`TRAILING_STOP_MARKET` 孤儿单永远不会被清理**。
-- **具体修复方案**：
-  1. 在 `BinanceBroker` 引入动态 `time_offset_ms`（遇 `-1021` 自动同步 `serverTime` 并重试一次）及 `429` `Retry-After` 退避（仅对幂等读及带固定 `clientOrderId` 的请求安全重试）；
-  2. `set_protection_orders` 3 次重试复用同一 `clientAlgoId`（超时反查 `openAlgoOrders`），并在挂出新 TP 后自动撤销旧 `take_profit_order_id`；`fetch_account_snapshot` 合并 `openAlgoOrders` 展示并支持 `cancel_order` 识别撤销 Algo 单；
-  3. `PositionReconciler` 改为收集所有类型 Algo 条件单以彻底清理孤儿单；兜底止损以 `min(entry, mark)`（多单）/ `max(entry, mark)`（空单）做基准防止 `-2021`；发现漂移后回调引擎强制同步状态与补录账本。
+### P0（致命 / 实盘阻断）
 
-#### `[P1-02]` 实盘私有流 `ORDER_TRADE_UPDATE` 忽略自有限价单成交，外部强平/止损账本失真且不触发冷却期
-- **位置**：`backend/src/binance_bot/engine/trading_engine.py:462-502`；`backend/src/binance_bot/execution/binance_broker.py:378-399, 415-456, 798`
-- **实测证据与潜在后果**：
-  1. `trading_engine.py:471` 仅在 `existing is None` 时处理 `ORDER_TRADE_UPDATE`，导致实盘所有自有 `LIMIT` 挂单成交后：`orders.status` 永久停留在 `OPEN`、`fills` 不记账、且开仓时附带的止损保护单永远不会被挂出。
-  2. 实盘仓位若被交易所端 `STOP_MARKET` 或强平触发平仓，`BinanceBroker.fetch_account_snapshot`（L798）会先默默删除 `LIVE_POS_META_KEY[sym]`，而 `_on_user_event`（L486-501）写入的 `closed_pnl` 将 `entry_price` 错写成 `exit_price`（`last_px`）、`open_ts_ms` 错写成 `close_ts_ms`（`hold_sec=0`）、`return_pct=0`、`strategy="exchange"`，且**未记录 S1（4h）/ S2B（12h）止损冷却期**，极易在剧烈波动中被立刻二次开仓连续扫损。
-  3. 实盘手动加仓已有币种时，`binance_broker.py:378-399` 直接覆盖 `meta_map[raw_sym]`，丢弃原均价、原总仓位与累计开仓手续费。
-  4. 实盘 `BinanceBroker.place_order` 使用写死的 `TAKER_EST_FEE_RATE = 0.0005` 估算手续费而非记录币安真实 `commission`，长期与真实账单存在偏差。
-- **具体修复方案**：
-  1. `ORDER_TRADE_UPDATE` 改为按成交唯一键（`tradeId`）幂等落账，覆盖自有订单状态推进、真实手续费回填与限价单成交后自动挂保护单；
-  2. 在删除 `meta_map[sym]` 前，先由 `_on_user_event` 读取其中的 `strategy`/`entry_price`/`opened_at_ms`/`init_stop_loss` 精确计算 `closed_pnl`、收益率并触发对应策略止损冷却期；
-  3. 实盘加仓时按加权均价合并 `entry_price`、累加 `qty` 与 `entry_fee_share`。
+#### `[P0-01]` `PUT /api/v1/settings` 可通过 `config.mode="LIVE"` 彻底绕过实盘确认词、密钥与空仓三重守卫
+- **精准定位**：[rest_routes.py:617-656](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L617-L656)
+- **实证与触发路径**：
+  - `update_settings` 先执行 `merged.update(body.config)`（L619），随后**仅在 `if body.mode:`（L626）内校验** `confirmLiveText == "LIVE"`、API Key/Secret 非空及当前无持仓。
+  - 当请求体为 `{"config": {"mode": "LIVE"}}`（`body.mode` 为 `None`）时，三条红线全部跳过，直接落盘 `bot_settings` 并向引擎发送 `UPDATE_SETTINGS` 切换为 `LIVE` 模式。
+  - **隔离实测输出**：持 `ETHUSDT` 模拟多单且无密钥时，`PUT /settings {"mode":"LIVE"}` 返回 `400 LIVE_CONFIRM_REQUIRED`；改为 `{"config":{"mode":"LIVE"}}` 返回 **`200 OK, returned_mode=LIVE, engine_mode=LIVE`**，引擎立即热切至 `LIVE` 且 `_monitor_loop` 每秒报错崩溃。同时 `env_updates["RUN_MODE"]` 未写入，造成 SQLite 与 `.env` 裂脑。
+- **潜在后果**：前端误传或任意本地脚本调用即可在有持仓、无二次确认情况下将运行态切入真实主网 `LIVE`，引发非预期真金实盘交易或引擎失控。
+- **可直接落地的修复方案**：
+  1. 在 `update_settings` 中先计算 `target_mode = (body.mode or (body.config or {}).get("mode") or current_cfg.mode).upper()`，禁止 `body.config` 静默篡改 `mode`；
+  2. 将 `confirmLiveText == "LIVE"`、实盘 API Key/Secret 非空、当前空仓三项校验改为基于 `target_mode == "LIVE" and current_cfg.mode != "LIVE"` 统一执行，并同步写入 `env_updates["RUN_MODE"] = target_mode`；
+  3. 同步拦截 `body.config` 直接写入未经 `StrategyProfileStore.load_and_verify_profile` 验签的 `active_s1_profile_id`。
 
-#### `[P1-03]` SQLite 账本缺乏多表事务原子性，且全表无 `mode` 隔离导致 `RESET_PAPER` 可误删实盘历史
-- **位置**：`backend/src/binance_bot/data/repository.py:72-180, 244-500, 750-769`；`backend/src/binance_bot/execution/paper_broker.py:251-304, 422-470`；`backend/src/binance_bot/engine/trading_engine.py:1399-1420`
-- **实测证据与潜在后果**：
-  1. `TradingRepository` 每个写方法各自获取 `_write_lock` 并单独 `await conn.commit()`。以 `PaperBroker.close_position`（L422-470）为例，单次平仓依次执行 `_save_wallet`（commit 1）→ `create_order`（commit 2）→ `add_fill`（commit 3）→ `add_closed_pnl`（commit 4）四次独立事务；任意一步异常或强杀进程即造成钱包余额、持仓与盈亏账本永久对不上。
-  2. `orders`、`fills`、`closed_pnl`、`funding_fees`、`transfers` 五张核心账本表均**无 `mode` 字段**（仅 `equity_snapshots` 有 `mode`）。切换 `PAPER`/`TESTNET`/`LIVE` 后，不同环境的资金曲线、今日盈亏、累计手续费全部混算在一起；更严重的是 `reset_paper_ledger`（`repository.py:756`）直接 `DELETE FROM orders/fills/closed_pnl/funding_fees/transfers`，**若库中已有实盘/测试网交易记录会被一并清空**。
-  3. `RESET_PAPER`（`trading_engine.py:1399-1420`）重置 `self.running = False` 时未写入 `kv_state["engine_running"] = False`，重启后引擎会自动恢复运行。
-- **具体修复方案**：
-  1. 在 `TradingRepository` 中新增 `async with repo.transaction():` 统一事务上下文（持 `_write_lock` 执行 `BEGIN IMMEDIATE` → 多表写入 → `COMMIT` / 异常 `ROLLBACK`），将 `orders + fills + closed_pnl + kv_state` 纳入单一原子事务；
-  2. 为核心账本表增加 `mode TEXT NOT NULL DEFAULT 'PAPER'` 列（兼容旧库启动时 `ALTER TABLE` 自动迁移），`get_records_summary`、`query_records` 与 `reset_paper_ledger` 严格按当前 `mode` 隔离过滤；
-  3. `RESET_PAPER` 同步落库 `engine_running=False`。
+#### `[P0-02]` 0 净值毛刺防护被 `BinanceBroker` 5 秒快照缓存击穿，实盘单次异常返回将在 2 秒内误触发 Kill Switch 全平
+- **精准定位**：[trading_engine.py:868-895](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L868-L895)；[binance_broker.py:70,938-947](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L70)
+- **实证与触发路径**：
+  - `_monitor_loop` 每 **1 秒**调用一次 `_monitor_once()`（L1072），`_monitor_once` 调用 `fetch_account_snapshot(price_map)`（默认 `force=False`），而 `BinanceBroker` 对账户快照缓存 **5 秒**（`_snapshot_ttl_sec = 5.0`）。
+  - 一旦币安 REST 返回一次瞬时异常快照 `totalMarginBalance="0"`，该 `0.0` 快照会被缓存 5 秒：第 1 秒 `strike=1`（忽略）→ 第 2 秒读同一缓存 `strike=2`（忽略）→ 第 3 秒读同一缓存 `strike=3` → 直接调用 `evaluate_drawdown_guards(..., 0.0)` 算出 `drawdown_pct=100%` 并调用 `_trigger_kill_switch` 市价全平所有实盘仓位！
+  - **隔离实测输出**：`[POC_ZERO_EQ_CACHE_BYPASS] signed_rest_calls=3 (1 snapshot=3 calls), system_halted=True, close_all_calls=1`。
+- **潜在后果**：币安节点短暂抖动返回一次 `0` 净值即可在 2 秒内将正常盈利的实盘仓位全部市价强平并永久熔断停机。
+- **可直接落地的修复方案**：
+  1. `_monitor_once` 检测到 `cur_equity <= 0.0 and (snap["raw_positions"] or prev_peak > 0.0)` 时，先调用 `self.broker.invalidate_cache()` 并执行带短间隔（如 `await asyncio.sleep(1.0)`）的 `fetch_account_snapshot(price_map, force=True)` 强制刷新核实；
+  2. 仅统计**来自不同强制刷新响应（`force=True` 且有真实 REST 返回）**的连续 0 净值次数，且当存在有效 `raw_positions` 却 `total_equity == 0` 时，直接判定为数据异常拒触发 Kill Switch 并推送 `CRITICAL` 告警，不自动市价砸盘。
 
-#### `[P1-04]` `BinanceRateLimiter` 跨分钟权重不重置且 `418` 封禁期间仍放行请求
-- **位置**：`backend/src/binance_bot/execution/rate_limiter.py:42-79`
-- **实测证据与潜在后果**：
-  1. 复现实证：`rl.update_from_headers({"X-MBX-USED-WEIGHT-1M": "2200"})` 后等待 65 秒再收到 `{"X-MBX-USED-WEIGHT-1M": "10"}`，`rl.used_weight` 仍停留在 **`2200`**！根因在 L46-49：L46-47 先将 `self._window_started_mono = now`，导致 L49 的 `now - self._window_started_mono < 60.0` 永远为 `True`，`else weight` 成为死代码，高水位被永久卡死（直至恰好被 `acquire` 的 `_refill` 清零）。
-  2. 当触发币安 `418 IP Ban`（L54-59）时，`acquire` 仅 `await asyncio.sleep(min(remain, 5.0))` 后便直接 `return` **放行请求继续打向币安**——即使 `priority="normal"` 的扫描请求也不拦截，在币安规则下会导致 IP 封禁时间指数级延长（数小时甚至数天）。
-  3. 权重 >= 90% 时，所有并发扫描协程释放 `_lock` 后统一在窗口末同时醒来形成惊群，瞬间再次打满权重。
-- **具体修复方案**：
-  1. 修复 `update_from_headers`：跨分钟窗口重置时直接置 `self._used_weight = weight`，且若币安返回权重明显低于当前值（说明币安自然分钟已翻转）直接采用最新值；
-  2. `is_banned` 期间对非平仓/风控（`priority != "high"`）请求直接抛出 `RuntimeError("IP_BANNED_CIRCUIT_OPEN")` 熔断拦截，绝不放行加重封禁；
-  3. 90% 限流退避加入随机抖动（jitter）避免惊群。
+#### `[P0-03]` 实盘 `LIMIT` 单异步成交后完全不挂交易所硬止损/止盈单（仓位裸奔），且部分成交丢失仓位数量与手续费
+- **精准定位**：[binance_broker.py:349-364,435-551](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L435-L551)；[trading_engine.py:591-696](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L591-L696)
+- **实证与触发路径**：
+  1. 实盘挂出带 `slPrice`/`tpPrice` 的 `LIMIT` 委托时，`place_order` 返回 `OPEN`、`filled_qty=0`，`req.sl_price` / `req.tp_price` **未落盘到 `orders` 表或 `kv_state`**；
+  2. 当该限价单后续在交易所成交，私有流触发 `_handle_order_trade_update`（[trading_engine.py:654-696](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L654-L696)），代码硬编码写入 `"stop_loss": "0", "take_profit": "0", "stop_order_id": ""`，**全程从未调用 `broker.set_protection_orders(...)`**！
+  3. 若该 `LIMIT` 单分多笔部分成交，首笔执行 `self._protected_limit_cids.add(cid)`（L661），第二笔因 `cid not in self._protected_limit_cids` 为 `False` 被直接跳过，导致 `positions` 表中的 `qty` 和 `entry_fee_share` 少记后续成交。
+  4. **同类部分成交缺陷（`MARKET` 单）**：[binance_broker.py:438-441](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L438-L441) 当市价单同步返回 `PARTIALLY_FILLED`（如成交 50%）时，将 `cid` 加入 `_sync_filled_cids` 并仅按已成交 50% 挂 `STOP_MARKET`；剩余 50% 经 `ORDER_TRADE_UPDATE` 到达时被 `is_sync_filled(cid)`（[trading_engine.py:604](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L604)）直接丢弃，结果 **50% 实盘仓位永久无止损且 `fills` 漏记**。
+  5. 另：[binance_broker.py:446](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L446) `if req.sl_price:` 导致开仓仅设 `tp_price` 不设 `sl_price` 时跳过 `set_protection_orders`，本地却把 `take_profit` 写入 `positions` 造成“假止盈单”。
+- **潜在后果**：实盘限价开仓后长达 30 秒处于 100% 无止损裸奔状态，随后被对账器套用写死 3% 止损并永久丢失用户预设 SL/TP；市价大单拆笔部分成交时一半仓位无止损保护。
+- **可直接落地的修复方案**：
+  1. 在 `orders` 表新增 `sl_price REAL DEFAULT 0`、`tp_price REAL DEFAULT 0`、`meta_json TEXT DEFAULT '{}'` 列（兼容 `ALTER TABLE` 迁移），挂 `LIMIT` 单时持久化预设保护参数；
+  2. `_handle_order_trade_update` 改以成交累计量 `cum_qty` 与 `trade_id`（落库唯一约束 `fills.exchange_trade_id`）去重，彻底移除按整单屏蔽的 `_sync_filled_cids` 与 `_protected_limit_cids`；每当 `cum_qty` 增长且存在预设 `sl_price`/`tp_price` 时按最新持仓总量幂等调用 `set_protection_orders`；
+  3. `binance_broker.py:446` 条件改为 `if req.sl_price or req.tp_price:`，并仅在 `req.sl_price` 挂单失败时触发紧急平仓。
 
-#### `[P1-05]` `MarketDataStore` 进程内锁无法防护多进程写 Parquet，`sync_klines`/`sync_derivatives` 存在中间断档盲区
-- **位置**：`backend/src/binance_bot/data/market_store.py:16, 102-118, 199-255`
-- **实测证据与潜在后果**：
-  1. `_WRITE_LOCK = threading.Lock()`（L16）仅保护单进程内线程。当网关并发处理 `/api/v1/market/klines` 与回测同步、或存在多进程读写同一 `YYYY-MM.parquet` 时：读取-合并-替换存在竞态丢更新风险；在 **Windows NTFS** 上，若 DuckDB 正打开同一 `.parquet` 执行 `read_parquet`，并发 `os.replace(tmp_path, target)` 会直接抛 `PermissionError: [WinError 5/32]`，且 `tmp_path` 未做 `try/finally` 清理导致磁盘残留 `.tmp` 垃圾文件。
-  2. **中间断档盲区**：`sync_klines`（L209-220）仅检查全目录的 `MIN(ts)` 与 `MAX(ts)`。若本地先后缓存过 `2025-01` 与 `2026-12` 两段不连续数据，`min_ts..max_ts` 会掩盖中间长达 22 个月的空洞，后续查询/回测中间区间永远不会补拉，静默返回 0 根 K 线。
-  3. **`sync_derivatives` 缺陷**（L241-253）：仅根据 `open_interest_5m` 的边界决定是否同步，完全不检查 `taker_ratio_5m` 与 `funding_rate` 是否存在或有缺口；且前置补拉时重复拉取整个 `[start_ms, end_ms]` 而非仅缺口段。
-- **具体修复方案**：
-  1. 为每个目标分区文件引入跨进程文件锁（如 `msvcrt.locking` / `fcntl.flock` 或 `filelock` 轻量实现），并在 Windows 上对 `os.replace` 增加短暂重试与 `try/finally` 清理失败 `tmp_path`；
-  2. `sync_klines` 改为在 `[start_ms, end_ms]` 内检查实际条数与相邻时间戳间隔（或逐月检查覆盖完整性），精准识别并补齐中间断档；
-  3. `sync_derivatives` 分别校验 `oi`、`ratio`、`funding` 三类数据集的覆盖区间并独立增量补拉。
+#### `[P0-04]` `BinanceBroker.set_protection_orders` 复用 `clientAlgoId` 重试时遇超时未反查，直接触发误紧急平仓或残留重复止损单
+- **精准定位**：[binance_broker.py:678-704,445-483](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L678-L704)
+- **实证与触发路径**：
+  - `set_protection_orders` 生成固定 `fixed_sl_cid` 后循环 3 次提交 `POST /fapi/v1/algoOrder`。
+  - 若第 1 次请求币安已成功挂单但代理/网络读超时（`TimeoutError`），第 2、3 次携带同一 `clientAlgoId` 重试会被币安以 HTTP 400（重复 `clientAlgoId` / `-4116`）拒绝。
+  - 循环结束后 `new_algo_id` 仍为 `""`，返回 `ProtectionResult(ok=False)`——**全程从未调用 `get_open_algo_orders(raw_sym)` 反查 `fixed_sl_cid` 是否已经生效**！
+  - 调用方 `place_order`（L455）见到 `not prot.ok` 立即执行 `close_position("挂止损单连续失败，紧急市价平仓")`，白白市价平掉刚开的正常仓位、承担双边滑点手续费，且可能遗留刚挂出的 Algo 单。
+- **潜在后果**：实盘开仓遇瞬时回包抖动即反复“刚开就被误紧急全平”，在震荡行情下反复损耗本金。
+- **可直接落地的修复方案**：
+  - 在 `set_protection_orders` 的 `except` 分支内，先调用 `open_algos = await self.get_open_algo_orders(raw_sym)` 检索 `str(a.get("clientAlgoId")) == fixed_sl_cid`；若已存在则提取其 `algoId` 视为成功立即 `break`，仅当确认未挂单时才继续重试。对 `TAKE_PROFIT_MARKET` 同样实施先反查再重试。
 
-#### `[P1-06]` 回测引擎定量口径与交互缺陷：Benchmark 基准错位、S1 吞掉起期、缺资费结算、`asyncMode`/取消不可用
-- **位置**：`backend/src/binance_bot/gateway/backtest_worker.py:48-63, 217-229, 381-470`；`backend/src/binance_bot/core/backtest.py:21, 169, 329, 375`
-- **实测证据与潜在后果**：
-  1. **实测 Benchmark 基准点错位 -14.45%**：冒烟回测返回 `equityCurve[0] = {'ts': 1792886400000, 'equity': 500.0, 'benchmark': 427.7633}`。根因：`backtest_worker.py:48` 使用 `candles[0]["close"]`（200 根预热期起点）作为基准价，而净值曲线从 `candles[200]` 起算，导致基准收益曲线与账户净值起点完全错位。
-  2. **S1 指定 `startTs` 吞掉前 200 根有效区间**：冒烟实测请求 `startTs=1790000000000`（2026-09-22），结果 `startTime` 变成 `2026-10-25 08:00`——`backtest_worker.py:446` 未像 S2（L451）那样在 `startTs` 之前预拉 `200 * step_ms` 预热 K 线，导致用户选定 7 天 1h 区间时会直接因 `< 210` 根报错，长区间则默默丢掉前 200 根。
-  3. **S1 回测漏算资金费率与强平**：`simulate_s1_backtest`（`core/backtest.py:329`）硬编码 `funding_pnl=0.0`，未按 `docs/策略.md` §5 阶段 2 要求接入合约历史资金费率结算，且无逐仓强平判定；此外 `end_idx = len(candles) - 2` 在历史区间回测时会固定丢弃最后一根已闭合 K 线。
-  4. **取消接口与 `asyncMode` 实际不可用**：`BacktestRunRequest.asyncMode` 被 `BacktestManager.run` 完全忽略，`POST /api/v1/backtest/run` 同步阻塞到回测彻底结束才返回 `jobId`，前端无法用接口返回的 `jobId` 调 `POST /api/v1/backtest/cancel/{jobId}`（仅在 Redis 模式下靠提前推送的 WS 进度拿到 `jobId`，而 `BUS_BACKEND=memory` 子进程因 `redis_url=""` 彻底丢弃 `20%..92%` 全部进度）。
-  5. 停机时 `BacktestManager.shutdown()`（L388）在 `async def lifespan` 中同步调用 `self._executor.shutdown(wait=True)`，若存在运行中回测会阻塞网关停机循环。
-- **具体修复方案**：
-  1. `_compute_advanced_stats` 取 `equity_curve[0]["ts"]` 对应的 `candle_close_map[first_ts]` 作为 `base_close`，确保首点 `benchmark == initial_usdt`；
-  2. S1 指定 `startTs` 时前置补拉 `200 * step_ms` 预热 K 线，并接入历史 `funding_rate` 结算与逐仓强平模拟；
-  3. 实现 `asyncMode=True` 立即返回 `{jobId, runId, status: "RUNNING"}` 及查询状态端点（或通过 `multiprocessing.Manager().Queue()` 兼容 `memory` 模式进度推送），停机时 `await asyncio.to_thread(self._executor.shutdown, wait=True, cancel_futures=True)`。
+#### `[P0-05]` `WebSocketHub._enqueue_client` 满队列策略写反，背压时直接丢弃 `RISK_ALERT` / `ACCOUNT_UPDATE` / `PONG`
+- **精准定位**：[ws_hub.py:100-110](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/ws_hub.py#L100-L110)
+- **实证与触发路径**：
+  ```python
+  def _enqueue_client(self, state: _ClientState, payload_text: str, *, droppable: bool = True) -> None:
+      if state.queue.full():
+          if not droppable:
+              return   # <-- 逻辑写反！队列满时直接把不可丢消息 return 丢弃！
+  ```
+  - 当客户端消费稍慢或行情爆发填满 256 槽队列（全部为 `TICKER_UPDATE`/`KLINE_UPDATE`），随后到达的 `RISK_ALERT`（Kill Switch 告警、对账裸奔告警）、`ACCOUNT_UPDATE`、`PONG`（前端心跳）均传 `droppable=False`，命中 `if not droppable: return` 被直接丢弃！
+  - **隔离实测输出**：`[POC_WSHUB_CRITICAL_DROP] queue_size=256, CRITICAL_RISK_ALERT_present=False`。
+  - 叠加隐患：[memory_bus.py:37-46](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/bus/memory_bus.py#L37-L46) `InMemoryBus.subscribe(ALL_PUB_CHANNELS)` 共用单个 256 槽队列，高频行情亦可将未消费的 `PUB_RISK`/`PUB_ACCOUNT` 挤出队列。
+- **潜在后果**：极端插针行情（恰恰最需要风控推送的时刻）前端丢失 Kill Switch 告警、丢失最新持仓快照、丢失 `PONG` 心跳导致误锁交易界面。
+- **可直接落地的修复方案**：
+  1. 在 `_ClientState` 中拆分为**高优队列（`priority_queue`：PONG / ACCOUNT / RISK / BACKTEST / OPTIMIZER，队列满时淘汰旧的同类 `ACCOUNT_UPDATE` 或断开极度卡死客户端）**与**可丢行情队列（`market_queue`：KLINE / TICKER，满时 `get_nowait()` 丢旧保新）**，`_client_writer_loop` 优先消费 `priority_queue`；
+  2. `InMemoryBus` 将控制/风控频道与高频行情频道分离缓冲或不对 `PUB_RISK`/`PUB_ACCOUNT` 执行 FIFO 挤出。
 
-#### `[P1-07]` 配置安全与热更新多处漏洞：代理/Redis 凭据明文泄露、`HTTP_PROXY` 无法清空、网关 REST 不热更新、环境变量覆盖 `.env`
-- **位置**：`backend/src/binance_bot/gateway/rest_routes.py:424-505, 525`；`backend/src/binance_bot/gateway/app.py:33, 81-98`；`backend/src/binance_bot/config/settings.py:453, 610-636`；`backend/src/binance_bot/bus/redis_bus.py:66`
-- **实测证据与潜在后果**：
-  1. **凭据脱敏遗漏**：`GET /api/v1/settings` 将 `proxy`、`redisUrl` 原文明文返回（实测见摘要 1.3），且 `redis_bus.py:66` 与 `launcher.py:68` 直接打入日志。一旦代理带账密（`http://user:pass@host:port`）或 Redis 带密码（`redis://:pwd@host:6379/0`），凭据将在前端接口与日志文件中明文泄露。
-  2. **`HTTP_PROXY` 无法被清空**：`PUT /api/v1/settings`（`rest_routes.py:478-480`）仅写 `BINANCE_PROXY` 与 `HTTPS_PROXY`，未同步更新 `HTTP_PROXY`；而 `EnvSettings.effective_proxy`（`settings.py:453`）回退读取 `self.http_proxy`，导致用户清空代理后旧 `HTTP_PROXY` 依然生效。
-  3. **进程环境变量优先级覆盖 `.env`**：`EnvSettings` 继承 Pydantic `BaseSettings`，操作系统环境变量（`os.environ`）优先级高于 `.env` 文件。若通过 Docker/Shell 环境变量启动（如 `RUN_MODE=PAPER` 或 `HTTPS_PROXY=...`），在页面修改设置并写入 `.env` 后，热重载重新读取 `EnvSettings()` 仍返回旧 `os.environ` 值，修改静默失效。
-  4. **网关 `app.state.rest` 永不热更新**：`PUT /api/v1/settings` 更改代理或切换 `TESTNET`/`LIVE` 后，仅通知引擎重建连接，网关自身的 `app.state.rest` 仍沿用启动时的旧 `proxy` 和 `use_testnet`，导致 `POST /api/v1/settings/test-connection`、`/api/v1/market/klines` 与回测同步持续走旧配置。
-  5. **实盘切换防误切不足**：`rest_routes.py:459-462` 切换 `LIVE` 仅校验 `confirmLiveText == "LIVE"`，未校验当前是否仍有未平持仓，也未校验 `BINANCE_API_KEY`/`BINANCE_API_SECRET` 已非空配置。
-- **具体修复方案**：
-  1. 新增 `mask_url_credentials(url)` 对 `proxy` 与 `redisUrl` 中的 `userinfo@` 做掩码输出并在日志处理器中全局脱敏；
-  2. `PUT /api/v1/settings` 清空代理时同时更新 `HTTP_PROXY`、`HTTPS_PROXY`、`BINANCE_PROXY`，并在更新 `.env` 时同步更新当前进程及引擎相关环境变量覆盖；
-  3. `PUT /api/v1/settings` 后热重建 `request.app.state.rest`（并同步到 `backtest_manager.rest`）；
-  4. 切至 `LIVE` 前强制校验：① `confirmLiveText == "LIVE"`；② 目标实盘 API Key & Secret 均已配置；③ 当前引擎无活跃持仓（或要求显式二次确认）。
+#### `[P0-06]` 盲测锁箱（Holdout Vault）防重叠护栏可被 100% 绕过，且存在并发解封 TOCTOU 竞态与 1-bar 边界泄露
+- **精准定位**：[vault.py:182-187,210-219](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/vault.py#L182-L219)；[ledger.py:308-334,372-415](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/ledger.py#L308-L334)；[orchestrator.py:748-854](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L748-L854)
+- **实证与触发路径**：
+  1. **重叠率护栏被 100% 绕过**：`check_holdout_overlap`（[vault.py:216-219](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/vault.py#L216-L219)）仅计算 `inter / span_a`（新盲测区间长度），而非 `inter / min(span_a, span_b)`。当用户先以 `lookbackMonths=6` 消费 36 天盲测后，再以 `lookbackMonths=24`（盲测 144 天）新建会话，`36 / 144 = 25% <= 50%`，**直接绕过锁定，100% 重复复用已消费盲测数据**！
+     - **隔离实测输出**：`[POC_HOLDOUT_OVERLAP] new_vs_old=0.250 (<=0.50!), old_in_new=1.000`。
+  2. **并发解封 TOCTOU 竞态**：`unseal_holdout`（[orchestrator.py:754-843](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L754-L843)）先读 `audit["status"] == "SEALED"`，**在未原子占锁的情况下**执行数秒的两轮多币种 Holdout 回测，回测结束后才调用 `consume_holdout_audit`。并发双点击会同时进入盲测仿真；若回测中途取消/异常，已读取的盲测信息仍保留 `SEALED` 状态。
+  3. **同指纹建封覆盖问题**：`create_holdout_audit`（[ledger.py:322](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/ledger.py#L322)）使用 `INSERT OR IGNORE` 且仅查 `status='CONSUMED'`，同小时内发起的两个会话共享同一 `dataset_fingerprint` 行，后者静默挂载到前者的审计记录上。
+  4. **1-bar 边界泄露**：`VaultSealedMarketReader(mode="DEV")` 使用 `int(r["ts"]) <= self.dev_end_ms`（[vault.py:187](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/vault.py#L187)），包含开盘于 `dev_end_ms`、收盘于 `dev_end_ms + step_ms` 的 K 线；而 `unseal_holdout` 从 `eval_start_ms=dev_end_ms` 开评（[orchestrator.py:800](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L800)），造成 DEV 与 HOLDOUT 重叠 1 根 K 线。
+- **潜在后果**：用户或自动化流程可反复试探同一段历史盲测区间，彻底瓦解“一次性盲测”防过拟合体系，把伪 Alpha 参数送上实盘。
+- **可直接落地的修复方案**：
+  1. `check_holdout_overlap` 改为对称最大覆盖率：`inter / max(1, min(span_a, span_b))`（覆盖旧盲测超过 50% 或被旧盲测覆盖超过 50% 均拒绝）；`create_holdout_audit` 改为拒绝同指纹已存在任何非失败会话的重复建封（取消 `INSERT OR IGNORE`）；
+  2. `unseal_holdout` 改为**先原子占锁**：在读取任何 Holdout K 线前，执行 `UPDATE opt_holdout_audits SET status='UNSEALING', unsealed_at_ms=? WHERE dataset_fingerprint=? AND status='SEALED'`（`rowcount == 0` 立即抛 `HoldoutVaultError`），完成后置为 `CONSUMED`（异常则置为 `CONSUMED_ERROR`，严禁回滚为 `SEALED`）；
+  3. `VaultSealedMarketReader(mode="DEV")` 改为严格截断收盘时间：`int(r["ts"]) + step_ms <= self.dev_end_ms`（即 `int(r["ts"]) < self.dev_end_ms`），实现与 `eval_start_ms = dev_end_ms` 的零重叠物理隔离。
 
-#### `[P1-08]` 公开流切币/切周期整条断连重连制造监控盲窗；`HealthMonitor` 首跳被 REST 重试阻塞误报引擎失联
-- **位置**：`backend/src/binance_bot/streams/market_ws.py:148-215`；`backend/src/binance_bot/engine/health_monitor.py:45-88`；`data/logs/engine.log:140-156`
-- **实测证据与潜在后果**：
-  1. 生产日志实证（`data/logs/engine.log:140-156`）：2026-12-25 `02:20:40`–`02:21:17` 切币/切周期期间，永续 WS 连续 6 次断连重连（`streams` 8→10→12→10→8→6）。根因：`market_ws.py:155` 只要订阅集变化即 `await ws.close()` 整条重建，造成 400ms–1100ms `!markPrice@arr@1s` 监控盲窗，同时 `HealthMonitor`（L72-86）见 `ws_futures == "connecting"` 瞬间上报 `DISCONNECTED` 触发前端误锁下单。
-  2. 冒烟实测实证：`engine.start()` 完成 300ms 后 `bot:snap:health` 仍为 `None`。根因：`HealthMonitor.tick()`（L45-59）在首次写 `SNAP_HEALTH` 前同步等待 `fetch_server_time_ms()`，网络抖动时 4 次重试可阻塞 10–40 秒，期间 `/api/v1/system/health` 持续误报 `engineAlive: false`。
-  3. 若 `ws_futures == "connected"` 但从未收到首包（`last_futures_ts == 0`），`futures_stale` 判定为 `False` 不会告警。
-- **具体修复方案**：
-  1. 改造 `BinanceMarketWS` 使用币安原生 WS `{"method": "SUBSCRIBE", "params": [...]}` / `{"method": "UNSUBSCRIBE", "params": [...]}` 帧级增量变更订阅，杜绝切币断连；
-  2. `HealthMonitor` 将 `/fapi/v1/time` 校验拆分为独立非阻塞后台任务，确保每 2 秒心跳快照必按时落盘；短暂重连宽限期内不直接翻 `DISCONNECTED`。
+#### `[P0-07]` `TradingEngine` 热切模式遗漏迁移 `drift_monitor.mode`，模拟盘亏损会直接暂停实盘 S1 策略；且冷启动先建 Broker 后读 SQLite 配置
+- **精准定位**：[trading_engine.py:86-102,735-754,1443-1510](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L1443-L1510)；[gateway/app.py:55-76](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/app.py#L55-L76)
+- **实证与触发路径**：
+  1. `TradingEngine.start()`（L739）按启动时模式创建 `self.drift_monitor = PerformanceDriftMonitor(mode=self.mode, ...)`。当用户在设置页热切模式（如 `PAPER` → `LIVE`）触发 `_reinit_runtime`（L1443）时，代码重建了 `broker`/`rest`/`market_ws`/`user_data_ws`/`reconciler` 并更新了 `health_monitor.mode`，**唯独忘记更新/重建 `self.drift_monitor`**！
+  2. 于是 `drift_monitor` 仍在后台用 `mode="PAPER"` 查询 `closed_pnl`，一旦模拟盘曾触发 L2/L3，其 `risk_scale=0.5/0.0` 与 `_pause_strategy_for_drift` 会直接作用于 **`LIVE` 实盘 S1**（反之 `LIVE` 实盘连续亏损也不会被监控）。同时 `_reinit_runtime` 亦未重新调用 `_load_active_s1_profile()`。
+  3. 冷启动裂脑：`TradingEngine.__init__`（L86-102）使用旧 `config.json` 决定了 `self.mode` 并创建了 `self.broker`/`self.rest`，直到 `start()`（L735）才从 SQLite 读取权威配置 `self.config = await self.repo.ensure_bot_config_seeded(self.config)`。若 SQLite `bot_settings` 中的 `mode` 或 `leverage`/`fee_rate` 与 `config.json` 不一致，引擎将用错误的 Broker（如拿着 `PaperBroker` 跑在标称 `LIVE` 的配置上）启动。
+- **潜在后果**：实盘与模拟盘状态串库，实盘策略被模拟盘历史数据误暂停或实盘退化完全失明；重启后可能以错配模式运行。
+- **可直接落地的修复方案**：
+  1. 在 `_reinit_runtime` 中先取消旧 `engine-drift` 任务，按新 `self.mode` 重新实例化 `PerformanceDriftMonitor`、`await self._load_active_s1_profile()`、`await self.drift_monitor.load_state()` 并重新启动 `engine-drift` 任务；
+  2. 在 `TradingEngine.start()` 加载完 SQLite `self.config` 后，若 `self.config.mode.upper() != self.mode` 或参数变化，统一重建 `self.mode`、`self.rest`、`self.broker`（在 `PaperBroker` 下同步 `update_params`），消除 `__init__` 与 SQLite 的配置裂脑。
 
-#### `[P1-09]` 模拟盘资金费率结算存在 `next_funding_ms` 翻页竞态；模拟限价成交写重复订单且不冻结保证金
-- **位置**：`backend/src/binance_bot/engine/trading_engine.py:648-657`；`backend/src/binance_bot/execution/paper_broker.py:165-178, 240, 345-379`
-- **实测证据与潜在后果**：
-  1. `trading_engine.py:650-653` 依赖 `now_ms >= int(mp_info["next_funding_ms"])` 判定资费结算，但币安 `!markPrice@arr@1s` 整点瞬间就会将 `nextFundingTime` 翻到 8 小时后，1 秒轮询极大概率永不命中；且 `last_funding_settled_ts` 仅存内存重启丢失。
-  2. 复现实证：模拟限价单 `lim_dup_001` 成交后，SQLite `orders` 表写入 `('lim_dup_001', 'FILLED')` 与 `('lim_dup_001f', 'FILLED')` 两条重复记录（`paper_broker.py:349-369`），且挂单记录的 `exchange_order_id`（`PAPER-{cid[-8:]}`）与 `wallet["open_orders"]` 主键（`PAPER-{db_id}`）不一致。
-  3. `paper_broker.py:240` 计算 `used_margin` 未计入挂单冻结保证金，可超额挂出远超余额的限价委托。
-- **具体修复方案**：
-  1. 在模拟持仓中持久化 `tracked_next_funding_ms` 与最近费率，一旦当前时间跨过或推送值翻页即结算并更新；
-  2. 模拟限价成交改为就地更新原 `client_order_id` 订单并统一 `order_id` 命名；计算可用保证金时扣除 `open_orders` 冻结保证金与预估手续费。
+#### `[P0-08]` `load_env_settings()` 让 `.env` 无条件压过进程 `os.environ`，破坏隔离实测与容器环境注入（易误连实盘）
+- **精准定位**：[config/settings.py:648-656](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/config/settings.py#L648-L656)
+- **实证与触发路径**：
+  - `load_env_settings()` 显式读取 `PROJECT_ROOT / ".env"` 中的 `UI_EDITABLE_ENV_KEYS` 并作为**最高优先级位置/关键字参数**传给 `EnvSettings(**overrides)`，直接覆盖了 Pydantic `BaseSettings` 原生的“进程环境变量 > `.env` 文件”优先级。
+  - **隔离实测输出**：`[POC_ENV_OVERRIDE] os.environ=TESTNET, .env=PAPER -> loaded.run_mode=PAPER`。
+  - 反向场景更致命：一旦宿主机 `.env` 处于 `RUN_MODE=LIVE` 并填有主网 API Key，运维或测试在同机设置 `RUN_MODE=PAPER BOT_DATA_DIR=/tmp/test` 启动隔离实例，**`load_env_settings()` 会静默忽略 `RUN_MODE=PAPER`，直接以 `LIVE` + 真实主网密钥启动！**
+- **潜在后果**：隔离测试、CI 或 Docker 覆盖环境变量时静默连上真实币安主网，造成资金风险；同时 `update_env_file` 无条件写 `PROJECT_ROOT / ".env"` 会污染宿主生产配置。
+- **可直接落地的修复方案**：
+  1. 区分“启动注入环境”与“运行时热改持久化”：仅在 `os.environ` 中不存在显式覆盖（或新增 `BOT_ENV_PATH` 环境变量且默认跟随 `BOT_DATA_DIR` / `PROJECT_ROOT`）时采用 `.env`；对于 UI 热更新，直接写 `.env` 并同步写 `os.environ`（[settings.py:712-717](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/config/settings.py#L712-L717) 已有此逻辑），无需让 `dotenv_values` 反向压过 `os.environ`；
+  2. 当 `BOT_DATA_DIR` 被显式指定且 `BOT_ENV_PATH` 未指定时，默认将 `ENV_PATH` 隔离至 `DATA_DIR / ".env"`，防止测试/沙箱污染仓库根目录 `.env`。
 
-#### `[P1-10]` 策略二 OI/买卖比缺失时间戳连续性校验，`_scan_s2_pool` 静默吞异常，`S1`/`S2B` 移损忽略实盘失败结果
-- **位置**：`backend/src/binance_bot/core/strategy.py:348-356, 424-431`；`backend/src/binance_bot/engine/trading_engine.py:727-741, 833-841, 1066`
-- **实测证据与潜在后果**：
-  1. `evaluate_s2a_entry`/`evaluate_s2b_entry` 以数组下标 `oi_values[-4]`、`-13`、`-24:` 隐式假设 5m 序列零缺失，遇数据断档或陈旧缓存会算出失真增跌幅。
-  2. `_scan_s2_pool`（L1066）`await asyncio.gather(..., return_exceptions=True)` 完全丢弃返回值，候选池单币异常全部无声吞没。
-  3. `trading_engine.py:727-741`（2B 分批止盈后移保本）与 `833-841`（S1 追踪移损）调用 `set_protection_orders` 后均未校验 `prot.ok`，实盘拒单时仍覆盖本地止损并输出“止损移至 XXX”虚假日志。
-- **具体修复方案**：
-  1. 对传入 S2 的 OI/买卖比序列校验最新时间戳新鲜度与间隔连续性；
-  2. 遍历 `_scan_s2_pool` 的 `gather` 结果，透传 `CancelledError` 并按 `symbol` 记录警告日志；
-  3. 严格检查 `prot.ok`，失败时推送 `RISK_ALERT` 且不修改本地止损值。
-
-#### `[P1-11]` 前后端契约多处偏差与缺口：S2 历史策略名错配、422/404 错体不统一、`fills` 筛选漏平仓单、缺 `response_model`
-- **位置**：`backend/src/binance_bot/gateway/backtest_worker.py:415-420, 480`；`backend/src/binance_bot/gateway/app.py:81-98`；`backend/src/binance_bot/gateway/rest_routes.py:242-267, 309`；`backend/src/binance_bot/data/repository.py:617-627`；`backend/src/binance_bot/config/schemas.py:165, 242`
-- **实测证据与潜在后果**：
-  1. `backtest_worker.py:415-420` 入库把 `s2_oi_funding` 改写为 `s2_both`/`s2a_squeeze_long`/`s2b_exhaustion_short`，导致前端历史抽屉按策略二筛选全部消失、回填参数误切为策略一（与 `FRONTEND_GLOBAL_AUDIT.md` `[P0-02]` 吻合）。
-  2. `gateway/app.py` 未捕获 `RequestValidationError`（422）与 `HTTPException`（404/405），返回原生 `{"detail": ...}` 而非统一 `{"code","message","detail"}`；500 处理器直接暴露 `str(exc)`。
-  3. 复现实证：`query_records(tab="fills", side="LONG")` 仅返回 `OPEN_LONG`，漏掉所有 `CLOSE_LONG`/`PARTIAL_LONG`。
-  4. `rest_routes.py:309` 策略一周期 Schema 漏 `"1d"`；5 个交易变更接口均缺 `response_model`（`DELETE /orders/{id}` 成功返回空 `{}`）；`TradingSnapshotDTO` 缺 `watchlistGroups`；`/records/list` 与 `/settings.config` 为 `snake_case` 与全局 `camelCase` 混用。
-- **具体修复方案**：
-  1. `backtest_runs.strategy` 保持原始 `"s2_oi_funding"`（子策略存 `config_json`）；
-  2. `app.py` 补全 422/404 统一错误处理器并对 500 消息脱敏；
-  3. 修正 `repository.py:618-625` 方向过滤覆盖 `OPEN_*`/`CLOSE_*`/`PARTIAL_*`；补齐 `"1d"`、交易变更端点 `response_model` 与 `watchlistGroups`。
-
-#### `[P1-12]` 静态门禁全红（`mypy` 4 错 / `ruff` 44 错）与核心风险路径测试盲区
-- **位置**：`backend/src/binance_bot/config/settings.py:273`；`backend/src/binance_bot/launcher.py:70,72,89`；`backend/tests/test_backend_integration.py`
-- **实测证据与潜在后果**：
-  1. `mypy src/binance_bot` 4 处真实类型错误：`settings.py:273`（`int(Any | int | None)`）与 `launcher.py:70,72,89`（`Popen(**dict[str, int])` 不匹配 overload）；`ruff check .` 共 44 处报错（见摘要 1.1）。
-  2. 现有 20 个单测完全未覆盖 `RedisBus` Stream/超时、`WebSocketHub` 订阅/节流/断连、`BacktestManager` Windows `spawn` 执行与取消、`PositionReconciler` 补挂与孤儿清理、`HealthMonitor` 断流与时钟偏移、`BinanceRateLimiter` 跨分钟/418、`PaperBroker` 限价/资费/止盈及 `BinanceBroker` `ACK` 响应。
-- **具体修复方案**：修复上述 4 处 `mypy` 与 44 处 `ruff` 报错，并按风险路径补齐 8 大模块自动化单测与冒烟测试。
-
-#### `[P1-13]` 告警通知器 `webhook_override` 渠道识别错位且未实现 Telegram，`UserDataWS` 缺 JSON 容错与限频管控
-- **位置**：`backend/src/binance_bot/engine/notifier.py:33-52`；`backend/src/binance_bot/streams/user_data_ws.py:114-145`
-- **实测证据与潜在后果**：
-  1. `AlertNotifier._build_payload`（L34）按 `self.webhook_url` 而非 `target` 判断飞书/钉钉格式，使用 `webhook_override` 测试未保存地址时协议错位；宣称支持但实际未适配 Telegram Bot API `sendMessage`（缺 `chat_id`）。
-  2. `user_data_ws.py:139` 调用 `json.loads` 无 `JSONDecodeError` 容错，畸形帧会触发整条私有流重连；`_keepalive_loop` 固定 30m 休眠未在重连换 key 后重置，且 `listenKey` 请求未走 `BinanceRateLimiter`。
-- **具体修复方案**：`_build_payload` 改为基于 `target` 判断并补充 Telegram 适配；`user_data_ws.py` 增加 JSON 容错、接入共享限频器并在重建 `listenKey` 后重置续期计时。
+#### `[P0-09]` 回测引擎关闭回撤熔断（`enableDrawdownGuard=False`）必现 `KeyError` 崩溃
+- **精准定位**：[core/backtest.py:254-260,459,525,665-671,829](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/core/backtest.py#L254-L260)
+- **实证与触发路径**：
+  - `simulate_s1_backtest`（L254-260）与 `simulate_s2_backtest`（L665-671）初始化 `risk_state` 字典时均**漏写 `"daily_breaker_active": False`**；
+  - 当用户在回测面板取消勾选“启用回撤熔断”（`enableDrawdownGuard=False`）时，`evaluate_drawdown_guards` 被跳过，`risk_state` 永远不会获得该键，循环首根 K 线执行 `not risk_state["daily_breaker_active"]`（L459 / L525 / L829）即崩溃。
+  - **隔离实测输出**：`[POC_DD_GUARD_S1] CRASHED: KeyError: 'daily_breaker_active'`；`[POC_DD_GUARD_S2] CRASHED: KeyError: 'daily_breaker_active'`。
+- **潜在后果**：回测功能核心开关完全不可用，且在 `asyncMode=True` 下产生未捕获后台协程异常致前端永久卡死 `RUNNING`。
+- **可直接落地的修复方案**：
+  - 在 `core/backtest.py`（L254、L665）及 `optimizer/portfolio_sim.py`（L372）的 `risk_state` 初始字典中补全 `"daily_breaker_active": False, "kill_switch_triggered": False`，并将读取处统一防御性改为 `bool(risk_state.get("daily_breaker_active"))`。
 
 ---
 
-### P2（打磨与优化）
+### P1（高危 / 影响资金安全、算法可信度与系统稳定性）
 
-#### `[P2-01]` 超大单体文件与职责耦合
-- **位置**：`trading_engine.py`（1,434 行）、`binance_broker.py`（882 行）、`repository.py`（721 行）、`paper_broker.py`（720 行）、`rest_routes.py`（568 行）
-- **实测证据与潜在后果**：`TradingEngine` 集 WS 回调、风控监控、策略扫描、指令路由、热重载与统计缓存于一身；`rest_routes.py` 直接实例化 `BinanceBroker`/`AlertNotifier` 并编排落盘，改动耦合面大。
-- **具体修复方案**：将 `trading_engine.py` 拆分为 `command_handler.py`、`scanner.py`、`position_monitor.py` 与轻量化中枢；`rest_routes.py` 按域拆分路由模块。
+#### `[P1-01]` `PerformanceDriftMonitor` 存在三大逻辑失效：滑点检测恒为 0、硬编码 500U 误停 1500U 实盘、人工重置后 5 分钟必回弹
+- **精准定位**：[drift_monitor.py:86-100,112-190,247-270](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/drift_monitor.py#L86-L190)；[binance_broker.py:428](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L428)；[paper_broker.py:440](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/paper_broker.py#L440)
+- **实证与触发路径**：
+  1. **滑点检测彻底死代码**：SQL 比较 `fills.price` 与 `orders.price`（L175），但 `BinanceBroker.place_order`（L428）与 `PaperBroker._execute_open_fill`（L440）在成交后均将 `orders.price` 写成真实成交价 `avg_price`/`fill_price`，与 `fills.price` 完全相等！实测 1.0% 真实滑点检出 **`avgSlippageRate = 0.0`**。
+  2. **500U 硬编码误停 1500U 实盘**：L166 硬编码 `eq_base = 500.0` 计算策略回撤。面向 1500 USDT 主网账户时，仅 76 USDT 正常回撤（5.07%）即被算成 `15.2% > 15.0%`，**直接触发 L3 自动停掉实盘 S1 策略**！实测输出：`[POC_DRIFT_BUGS] actual_slip=1.0% -> detected_avg_slip=0.0, strat_dd_on_1500U=20.24%, level=PAUSED`。
+  3. **人工 `reset()` 5 分钟后必然回弹**：`reset()`（L86-100）仅把内存/状态改回 `NORMAL`，未持久化 `resetAtTs` 游标。5 分钟后 `run_loop` 再次查全量历史 `closed_pnl`（无 `close_ts_ms > resetAtTs` 过滤），立即重新命中历史连亏/回撤反弹回 `PAUSED`！实测输出：`[POC_DRIFT_RESET_BOUNCE] after reset() -> next evaluate_once() level=PAUSED`。
+  4. 另：Page-Hinkley 偏移量 `delta = b_exp_r - 0.5 * b_std_r` 在默认 `b_exp_r=0.15, b_std_r=1.2` 时为 `-0.45`，导致每笔亏 `-0.4R` 时 `delta - rv = -0.05 < 0`，统计量永不累积（无法捕捉缓慢负期望漂移）。
+- **潜在后果**：退化监控在大仓位账户误停正常策略、在真高滑点环境完全失灵、且人工复盘解锁无效。
+- **可直接落地的修复方案**：
+  1. 在 `orders` 表增加 `signal_price REAL DEFAULT 0` 记录下单前参考价（不被成交均价覆盖），滑点计算改为 `abs(f.price - o.signal_price) / o.signal_price`；
+  2. `eq_base` 改取当前模式真实账户起始净值（如最新 `equity_snapshots` 或 `risk_state.peak_equity`）；
+  3. `reset()` 持久化 `resetAtTs = now_ms`，`evaluate_once()` 仅统计 `close_ts_ms > resetAtTs` 的新交易（激活新参数包时亦自动重置游标）；
+  4. Page-Hinkley 改为监测期望低于容忍阈值 `delta = max(0.0, b_exp_r - 0.25 * b_std_r)` 或直接以 `0.0` 为零期望基准累加 `max(0.0, (b_exp_r - 0.15) - rv)`。
 
-#### `[P2-02]` `launcher.py` 守护策略脆弱，`RedisBus` 缺启动重试且 `InMemoryBus` 队列无界
-- **位置**：`backend/src/binance_bot/launcher.py:76-94`；`backend/src/binance_bot/bus/redis_bus.py:52-66, 194-213`；`backend/src/binance_bot/bus/memory_bus.py:33-37`
-- **实测证据与潜在后果**：`engine_restarts` 永不清零；`gateway` 退出（L92）直接跳出主循环并**顺带终止仍在护盘的 `engine`**；`RedisBus.connect()` 无启动重试，每次 `send_command` 均新建/关闭 `pubsub` 连接；`InMemoryBus.subscribe` 队列无界存在积压 OOM 风险。
-- **具体修复方案**：引擎连续稳定运行满 10 分钟重置重启计数，网关异常退出独立拉起不牵连引擎；`RedisBus.connect()` 增退避重试；`InMemoryBus` 订阅队列设 `maxsize` 满时丢旧保新。
+#### `[P1-02]` WFA 样本外拼接曲线在指标计算前被下采样，夏普/索提诺虚高 41%~100%，且邻域高原跳过 2x 滑点压测虚高评分
+- **精准定位**：[portfolio_sim.py:634,704-715,778,826-830](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/portfolio_sim.py#L634)；[orchestrator.py:559-569](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L559-L569)
+- **实证与触发路径**：
+  1. `simulate_s1_portfolio` 在返回时即对每折曲线调用 `_downsample_curve(equity_curve, max_points=360)`（L634）。对于标准 30 天 1h OOS 折（720 根），曲线被压缩一半（间距变为 2h）；60 天 OOS 折（1440 根）间距变为 4h。
+  2. `run_wfa_evaluation` 直接拼接这些下采样曲线并传入 `_merge_fold_metrics` → `_compute_metrics`，而 `_compute_metrics` 仍按原始 `step_ms`（1h）年化（`sqrt(8760)`）！结果单步收益均值放大 $k$ 倍、标准差放大 $\sqrt{k}$ 倍，**Sharpe 与 Sortino 系统性虚高 $\sqrt{k}$ 倍（30d 折虚高 +41.4%，60d 折虚高 +100%！）**，且最大回撤漏掉下采样丢弃的谷底。
+  3. WFA 折切分（[portfolio_sim.py:663-666](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/portfolio_sim.py#L663-L666)）设 `oos_s = is_e` 且 `cursor += eff_step`，配合闭区间 `eval_start_ms <= ts <= eval_end_ms`，导致每折 `IS` 与 `OOS` 及相邻 `OOS` 折交界点重复评估 1 根 K 线，并在每折末尾强制平仓（`"窗口期末盯市结算"`）人为制造额外交易数灌水 `closedTrades`。
+  4. 高原邻域评估（[orchestrator.py:559](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L559)）传 `compute_stress=False`，此时 `portfolio_sim.py:829` 把 `doubleSlippageReturnPct` 填成 **1x 滑点收益**，使 `compute_single_utility` 给全部邻域点虚高打分，掩盖孤岛尖峰并拉低 `spikePenalty`。
+- **潜在后果**：劣质/过拟合参数被虚高夏普与邻域分误送过 `PromotionGate`。
+- **可直接落地的修复方案**：
+  1. `simulate_s1_portfolio` 返回原始全分辨率 `rawEquityCurve` 供 `run_wfa_evaluation` 拼接计算指标与真实最大回撤，仅在最终持久化/前端返回层调用 `_downsample_curve`；
+  2. WFA 折边界改为左闭右开 `[eval_start_ms, eval_end_ms)`，消除边界 K 线重复；期末未平仓位按盯市计入 `final_equity` 但不记入 `closedTrades` 笔数门槛；
+  3. 邻域效用计算显式剔除 `ret_2x` 项（或对中心点与邻域采用完全同口径的 1x 效用比较），避免中心点用 2x 而邻域用 1x 的不对称偏差。
 
-#### `[P2-03]` SQLite 复合索引缺失与 `logs`/`equity_snapshots` 无限增长
-- **位置**：`backend/src/binance_bot/data/repository.py:110-180`；`backend/src/binance_bot/engine/trading_engine.py:755-767`
-- **实测证据与潜在后果**：`closed_pnl` 缺 `(symbol, close_ts_ms)`/`(strategy, close_ts_ms)`，`funding_fees` 缺 `(symbol, ts_ms)`，`logs` 缺 `(level, ts_ms)`；`equity_snapshots` 每分钟落盘年增 ~52.5 万行且无清理策略。
-- **具体修复方案**：补齐上述复合索引；增加每日低峰期清理/降采样任务（`logs` 保留 30 天，`equity_snapshots` 7 天前按小时聚合）。
+#### `[P1-03]` 实盘运行态多处执行器与风控边角漏洞：`start()` 漏传对账回调与限频器、杠杆热改不生效、暂停 S1 中断持仓移损、实盘平仓与交易所止损竞态
+- **精准定位**：[trading_engine.py:757-776,989-1006,1085,1596,1770](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L757-L776)；[binance_broker.py:249-269,553-605](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L249-L269)；[reconciler.py:74-80](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/reconciler.py#L74-L80)
+- **实证与触发路径**：
+  1. **启动漏传回调与限频器**：`TradingEngine.start()` 创建 `BinanceUserDataWS`（L757）未传 `rate_limiter=self.rate_limiter`；创建 `PositionReconciler`（L768）未传 `on_position_disappeared=self._on_position_disappeared`（仅 `_reinit_runtime` 传了），正常实盘启动时仓位外部平仓后对账器不会触发快照刷新与清理。
+  2. **热改杠杆对实盘无效**：`UPDATE_SETTINGS`（L1770）未更新 `BinanceBroker.leverage` 且未清空 `BinanceBroker._margin_ready`（[binance_broker.py:249-269](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L249-L269)），修改杠杆后已交易币种仍沿用旧杠杆。
+  3. **暂停 S1（含 L3 退化自动暂停）同步停止已有仓位追踪移损**：`_pause_strategy_for_drift` 置 `enable_s1_donchian=False`，而 `_scan_s1_pool` 首行即 `if not self.config.enable_s1_donchian: return`（L1085），导致已有 S1 持仓丧失保本与 ATR 追踪移损。
+  4. **实盘 `_monitor_once` 与交易所原生 `STOP_MARKET` 竞态**：[trading_engine.py:989-993](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L989-L993) 在 `LIVE`/`TESTNET` 下对已挂交易所 `STOP_MARKET`/`TAKE_PROFIT_MARKET` 的持仓仍由软件秒级触发 `close_position` 市价平仓，与交易所条件单同毫秒竞争成交，易引发 `-2022 ReduceOnly Order is rejected` 或部分成交与私有流账本冲突。
+  5. **`reconciler.py:74` 不校验止损单数量**：`if sym in sl_by_sym: continue` 仅检查存在性，若加仓或部分成交导致止损单 `quantity < pos.qty`，对账器静默放行，超出部分裸奔。
+  6. **手动 `reduceOnly` 减仓受单笔名义上限误拦截**：[trading_engine.py:1596](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L1596) 未对 `reduce_only=True` 豁免 `max_single_order_usdt`，仓位盈利膨胀超 500U 时用户无法通过减仓单平仓；实盘 `BinanceBroker.place_order(reduce_only=True)` 全平后亦未清理 `positions` 元数据及残留 Algo 单。
+- **潜在后果**：实盘杠杆错配、老仓失去追踪保护、平仓被风控限额卡死或与交易所止损竞态出错。
+- **可直接落地的修复方案**：
+  1. 补齐 `start()` 中 `BinanceUserDataWS(..., rate_limiter=self.rate_limiter)` 与 `PositionReconciler(..., on_position_disappeared=self._on_position_disappeared)`；
+  2. `BinanceBroker` 新增 `update_leverage(leverage)` 并清空 `_margin_ready`；`UPDATE_SETTINGS` 同步调用；
+  3. 将“已有 S1 持仓的保本/追踪移损”从 `_scan_s1_pool` 拆出独立运行（不受 `enable_s1_donchian=False` 或 `running=False` 阻塞，只要有 S1 持仓即持续护盘）；
+  4. 在 `LIVE`/`TESTNET` 下，若持仓已存在有效 `stop_order_id`/`take_profit_order_id`，`_monitor_once` 对硬止损/固定止盈给予短宽限期（如 2s 确认交易所未触发再兜底），避免与交易所条件单同毫秒抢单；
+  5. `reconciler.py` 比对 `sum(sl.quantity) >= pos.qty * 0.99`，不足即重建全量止损单；`PLACE_ORDER` 对 `reduce_only=True` 豁免 `max_single_order_usdt`，`BinanceBroker.place_order(reduce_only=True)` 全平后同步清理 `positions` 与 `cancel_all_algo_orders`。
 
-#### `[P2-04]` 结构化日志缺全局敏感信息脱敏处理器与统一交易上下文
-- **位置**：`backend/src/binance_bot/logging_setup.py:18-68`；`backend/src/binance_bot/engine/trading_engine.py`
-- **实测证据与潜在后果**：`structlog` 处理器链无密钥/代理账密/签名脱敏过滤器；大量日志将 `symbol` 混写在消息文本中，未结构化绑定 `client_order_id`/`strategy`/`symbol`。
-- **具体修复方案**：在 `logging_setup.py` 新增 `redact_secrets_processor`；交易与风控路径统一绑定 `symbol`、`client_order_id`、`strategy`。
+#### `[P1-04]` `StrategyProfileStore` 多包同时 `ACTIVE` 且 `ACTIVATE_PROFILE` 吞掉篡改异常仍返回成功
+- **精准定位**：[profiles.py:232-243](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/profiles.py#L232-L243)；[trading_engine.py:716-724,1798-1803](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L1798-L1803)；[rest_routes.py:926-933](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L926-L933)
+- **实证与触发路径**：
+  1. `mark_profile_active`（[profiles.py:238](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/profiles.py#L238)）只将新包设为 `'ACTIVE'`，从未将同策略旧 `'ACTIVE'` 包降级为 `'CANDIDATE'`/`'ARCHIVED'`。实测输出：`[POC_MULTI_ACTIVE] statuses=[('a650af', 'ACTIVE'), ('f285f0', 'ACTIVE')]`。
+  2. `ACTIVATE_PROFILE`（[trading_engine.py:1798-1803](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L1798-L1803)）先落库篡改后的 `profileId`，再调用 `_load_active_s1_profile()`——后者捕获并吞掉 `ProfileTamperedError`！结果指令返回 `BusReply(ok=True)`，数据库却永久残留被篡改的 `active_s1_profile_id`。实测输出：`[POC_TAMPER_SWALLOWED] reply_ok=True, active_id=..., s1_enabled=False`。
+  3. 激活新参数包时既未检查是否存在 S1 活跃仓位（热切换中途改变在途仓位追踪参数），也未重置 `drift_monitor` 基线统计游标，且网关与引擎重复写两次 `save_bot_config(..., source="activate_profile")`。
+- **潜在后果**：参数包状态混乱、被篡改包静默入库、旧包退化状态污染新包上线。
+- **可直接落地的修复方案**：
+  1. `mark_profile_active` 在同一事务内先执行 `UPDATE strategy_profiles SET status = 'CANDIDATE' WHERE strategy = ? AND status = 'ACTIVE' AND profile_id != ?`；
+  2. `ACTIVATE_PROFILE` 先验签再更新 `config`；若验签失败直接返回 `BusReply(ok=False, error_code="PROFILE_TAMPERED")` 且不落库；切换成功后同步重置 `drift_monitor` 游标并去除引擎侧重复 `save_bot_config`。
 
-#### `[P2-05]` 虚拟环境残留旧依赖与死代码/无入口命令清理
-- **位置**：`backend/pyproject.toml`；`backend/src/binance_bot/engine/trading_engine.py:1399`；`.venv`
-- **实测证据与潜在后果**：`.venv` 残留 `Flask 3.1.3`、`Jinja2 3.1.6`、`Werkzeug 3.1.9`、`ccxt 4.5.98`、`requests 2.34.2` 及 `binance-bot.exe`；`RESET_PAPER` 指令无 REST 端点暴露；`pyproject.toml` 未显式固化 `[tool.ruff.lint]` 规则集。
-- **具体修复方案**：按需暴露 `POST /api/v1/trading/paper/reset` 或清理死分支；重建洁净 `.venv`；在 `pyproject.toml` 固化 Ruff 规则。
+#### `[P1-05]` `PaperBroker` `reduce_only` 忽略方向与 `LIMIT` 类型，且模拟限价撮合可击穿单日熔断与最大持仓数
+- **精准定位**：[paper_broker.py:217-237,550-601](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/paper_broker.py#L217-L237)；[trading_engine.py:863-868](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L863-L868)
+- **实证与触发路径**：
+  1. `PaperBroker.place_order` 在 `if req.reduce_only:`（L217）直接转调 `close_position(..., ratio)`，未传 `side` 校验相反方向，也未处理 `order_type == "LIMIT"`。
+  2. **隔离实测输出**：持 `ETHUSDT LONG` 时发 `reduce_only=True, side="BUY", type="LIMIT", price=2500` → `[POC_PAPER_RO_BUG] ok=True, status=FILLED, fill_px=2000.0, rem_qty=0.1`（同向限价挂单被错误按当前市价平掉半仓）。
+  3. `_monitor_once` 调用 `check_pending_orders(price_map)`（[trading_engine.py:864](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L864)）时未检查 `daily_breaker_active` 与 `len(positions) >= max_concurrent_positions`，模拟限价单成交可突破最大并发持仓上限。
+- **潜在后果**：模拟盘与实盘行为严重背离，误导策略与手动操作验证。
+- **可直接落地的修复方案**：
+  1. `reduce_only=True` 必须校验下单方向与持仓相反（`LONG` 仅允许 `SELL`/`SHORT`，`SHORT` 仅允许 `BUY`/`LONG`）；`LIMIT` 减仓单入挂单簿等待触价而非市价即成；
+  2. `check_pending_orders` 传入 `max_positions` 与 `can_open` 标志，熔断或满仓时拒绝撮合非减仓限价单。
 
-#### `[P2-06]` 跨平台与边界细节：`backtest.py` 时区混用、`1M` 固定 30 天步长、`market_store` 临时文件泄漏
-- **位置**：`backend/src/binance_bot/core/backtest.py:21`；`backend/src/binance_bot/data/market_store.py:72, 115-118`；`backend/src/binance_bot/execution/binance_rest.py:216`
-- **实测证据与潜在后果**：`_fmt_ts` 用本地时区而 `_utc_date` 用 UTC，跨时区报告不一致；`TIMEFRAME_MS["1M"]` 固定 30 天在 31 天月分页可错位；Parquet 写入失败未清理 `tmp_path`。
-- **具体修复方案**：统一 `_fmt_ts` 为 UTC；`1M` 分页推进改为 `last_ts + 1`；`tmp_path` 加 `try/except` 清理。
+#### `[P1-06]` AI Chat Agent / Advisor 存在 SSE 拆包吞汉字、全线忽略代理、未限长 `context` 注入 System Prompt 与重查询阻塞
+- **精准定位**：[chat_agent.py:276,466-483,517,675,727](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/chat_agent.py#L727)；[ai_advisor.py:72-88,118](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/ai_advisor.py#L72-L88)；[rest_routes.py:836,1109](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L836)
+- **实证与触发路径**：
+  1. **UTF-8 多字节流式乱码/丢字**：[chat_agent.py:727](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/chat_agent.py#L727) 使用 `chunk.decode("utf-8", errors="ignore")` 直接解码 `iter_any()` 任意长度分片。实测输出：`[POC_SSE_UTF8_CORRUPT] corrupted=data: {"choices":[{"delta":{"content":"化审计中"}}]}`（3 字节汉字“量”跨 TCP 包被静默丢弃）。
+  2. **三处 LLM 请求全部忽略代理**：`AIOptimizerAdvisor._post_chat`（[ai_advisor.py:84](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/ai_advisor.py#L84)）、`QuantChatAgent`（[chat_agent.py:479,717](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/chat_agent.py#L717)）及 `POST /settings/test-llm`（[rest_routes.py:836](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L836)）均未向 `session.post` 传递 `proxy=env.effective_proxy or None`，在需代理访问 OpenAI/境外 LLM 的网络环境下全部失效。
+  3. **未限长未过滤 `context` 直注 System Prompt**：`POST /agent/chat` 与 `/agent/chat/stream`（[rest_routes.py:1096,1115](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L1096)）接收任意 `dict` 的 `context`，直接 `json.dumps` 拼进 `role="system"` 提示词（[chat_agent.py:675](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/chat_agent.py#L675)），可注入超长文本或覆盖系统指令。
+  4. **工具层放大查询体积**：`get_optimizer_session_audit` 调用 `ledger.get_session_detail`（加载最多 60 个完整 Trial 含大体积 `equity_curve_json`/`neighborhood_json`），再丢弃 95% 字段，高并发时浪费内存与 SQLite I/O。
+  5. **未捕获 LLM 首包挂起中断**：`stream_chat` 仅在收到 chunk 后检查 `is_disconnected()`，上游卡死无回包时客户端 Abort 不会立刻取消上游连接（需等到 90s 超时）。
+- **潜在后果**：中文回答偶发缺字、代理环境下 AI 全面不可用、异常上下文可撑爆 Token 或实施系统级 Prompt 注入。
+- **可直接落地的修复方案**：
+  1. 使用 `codecs.getincrementaldecoder("utf-8")(errors="replace")` 替代 `chunk.decode(..., errors="ignore")`；
+  2. 为 `AIOptimizerAdvisor`、`QuantChatAgent`、`/settings/test-llm` 统一传递 `proxy=env.effective_proxy or None`（并对 `optLlmBaseUrl` 校验仅允许 `http`/`https`）；
+  3. 在路由层用 Pydantic 模型白名单约束 `context`（仅允许 `route`/`sessionId`/`activeSessionId`/`symbol`/`linkedSessionIds` 且总序列化字节 `<= 1024`），并脱敏返回给客户端的错误消息；
+  4. 新增轻量级 `ledger.get_session_audit_summary(session_id)` 仅查询 `best_trial` 与必要聚合字段。
+
+#### `[P1-07]` REST 契约与校验多处失配：422 错体与前端解析不兼容、新增路由裸 `dict` 无校验、`RISK_ALERT.level` 枚举冲突
+- **精准定位**：[gateway/app.py:117-125](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/app.py#L117-L125) vs [frontend/src/api/http.ts:62-75](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/api/http.ts#L62-L75)；[rest_routes.py:798-1139](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L798-L1139)；[trading_engine.py:1012,1141](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L1012)；[drift_monitor.py:296](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/drift_monitor.py#L296) vs [frontend/src/types/trading.ts:69,122](file:///e:/Workspace/Github/Auto-Trading-Bot/frontend/src/types/trading.ts#L69)
+- **实证与触发路径**：
+  1. **422 校验错体不兼容**：后端 `RequestValidationError` 返回 `{"code":"VALIDATION_ERROR","message":"请求参数校验失败","detail":{"errors":[...]}}`（实测 `[SMOKE1_422] detail_type=dict`），而前端 `http.ts:62` 判断 `Array.isArray(parsed.detail)`，导致所有 422 字段级校验提示丢失。
+  2. **14 个新增 REST 端点裸接 `dict[str, Any]` 且缺 `response_model`**：`/market/sync-s2-archive`、`/settings/test-llm`、`/optimizer/**`、`/agent/**` 均未定义 Pydantic 请求/响应 Schema；实测传缺失 `symbol` 或 `days="abc"` 给 `/market/sync-s2-archive` 直接触发未捕获 `ValueError` → HTTP 500 `INTERNAL_ERROR`。
+  3. **`RISK_ALERT.level` 枚举越界**：前端类型定义为 `"WARN" | "CRITICAL"`，但后端 `trading_engine.py:1012,1141` 发射 `"WARNING"`，`drift_monitor.py:296` 发射 `"INFO"`。
+  4. **`records_summary(mode=...)` 串用实时余额**：[rest_routes.py:554-563](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L554-L563) 当查询历史模式（如 `mode=PAPER` 而当前在 `LIVE`）时，`totalEquity`/`availableBalance` 仍取自当前 `SNAP_ACCOUNT`，造成净值与盈亏跨模式混显。
+  5. **网关热重建 REST 立即关闭在途连接**：[rest_routes.py:725-727](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L725-L727) `PUT /settings` 替换 `st.rest` 后立即 `await old_rest.close()`，正在执行的行情/优化同步请求会被中途打断报 `Session is closed`。
+- **潜在后果**：参数错误返回 500 掩盖根因、前端无法展示具体校验错误、告警级别渲染异常、热改设置中断并发行情拉取。
+- **可直接落地的修复方案**：
+  1. 在 `app.py` 的 422 处理器中将首条字段错误拼入顶层 `message`（如 `"请求参数校验失败 (quantity): Input should be greater than 0"`），同时兼容前端展示；
+  2. 为 `/market/sync-s2-archive`、`/optimizer/**`、`/agent/**`、`/settings/test-llm` 补全 Pydantic 请求与 `response_model`；
+  3. 统一后端所有 `PUB_RISK` 的 `level` 为 `"WARN" | "CRITICAL"`（恢复类通知走 `PUB_LOG`）；
+  4. `old_rest` 采用延迟后台关闭（如等待 5s 或引用归零后关闭），`records_summary` 仅在 `snap["mode"] == eff_mode` 时使用 `SNAP_ACCOUNT`。
+
+#### `[P1-08]` 异步事件循环阻塞与性能瓶颈：优化器同步 DuckDB 读盘、账本每单全表扫描、回测 `eval_start_ts` 未透传及 `asyncMode` 异常丢失
+- **精准定位**：[orchestrator.py:424-439,776-783](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L424-L439)；[repository.py:1158-1215](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py#L1158-L1215)；[backtest_worker.py:372,815-827](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/backtest_worker.py#L372)；[core/backtest.py:846-880](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/core/backtest.py#L846-L880)；[market_store.py:546-560](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/market_store.py#L546-L560)
+- **实证与触发路径**：
+  1. `OptimizerManager._run_session_loop`（L424）与 `unseal_holdout`（L776）在 `async def` 中循环 8~20 个币种直接同步调用 `load_klines`/`load_derivatives`（DuckDB Parquet 读盘），阻塞网关整个 FastAPI 事件循环（拖慢 `/ws` 心跳与 `/api/v1/trading/orders` 转发）。
+  2. `TradingRepository.get_records_summary`（L1170-1208）在每次 `_today_pnl_dirty` 刷新时对 `closed_pnl`、`fills`、`funding_fees` 执行**无时间窗口限制的全表 `fetchall()`** 到 Python 内存求和。7×24 运行数月后将显著拉高引擎主循环延迟。
+  3. `BacktestManager`（[backtest_worker.py:372](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/backtest_worker.py#L372)）为 S1 前置多拉 `warmup_bars = s1_params.warmup_bars + 5` 根 K 线，却未把 `eval_start_ts=req.get("startTs")` 传给 `simulate_s1_backtest`，评估起点提前 5 根；`simulate_s2_backtest`（[core/backtest.py:846-880](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/core/backtest.py#L846-L880)）未传 `oi_timestamps`/`ratio_timestamps`，历史衍生品断档时会复用过期 OI 产生虚假信号。
+  4. `BacktestManager.run(asyncMode=True)`（L815）的 `create_task` 无 `try/except`，异常时从不向 `PUB_BACKTEST` 推送 `status="FAILED"`。
+  5. `MarketDataStore.sync_binance_vision_metrics`（L553）未捕获 `zipfile.BadZipFile`，单日损坏 ZIP 会中断整个 `asyncio.gather` 丢失 180 天已下载数据。
+- **潜在后果**：优化或数据归档期间网关/WS 卡顿掉线、长期运行引擎延迟劣化、S2 历史回测出现伪信号。
+- **可直接落地的修复方案**：
+  1. `orchestrator.py` 将多币种 `load_klines`/`load_derivatives` 封装后经 `await asyncio.to_thread(...)` 执行；
+  2. `get_records_summary` 对 `closed_pnl` 至少加 `WHERE mode = ? AND close_ts_ms >= ?`（30 天索引扫描），并在 `kv_state` 或聚合查询中按需缓存历史累计手续费/资费；
+  3. `backtest_worker.py` 透传 `eval_start_ts` 至 `simulate_s1_backtest`；`simulate_s2_backtest` 同步维护 `oi_ts`/`ratio_ts` 并传入 `evaluate_s2a_entry`/`evaluate_s2b_entry`；`_execute_and_persist` 外层捕获异常并发布 `status="FAILED"`；
+  4. `_download_day` 捕获 `(zipfile.BadZipFile, OSError, ValueError)` 单日跳过记录警告日志。
+
+#### `[P1-09]` CI 三大工程门禁全面红灯（`pytest` 5 失败、`mypy` 14 错、`ruff` 40 错）
+- **精准定位**：
+  - `pytest`：[test_backend_integration.py:222,469,524,668](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/tests/test_backend_integration.py#L222)；[test_optimizer_guards.py:22-57](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/tests/test_optimizer_guards.py#L22-L57)
+  - `mypy`：[search.py:133,208](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/search.py#L133)、[repository.py:1266,2096](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py#L1266)、[portfolio_sim.py:589-608](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/portfolio_sim.py#L589-L608)、[chat_agent.py:779-781](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/chat_agent.py#L779-L781)
+  - `ruff`：全仓 40 处（`RUF046`×18、`BLE001`×9、`I001`×5 等）
+- **实证与触发路径**：如 1.1 实测表所示，`mypy` 报错由 V1 的 4 处增至 14 处，`pytest` 失败由 1 条增至 5 条，工程回归防线已经形同虚设。
+- **潜在后果**：后续迭代无法及时发现签名破坏、类型错误与无未来函数回归。
+- **可直接落地的修复方案**：
+  1. 更新 `test_binance_broker_idempotency_and_algo_only_cancel_all` 改断言 `await repo.get_positions("TESTNET")`；更新 3 处 `_fake_load_cfg(_req=None)` 签名；修正 `test_next_open_no_lookahead` 构造合理波动曲线（使 `stretch < 8 ATR` 真实触发开仓与平仓）；
+  2. 清理 `portfolio_sim.py` 同作用域 `sig` 变量复用（改为 `entry_sig`）、为 `chat_agent.py` `ordered_tcs` 加 `list[dict[str, Any]]` 注解、修复 `repository.py:1266` 显式标注 `search_cols: tuple[str, ...]` 与 L2096 `list(await cur.fetchall())[::-1]`、修正 `search.py:133,208`；
+  3. 清理全部 40 处 Ruff 报错并在 `pyproject.toml` 固化 `[tool.ruff.lint]` 规则集。
 
 ---
 
-## 三、7×24 实盘级主动优化建议（超越“找 Bug”）
+### P2（中等隐患 / 安全加固与跨平台可靠性）
 
-1. **实盘盘前硬自检（Pre-Flight Gate）与冷启动状态水合闭环**：启动 `TESTNET`/`LIVE` 自动交易前强制校验时钟偏移（`<300ms`）、API 权限、单向持仓、`exchangeInfo` 预热、遗留 `PENDING` 订单反查与裸奔仓位接管，不通过禁止进入 `running=True`。
-2. **实盘滑点、资费突变与异常行情熔断监控**：统计信号价 vs 成交均价滑点分布，连续滑点超阈（如 `>0.35%`）或短时高频断流/限频时自动降级暂停开新仓并推送高优告警。
-3. **接入 `data.binance.vision` 历史归档下载器**：补齐每日 `metrics`（5m OI + 主动买卖比）、K 线与资金费率离线下载，突破币安 REST 30 天上限，支持策略二 3–6 个月跨周期样本外回测。
-4. **回测异步任务队列与结果压缩存储**：落地真正的 `asyncMode=True` 异步提交/状态轮询与进度推送，并对 `backtest_runs.result_json` 做压缩/分拆存储，避免单行 MB 级膨胀拖慢 SQLite。
-5. **7×24 混沌压测脚本与内部可观测指标端点**：新增 `/api/v1/system/metrics`（输出 `eventLoopLagMs`、限频权重水位、WS 连接/丢帧数、下单 RTT、对账耗时）及混沌压测脚本（满载回测 + 慢 WS 客户端 + 强杀重启网关 + Redis 瞬断），量化验收 7×24 稳定性。
+#### `[P2-01]` 日志脱敏缺失多种密钥形态且排在异常格式化之前，异常堆栈可能明文泄露凭据
+- **精准定位**：[logging_setup.py:18-50,82-88](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/logging_setup.py#L18-L50)
+- **实证与触发路径**：`_SENSITIVE_KEY_NAMES` 缺少 `opt_llm_api_key`、`webhook_url`、`authorization`、`access_token`；正则未覆盖 `Bearer ...`、`sk-...`、`access_token=...` 及 Telegram `/bot<id>:<token>/`；且 `redact_secrets_processor` 排在 `structlog.processors.format_exc_info` 之前，异常 `traceback` 文本中的代理 URL、HMAC 签名或 Webhook Token 会明文写入 `data/logs/*.log`。
+- **潜在后果**：排查分享日志时泄露 LLM Key、Webhook 推送地址或代理账密。
+- **可直接落地的修复方案**：将 `redact_secrets_processor` 移至 `format_exc_info` 之后（`JSONRenderer` 之前），并补充正则脱敏 `Bearer\s+\S+`、`sk-[A-Za-z0-9_-]{12,}`、`access_token=[^&\s]+` 与 `/bot\d+:[^/\s]+/`。
+
+#### `[P2-02]` Windows NTFS Parquet 读写并发长查询竞态与 `BacktestManager` 内存模式闲置进程池
+- **精准定位**：[market_store.py:338-375](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/market_store.py#L338-L375)；[backtest_worker.py:539,607](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/backtest_worker.py#L539)
+- **实证与触发路径**：`_write_monthly_parquet` 持跨进程 `_file_lock`，但 `_query_parquet` 无锁；Windows 下 DuckDB 查询若超过 0.75s（6 次重试总时长），并发 `os.replace` 仍会报 `PermissionError: [WinError 5/32]`。此外 `BacktestManager.__init__` 在 `BUS_BACKEND=memory` 下仍初始化未使用的 `ProcessPoolExecutor(max_workers=2)`。
+- **潜在后果**：并发行情同步与大区间优化/回测在 Windows 上偶发写盘失败；内存模式浪费进程池资源。
+- **可直接落地的修复方案**：`_write_monthly_parquet` 的 `os.replace` 重试窗口放宽至 ~3s 或引入读写锁；`BacktestManager` 改为延迟创建 `_executor`（仅 `self.redis_url` 非空时实例化）。
+
+#### `[P2-03]` 账本 SQLite 列仍为 `REAL`、实盘估算手续费与回测无交易所精度规则
+- **精准定位**：[repository.py:173-270](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py#L173-L270)；[binance_broker.py:42,443](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L42)；[core/backtest.py:296,390](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/core/backtest.py#L296)
+- **实证与触发路径**：`orders`/`fills`/`closed_pnl`/`funding_fees`/`transfers` 金额列仍为 `REAL`；`BinanceBroker.place_order` 仍按写死 `TAKER_EST_FEE_RATE = 0.0005` 记账而非取币安真实 `commission`；`core/backtest.py` 既无 `stepSize`/`tickSize`/`minNotional` 对齐（BTCUSDT 实盘最小名义额通常 100U 而非 10U），也在 `closed_pnls` 中剔除 `funding_trade` 导致 `summary.profit_factor` 与 `closed_trade_records` 口径不一致。
+- **潜在后果**：长期账本浮点尾差、回测在低本金（500U）高价币（BTCUSDT）上出现实盘无法下单的虚假交易。
+- **可直接落地的修复方案**：同步 `ORDER_TRADE_UPDATE` 的真实 `n`（commission）回填 `fills.fee`；`simulate_s1_backtest` 的 `closed_pnls` 统一按 `net_pnl_with_funding` 统计，并支持传入 `SymbolRules` 按 `stepSize`/`min_notional` 截断。
+
+#### `[P2-04]` `optLlmBaseUrl` 缺协议/内网 SSRF 校验与未鉴权本地监听风险
+- **精准定位**：[rest_routes.py:678,828](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py#L678)；[gateway/app.py:93-106](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/app.py#L93-L106)
+- **实证与触发路径**：`PUT /settings` 接受任意 `optLlmBaseUrl` 字符串供服务端 `aiohttp` 发起 POST；全站交易与配置接口均无认证机制，若用户误将 `GATEWAY_HOST` 设为 `0.0.0.0` 将把实盘下单与配置接口暴露给整个局域网。
+- **潜在后果**：非本地部署时局域网任意主机可直接下实盘单或探测内网端口。
+- **可直接落地的修复方案**：限制 `optLlmBaseUrl` 仅允许 `http://` 或 `https://`；`gateway/app.py` 检测到 `gateway_host not in ("127.0.0.1", "localhost", "::1")` 时输出 `CRITICAL` 安全告警（或要求显式配置 `GATEWAY_API_TOKEN`）。
+
+#### `[P2-05]` 历史优化器边角缺陷：首轮基准未尊重 `searchSpaceOverride`、`propose_optimizer_run` 未预检盲测重叠、S1/S2 资金费率未按实际结算额扣减 `closed_pnl`
+- **精准定位**：[orchestrator.py:461-467](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/orchestrator.py#L461-L467)；[chat_agent.py:410-445](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/chat_agent.py#L410-L445)；[profiles.py:29-36](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/optimizer/profiles.py#L29-L36)
+- **实证与触发路径**：`orchestrator.py:466` 在 Round 0 无条件插入默认参数（即使超出 `searchSpaceOverride` 或与已采样点重复）；`propose_optimizer_run` 未调用 `opt_holdout_audits` 预检重叠率，导致用户点击确认卡片后才报 400；`profiles.py` 使用无密钥 SHA256（只能防误改不能防恶意改库重写哈希）。
+- **可直接落地的修复方案**：Round 0 插入 `default_p` 前校验是否落入 `current_space` 且去重；`propose_optimizer_run` 增加只读盲测重叠预检提示；参数包签名可升级为基于本地密钥或环境变量的 HMAC-SHA256。
 
 ---
 
-## 四、推荐修复路线图（分 3 批执行，待确认后启动）
+### P3（规范与架构治理）
 
-### Batch 1：资金安全、实盘防裸奔与 P0 核心止血（最高优先级）
-- **覆盖问题**：`P0-01`、`P0-02`、`P0-03`、`P0-06`、`P0-09`、`P0-10`、`P1-01`、`P1-02`
-- **核心改动**：
-  - `BinanceBroker` 市价单补 `newOrderRespType=RESULT` + 成交确认轮询 + 时钟偏移补偿 + `429` 重试 + 保护单固定 `clientAlgoId` 与撤旧 TP + 快照合并 Algo 单；
-  - `TradingEngine` 封堵 `PLACE_ORDER` 绕过 Kill Switch/单日熔断/并发上限漏洞，统一 `_entry_lock`，风控状态按 `mode` 分键持久化并拦截 0 净值毛刺；修复 `UPDATE_TP_SL` 独立改 TP / 清零 SL 与方向校验；修复 `_on_user_event` 自有限价单成交与外部强平/止损账本及冷却期；
-  - `PaperBroker` 修复 `reduce_only` 幂等、补全 `takeProfit` 触发、补齐 `stepSize`/`tickSize` 截断与逐仓强平；`core/risk.py` 内部迁至 `Decimal`；`PositionReconciler` 清理全部孤儿 Algo 单并以标记价防 `-2021`。
-- **回归验证方式**：新增并运行定向 `pytest` 覆盖 `ACK` 响应补挂硬止损、熔断锁死禁手动开仓、切模式/0 净值防误触发、模拟盘 `reduce_only` 幂等与 TP 触发、对账孤儿 TP 清理与浮亏补挂方向。
+#### `[P3-01]` 超大单体文件持续膨胀与职责过度耦合
+- **精准定位**：[repository.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py)（**2,148 行**，V1 仅 721 行）、[trading_engine.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py)（**1,889 行**，V1 为 1,434 行）、[rest_routes.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/rest_routes.py)（**1,139 行**，V1 为 568 行）、[binance_broker.py](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py)（**1,113 行**）。
+- **可直接落地的修复方案**：将 `repository.py` 按领域拆分为 `ledger_repo.py`、`config_watchlist_repo.py`、`chat_repo.py`；将 `rest_routes.py` 拆分为 `routes/{trading,market,backtest,settings,optimizer,agent}.py`；将 `trading_engine.py` 拆分为 `command_router.py`、`position_monitor.py`、`strategy_scanner.py`。
 
-### Batch 2：异步稳定性、IPC/存储一致性与前后端契约对齐
-- **覆盖问题**：`P0-04`、`P0-05`、`P0-07`、`P0-08`、`P1-03`、`P1-04`、`P1-05`、`P1-06`、`P1-07`、`P1-08`、`P1-09`、`P1-10`、`P1-11`、`P1-12`、`P1-13`
-- **核心改动**：
-  - 打通 `BUS_BACKEND=memory` 单进程挂载；`ws_hub` 改每客户端有界发送队列+超时与异步订阅通知；`redis_bus` 增指令 TTL 过期拦截与 PEL 清理；
-  - `repository` 实现多表原子事务与 `mode` 字段隔离；`market_store` 跨进程文件锁 + 中间断档检测；`rate_limiter` 修复跨分钟重置与 418 严格熔断；
-  - `market_ws` 改原生 `SUBSCRIBE/UNSUBSCRIBE` 零断连切币；`health_monitor` 非阻塞时间检测；修复 `PUT /watchlist` 双模型冲突、`settings` 脱敏/清 `HTTP_PROXY`/热更网关 REST/防误切 `LIVE`、S2 回测历史策略名、回测 Benchmark 起点与 S1 预热/资费、`fills` 方向筛选、422/404 统一错体、`notifier` 渠道修复；清零 `mypy`（4 处）与 `ruff`（44 处）报错。
-- **回归验证方式**：`ruff check .`、`mypy src/binance_bot`、`pytest` 三门禁 **100% 全绿**；复跑 `RUN_MODE=PAPER`（`memory` 与 `redis`）冒烟实测，确认慢 WS 客户端不阻塞、切币零断连、`equityCurve[0].benchmark == initialUsdt`、重启 `gateway` 时 `engine` 零中断。
+#### `[P3-02]` `.venv` 残留旧依赖且缺失可选依赖 `optuna`；`RedisBus` 每指令重建 PubSub；`market_ws` 忽略 `SUBSCRIBE` 报错帧
+- **精准定位**：[backend/pyproject.toml:21-23](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/pyproject.toml#L21-L23)；[redis_bus.py:216](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/bus/redis_bus.py#L216)；[market_ws.py:180-185,258](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/streams/market_ws.py#L180-L185)；[docker-compose.yml:7](file:///e:/Workspace/Github/Auto-Trading-Bot/docker-compose.yml#L7)
+- **实证与触发路径**：`.venv` 仍残留 `Flask 3.1.3`、`Jinja2 3.1.6`、`Werkzeug 3.1.9`、`ccxt 4.5.98`、`requests 2.34.2`，而优化器依赖的 `optuna` 未安装（全部优化实际退化为拉丁超立方采样）；`market_ws.py:258` 忽略含 `"error"` 的订阅失败回执且已提前乐观更新 `active_streams`；`docker-compose.yml` 仍配置 `--maxmemory 128mb --maxmemory-policy noeviction` 且 `bot:snap:*` 无 TTL。
+- **可直接落地的修复方案**：重建洁净 `.venv` 并安装 `.[optimize,dev]`；`market_ws` 捕获 `{"error": ...}` 响应并触发重连同步订阅集；`RedisBus.send_command` 复用单连接多路复用 `pubsub`；`RedisBus` 快照键加 TTL 并将 Redis 内存策略调整为 `volatile-lru`（仅淘汰带 TTL 的回复/快照键，不淘汰 Stream）。
 
-### Batch 3：架构解耦、性能打磨、可观测性与 7×24 强化
-- **覆盖问题**：`P2-01`–`P2-06` + 第三节 5 项 7×24 主动增强
-- **核心改动**：拆分 `trading_engine.py` 与 `rest_routes.py`；加固 `launcher.py` 守护与 `RedisBus` 重试；补齐 SQLite 复合索引与冷热归档；`structlog` 全局脱敏与交易上下文；统一 UTC 口径；落地盘前自检、滑点异常监控、`data.binance.vision` 下载器与混沌压测脚本。
-- **回归验证方式**：运行 7×24 混沌压测脚本并验证 `/api/v1/system/metrics` 事件循环延迟与停机零资源泄漏。
+---
+
+## 3. 历史审计（`BACKEND_GLOBAL_AUDIT.md`）回归核查表
+
+| 历史编号 | 历史问题摘要 | 当前状态 | 核查证据与遗留/回归说明 |
+| :---: | --- | :---: | --- |
+| **P0-01** | `BinanceBroker` 市价单缺 `RESULT`、跳过硬止损、私有流忽略成交 | **部分修复** | [binance_broker.py:345,406](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L345) 已补 `RESULT` 与 3×300ms 轮询；但**实盘 `LIMIT` 单成交仍无保护单、市价部分成交漏保护与漏账**（见本报告 `[P0-03]`）。 |
+| **P0-02** | `PLACE_ORDER` 绕过 Kill Switch/并发上限/`_entry_lock` | **基本关闭** | [trading_engine.py:1609-1645,1178](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L1609-L1645) 已闭环手动与 S1/S2 锁；余留模拟挂单撮合绕过单日熔断/并发上限及 `reduceOnly` 受单笔限额误拦（见 `[P1-03]`、`[P1-05]`）。 |
+| **P0-03** | 风控状态未按 `mode` 隔离 + 0 净值毛刺误触发全平 | **部分修复（0 净值仍存 P0）** | `risk_state:{mode}` 分键与实盘冷启动已修；但 `_zero_equity_strikes` **被 5s 缓存击穿**，单次毛刺 2 秒仍触发 Kill Switch（见 `[P0-02]`）。 |
+| **P0-04** | `BUS_BACKEND=memory` 未挂载引擎、`InMemoryBus` 超时空消息 | **已关闭** | [gateway/app.py:55-76](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/gateway/app.py#L55-L76)、[launcher.py:84](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/launcher.py#L84)、[memory_bus.py:98](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/bus/memory_bus.py#L98) 实测通过（见 Smoke 1）。 |
+| **P0-05** | 自选标签/分组冲突打挂 `pytest`、重启清元数据 | **业务已修 / 单测回归** | `flatten_watchlist_groups` 保留元数据已修；但 `_load_cfg(request)` 签名变动致 3 条单测失败（见 `[P1-09]`）。 |
+| **P0-06** | `PaperBroker` `reduce_only` 失幂等、`takeProfit` 失效、不校 `side` | **部分修复** | 幂等、`close_position` `side` 校验与 `takeProfit` 已闭环；但 `place_order(reduce_only=True)` 仍忽略错误方向与 `LIMIT` 类型（见 `[P1-05]`）。 |
+| **P0-07** | `ws_hub` 串行发送阻塞、订阅 `kline` 同步阻塞 3s | **部分修复（引入新 P0）** | 每客户端独立队列、2s 超时与异步通知已落地；但 `_enqueue_client` 满队列时**反把 `droppable=False` 关键消息直接丢弃**（见 `[P0-05]`）。 |
+| **P0-08** | `RedisBus` 执行过期指令、不回收 PEL | **已关闭** | [bus/base.py:55](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/bus/base.py#L55)、[redis_bus.py:287,322](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/bus/redis_bus.py#L287) 已落地 TTL 过期拦截与启动 `XAUTOCLAIM`。 |
+| **P0-09** | 缺止损方向/正则校验、`LIMIT` 缺 `price` 变市价、`UPDATE_TP_SL` 失效 | **基本关闭** | [schemas.py:194-213](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/config/schemas.py#L194-L213)、[binance_broker.py:648-755](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/binance_broker.py#L648-L755) 已修复；余留开仓仅设 `tp_price` 时漏挂交易所 TP 单（见 `[P0-03]`）。 |
+| **P0-10** | `core/` 与账本全 `float`/`REAL`、`PaperBroker` 缺步进/强平 | **部分修复** | `core/risk.py` 已迁 `Decimal`，`PaperBroker` 已补强平与缓存步进；但账本 6 表仍 `REAL`、`core/backtest.py` 仍 `float`（见 `[P2-03]`）。 |
+| **P1-01** | `BinanceBroker` 时钟/429/重试 ID/旧 TP/Algo 展示、对账器 3 漏洞 | **部分修复** | 大部分已落地；但固定 `clientAlgoId` 超时未反查（`[P0-04]`）、`start()` 漏传 `on_position_disappeared` 回调与对账不校止损量（`[P1-03]`）。 |
+| **P1-02** | 私有流忽略自有限价成交、外部平仓账本与冷却失真、加仓覆盖 | **部分修复** | 外部止损冷却与加仓加权均价已修；自有限价成交仍无保护单且多笔部分成交丢量（见 `[P0-03]`）。 |
+| **P1-03** | SQLite 无多表事务、无 `mode` 隔离、`RESET_PAPER` 误删实盘 | **已关闭** | [repository.py:118-165,1360](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py#L118-L165) 可重入 `BEGIN IMMEDIATE` 事务与全表 `mode` 隔离已落地并通过测试。 |
+| **P1-04** | `BinanceRateLimiter` 跨分钟不重置、418 放行、90% 惊群 | **已关闭** | [rate_limiter.py:55-82](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/rate_limiter.py#L55-L82) 全部修复并通过单测。 |
+| **P1-05** | `MarketDataStore` 进程内锁、中间断档、`sync_derivatives` 只查 OI | **基本关闭** | [market_store.py:139-290,564](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/market_store.py#L139-L290) 已实现跨进程文件锁、中间断档检测与三序列独立同步（余留 Windows 读无锁极窄竞态，见 `[P2-02]`）。 |
+| **P1-06** | 回测 Benchmark 错位、S1 吞起期/缺资费/强平、`asyncMode`/停机 | **部分修复（引入新崩溃）** | Benchmark 首点、S1 资费/强平、异步停机已修；但 `enableDrawdownGuard=False` 必崩（`[P0-09]`）、`eval_start_ts` 未透传、`asyncMode` 丢异常（`[P1-08]`）。 |
+| **P1-07** | 配置脱敏、`HTTP_PROXY`、环境变量优先级、网关 REST、切 `LIVE` | **部分修复（引入新 P0 绕过）** | 脱敏、`HTTP_PROXY` 与网关 REST 热更已修；但 `config.mode="LIVE"` 彻底绕过实盘守卫（`[P0-01]`），`.env` 反向压过 `os.environ`（`[P0-08]`）。 |
+| **P1-08** | 公开流切币断连、`HealthMonitor` 首跳阻塞、无首包不告警 | **已关闭** | [market_ws.py:166-191](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/streams/market_ws.py#L166-L191) 改帧级 `SUBSCRIBE/UNSUBSCRIBE`；[health_monitor.py:42-95](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/health_monitor.py#L42-L95) 拆分独立时间同步协程。 |
+| **P1-09** | 模拟资费翻页竞态、模拟限价双写单、不冻结保证金 | **已关闭** | [trading_engine.py:921-941](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/engine/trading_engine.py#L921-L941)、[paper_broker.py:265-305,434](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/execution/paper_broker.py#L265-L305) 已闭环并通过单测。 |
+| **P1-10** | S2 OI 缺连续性校验、`_scan_s2_pool` 吞异常、移损忽略 `prot.ok` | **基本关闭** | 实盘引擎 3 项全修；余留 `simulate_s2_backtest` 未传衍生品时间戳（见 `[P1-08]`）。 |
+| **P1-11** | S2 历史策略名、422/404 错体、`fills` 方向筛选、`"1d"`、`response_model` | **部分修复** | 旧契约已修；但 422 错体结构与前端 `http.ts` 冲突，且新增 14 个优化器/Agent 路由全无 Pydantic 校验（见 `[P1-07]`）。 |
+| **P1-12** | 静态门禁全红（mypy 4 / ruff 44）与测试盲区 | **仍存在且恶化** | `mypy` 升至 **14 错**，`pytest` 升至 **5 失败**，`ruff` 仍 **40 错**（见 `[P1-09]`）。 |
+| **P1-13** | 通知器 `webhook_override`/Telegram、`UserDataWS` JSON/续期/限频 | **基本关闭** | 已基本修复；仅 `TradingEngine.start()` 漏传 `rate_limiter`（见 `[P1-03]`）。 |
+| **P2-01** | 超大单体文件耦合 | **恶化** | `repository.py` 膨胀至 2,148 行、`trading_engine.py` 1,889 行、`rest_routes.py` 1,139 行（见 `[P3-01]`）。 |
+| **P2-02** | `launcher` 守护脆弱、`RedisBus` 启动重试、`InMemoryBus` 队列无界 | **部分修复** | `launcher` 重启清零与独立拉起网关已修，`RedisBus.connect` 已加 5 次重试；`InMemoryBus` 混用单队列有驱逐风险（`[P0-05]`）。 |
+| **P2-03** | SQLite 复合索引与冷热清理 | **已关闭** | [repository.py:557-623,1375](file:///e:/Workspace/Github/Auto-Trading-Bot/backend/src/binance_bot/data/repository.py#L557-L623) 已补齐复合索引与 30 天清理/7 天按小时降采样。 |
+| **P2-04** | 结构化日志脱敏 | **部分修复** | 已加 `redact_secrets_processor`，但漏脱多种凭据且排在 `format_exc_info` 之前（见 `[P2-01]`）。 |
+| **P2-05** | `.venv` 残留旧依赖、`pyproject.toml` 规则固化 | **仍存在** | `.venv` 仍残留 `Flask`/`ccxt`/`requests`，缺 `optuna`（见 `[P3-02]`）。 |
+| **P2-06** | `_fmt_ts` 时区、`1M` 分页、`tmp_path` 清理 | **已关闭** | 均已修复。 |
+
+---
+
+## 4. 修复执行路线图
+
+### Wave 1：实盘资金安全与阻断级缺陷清零（上线硬前提）
+- **覆盖编号**：`P0-01`、`P0-02`、`P0-03`、`P0-04`、`P0-05`、`P0-07`、`P0-08`、`P1-03`、`P1-05`
+- **改动影响面**：
+  - `gateway/rest_routes.py`（统一 `target_mode` 拦截 `config.mode="LIVE"` 绕过）；
+  - `config/settings.py`（恢复 `os.environ > .env` 优先级与 `BOT_DATA_DIR` 环境文件隔离）；
+  - `execution/binance_broker.py` + `engine/trading_engine.py` + `engine/reconciler.py` + `data/repository.py`（`orders` 持久化 `sl_price`/`tp_price`/`signal_price`，修复 `LIMIT` 成交与 `MARKET` 部分成交保护单闭环，按 `trade_id` 唯一索引幂等记账；`set_protection_orders` 重试前反查 `openAlgoOrders`；0 净值毛刺强制 `force=True` 二次校验防缓存击穿；`_reinit_runtime` 重建 `drift_monitor`；`start()` 先加载 SQLite 配置再建 Broker 并补齐回调与限频器；拆出 S1 持仓移损循环；`reconciler` 校验止损单数量）；
+  - `execution/paper_broker.py`（`reduce_only` 校验方向与限价类型；限价撮合受单日熔断与最大持仓数约束）；
+  - `gateway/ws_hub.py` + `bus/memory_bus.py`（拆分高优队列与可丢行情队列，杜绝满队列丢弃 `RISK_ALERT`/`ACCOUNT_UPDATE`/`PONG`）。
+- **回归验证用例**：
+  1. 新增 `test_settings_config_mode_live_blocked_without_confirm_and_empty_pos`；
+  2. 新增 `test_zero_equity_single_cached_glitch_does_not_trigger_kill_switch`；
+  3. 新增 `test_binance_limit_fill_and_partial_market_fill_attach_full_protection`；
+  4. 新增 `test_binance_protection_retry_rechecks_open_algo_before_emergency_close`；
+  5. 新增 `test_ws_hub_never_drops_risk_alert_when_market_queue_full`；
+  6. 新增 `test_reinit_runtime_rescopes_drift_monitor_and_leverage`。
+
+### Wave 2：防过拟合优化器、退化监控、AI Agent、契约与 CI 门禁全绿
+- **覆盖编号**：`P0-06`、`P0-09`、`P1-01`、`P1-02`、`P1-04`、`P1-06`、`P1-07`、`P1-08`、`P1-09`
+- **改动影响面**：
+  - `optimizer/vault.py` + `optimizer/ledger.py` + `optimizer/orchestrator.py` + `optimizer/portfolio_sim.py`（对称最大重叠率、`unseal_holdout` 先原子置 `UNSEALING` 再仿真、DEV/HOLDOUT 与 WFA 左闭右开零重叠、原始曲线算夏普/回撤再下采样、同步 DuckDB 读盘迁入 `asyncio.to_thread`、修复邻域效用不对称）；
+  - `engine/drift_monitor.py` + `optimizer/profiles.py`（`signal_price` 真滑点、动态账户净值基数、`resetAtTs` 游标、单 `ACTIVE` 包原子互斥、`ACTIVATE_PROFILE` 严禁吞篡改异常）；
+  - `core/backtest.py` + `gateway/backtest_worker.py`（补 `daily_breaker_active` 初值、透传 `eval_start_ts`、补 S2 回测衍生品时间戳、`asyncMode` 错误广播）；
+  - `optimizer/chat_agent.py` + `optimizer/ai_advisor.py` + `gateway/rest_routes.py` + `gateway/app.py`（增量 UTF-8 解码、全线接入 `effective_proxy`、白名单限制 `context`、为全部 `/optimizer/**` 与 `/agent/**` 补 Pydantic Schema 与 `response_model`、对齐 422 错体与 `RISK_ALERT.level` 枚举、`old_rest` 延迟关闭）；
+  - `backend/tests/**` 与全部 `mypy`/`ruff` 报错点清零。
+- **回归验证用例**：
+  1. `ruff check .` 退出码 `0`、`mypy src/binance_bot` 退出码 `0`、`pytest -vv` 全绿；
+  2. 新增 `test_holdout_overlap_symmetric_blocks_6m_to_24m_reuse` 与 `test_unseal_holdout_concurrent_atomic`；
+  3. 新增 `test_wfa_sharpe_consistent_without_downsample_inflation`；
+  4. 新增 `test_drift_monitor_real_slippage_dynamic_equity_and_reset_watermark`；
+  5. 新增 `test_backtest_drawdown_guard_disabled_and_sse_utf8_multibyte_stream`。
+
+### Wave 3：精度统一、安全加固、可观测性与架构拆解
+- **覆盖编号**：`P2-01`–`P2-05`、`P3-01`–`P3-02`
+- **改动影响面**：
+  - `logging_setup.py`（脱敏处理器后置至 `format_exc_info` 之后并补全 Bearer/Token 正则）；
+  - `data/repository.py`（`get_records_summary` 30 天索引裁剪、按需迁移账本精度列与拆分子仓库）；
+  - `data/market_store.py`（Windows `os.replace` 退避优化与 `BadZipFile` 单日容错）；
+  - `gateway/rest_routes.py` & `engine/trading_engine.py`（按领域模块化拆分、`optLlmBaseUrl` 协议校验与非回环绑定告警）；
+  - `streams/market_ws.py` & `bus/redis_bus.py` & `docker-compose.yml`（处理 WS 订阅错误帧、复用回复 PubSub、调整 Redis 淘汰策略与快照 TTL、重建洁净 `.venv` 并安装 `optuna`）。
+- **回归验证用例**：7×24 隔离混沌冒烟（并发回测 + 满载慢 WS 客户端 + 频繁切币 + 网关重启引擎不中断 + 日志敏感词零泄露扫描）。
+
+Killed task Execute isolated PoC and smoke suite 2
+Listed 0 tasks
+
+已清理超时的隔离复现任务，当前无任何残留后台任务或子进程，审计报告结论不变。

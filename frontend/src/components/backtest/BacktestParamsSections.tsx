@@ -4,7 +4,6 @@ import { z } from "zod";
 import {
   DEFAULT_RISK_PARAMS,
   DEFAULT_S1_PARAMS,
-  DEFAULT_S2_PARAMS,
   mergeS1Params,
   mergeS2Params,
 } from "@/components/backtest/strategyMeta";
@@ -41,8 +40,8 @@ export const backtestFormSchema = z
     days: z.coerce
       .number({ invalid_type_error: "请输入有效数字" })
       .int("回测天数须为整数")
-      .min(2, "回测天数须在 2–28 之间")
-      .max(28, "回测天数须在 2–28 之间"),
+      .min(2, "回测天数须在 2–180 之间")
+      .max(180, "回测天数须在 2–180 之间"),
     startDate: z.string().optional(),
     endDate: z.string().optional(),
 

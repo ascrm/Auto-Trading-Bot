@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { RefreshCw, Search, X } from "lucide-react";
@@ -80,6 +80,12 @@ function HistoryDrawerContent({
   const [query, setQuery] = useState("");
   const [strategyFilter, setStrategyFilter] = useState<HistoryStrategyFilter>("ALL");
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [query, strategyFilter]);
 
   const filtered = useMemo(() => {
     const kw = query.trim().toLowerCase();

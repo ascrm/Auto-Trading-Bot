@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
+from redis.exceptions import RedisError
 
 from binance_bot.bus.base import PUB_OPTIMIZER, BusAdapter
 from binance_bot.config.settings import BotConfig, load_config, load_env_settings, to_binance_symbol
@@ -153,7 +154,7 @@ class OptimizerManager:
             self._live_progress.pop(session_id, None)
         try:
             await self.bus.publish(PUB_OPTIMIZER, payload)
-        except Exception as exc:
+        except (OSError, RuntimeError, RedisError) as exc:
             self._logger.debug("publish_optimizer_progress_failed", error=str(exc))
 
     async def cancel_session(self, session_id: str) -> bool:
@@ -196,7 +197,10 @@ class OptimizerManager:
         thread_id = str(req.get("threadId") or "").strip()
 
         raw_override = req.get("searchSpaceOverride")
-        merged_space, space_diffs = apply_search_space_override(build_initial_s1_space(), raw_override)
+        try:
+            merged_space, space_diffs = apply_search_space_override(build_initial_s1_space(), raw_override)
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
         clean_override = (
             {d["param"]: {"min": d["min"], "max": d["max"]} for d in space_diffs}
             if space_diffs
@@ -409,24 +413,29 @@ class OptimizerManager:
             if len(ready_symbols) < 3:
                 raise ValueError(f"有效历史数据币种不足 3 个（仅 {len(ready_symbols)} 个），中止优化")
 
-            # 物理防泄露：所有 WFA / 高原 / AI 阶段强制通过 mode="DEV" 读取网关
+            # 物理防泄露：所有 WFA / 高原 / AI 阶段强制通过 mode="DEV" 读取网关并在线程中读盘
             dev_reader = VaultSealedMarketReader(self.store, split_spec.dev_end_ms, mode="DEV")
-            sym_candles: dict[str, list[dict[str, Any]]] = {}
-            sym_funding: dict[str, list[dict[str, Any]]] = {}
-            for sym in ready_symbols:
-                sym_candles[sym] = dev_reader.load_klines(
-                    sym,
-                    split_spec.timeframe,
-                    split_spec.start_ms - split_spec.warmup_ms,
-                    split_spec.dev_end_ms,
-                    market="futures",
-                )
-                _, _, f_hist = dev_reader.load_derivatives(
-                    sym,
-                    split_spec.start_ms - split_spec.warmup_ms,
-                    split_spec.dev_end_ms,
-                )
-                sym_funding[sym] = f_hist
+
+            def _load_dev_data() -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+                candles_map: dict[str, list[dict[str, Any]]] = {}
+                funding_map: dict[str, list[dict[str, Any]]] = {}
+                for sym in ready_symbols:
+                    candles_map[sym] = dev_reader.load_klines(
+                        sym,
+                        split_spec.timeframe,
+                        split_spec.start_ms - split_spec.warmup_ms,
+                        split_spec.dev_end_ms,
+                        market="futures",
+                    )
+                    _, _, f_hist = dev_reader.load_derivatives(
+                        sym,
+                        split_spec.start_ms - split_spec.warmup_ms,
+                        split_spec.dev_end_ms,
+                    )
+                    funding_map[sym] = f_hist
+                return candles_map, funding_map
+
+            sym_candles, sym_funding = await asyncio.to_thread(_load_dev_data)
 
             ts_index_map, regime_map, funding_sorted_map = await asyncio.to_thread(
                 precompute_symbol_cache, sym_candles, sym_funding
@@ -468,7 +477,18 @@ class OptimizerManager:
                 )
                 if r_idx == 0:
                     default_p = {k: spec["default"] for k, spec in S1_PARAM_SPECS.items()}
-                    candidates.insert(0, default_p)
+                    in_space = all(
+                        float(current_space[k]["min"]) <= float(default_p[k]) <= float(current_space[k]["max"])
+                        for k in current_space
+                    )
+                    default_key = tuple(round(float(default_p[k]), 6) for k in sorted(current_space))
+                    existing_keys = {
+                        tuple(round(float(c[k]), 6) for k in sorted(current_space))
+                        for c in candidates
+                        if all(k in c for k in current_space)
+                    }
+                    if in_space and default_key not in existing_keys:
+                        candidates.insert(0, default_p)
 
                 round_trials: list[dict[str, Any]] = []
                 for c_idx, cand_params in enumerate(candidates):
@@ -518,6 +538,13 @@ class OptimizerManager:
                         eval_res["stress"],
                         min_oos_trades=min_oos_trades,
                     )
+                    u_score_no_2x = compute_single_utility(
+                        eval_res["isMetrics"],
+                        eval_res["oosMetrics"],
+                        eval_res["stress"],
+                        min_oos_trades=min_oos_trades,
+                        include_2x_stress=False,
+                    )
                     trial_doc = {
                         "trialId": t_id,
                         "sessionId": session_id,
@@ -538,6 +565,7 @@ class OptimizerManager:
                         "compositeScore": None,
                         "passedHardGate": hard_ok,
                         "rejectReasons": rej,
+                        "_singleScoreNo2x": u_score_no_2x,
                         "_folds": eval_res["folds"],
                         "_oosTrades": eval_res["oosTrades"],
                     }
@@ -592,6 +620,7 @@ class OptimizerManager:
                             nb_res["oosMetrics"],
                             nb_res["stress"],
                             min_oos_trades=min_oos_trades,
+                            include_2x_stress=False,
                         )
                         nb_evals.append(
                             {
@@ -604,7 +633,8 @@ class OptimizerManager:
                                 "closedTrades": nb_res["oosMetrics"]["closedTrades"],
                             }
                         )
-                    nb_report = compute_plateau_score(float(cand_doc["singleScore"] or 0.0), nb_evals)
+                    # 中心点与邻域统一使用不含 2x 项的 1x 效用口径，防止不对称高估尖峰
+                    nb_report = compute_plateau_score(float(cand_doc["_singleScoreNo2x"]), nb_evals)
                     cand_doc["neighborhood"] = nb_report
                     cand_doc["plateauScore"] = nb_report["neighborMeanScore"]
                     cand_doc["compositeScore"] = nb_report["compositeScore"]
@@ -768,82 +798,98 @@ class OptimizerManager:
         symbols = list(detail["symbols"])
         initial_usdt = float((detail.get("config") or {}).get("initialUsdt") or 500.0)
         enable_short = bool((detail.get("config") or {}).get("enableShort", True))
+        fp = str(detail["datasetFingerprint"])
 
-        # 唯一受控入口：HOLDOUT 模式（预热窗仅用于指标，成交严格从 dev_end_ms 开始）
-        holdout_reader = VaultSealedMarketReader(self.store, dev_end_ms, mode="HOLDOUT")
-        sym_candles: dict[str, list[dict[str, Any]]] = {}
-        sym_funding: dict[str, list[dict[str, Any]]] = {}
-        for sym in symbols:
-            bars = holdout_reader.load_klines(sym, timeframe, warmup_start, holdout_end_ms, market="futures")
-            if len(bars) >= 220:
-                sym_candles[sym] = bars
-                _, _, f_hist = holdout_reader.load_derivatives(sym, warmup_start, holdout_end_ms)
-                sym_funding[sym] = f_hist
+        # 先原子占锁 UNSEALING，消除并发双解封竞态且异常时绝不回滚为 SEALED
+        await self.ledger.begin_unseal_holdout_audit(fp)
 
-        ts_index_map, regime_map, funding_sorted_map = await asyncio.to_thread(
-            precompute_symbol_cache, sym_candles, sym_funding
-        )
-        s1_p = build_s1_params(best_trial["params"])
+        try:
+            holdout_reader = VaultSealedMarketReader(self.store, dev_end_ms, mode="HOLDOUT")
 
-        ho_res = await asyncio.to_thread(
-            simulate_s1_portfolio,
-            symbol_candles=sym_candles,
-            ts_index_map=ts_index_map,
-            regime_map=regime_map,
-            funding_sorted_map=funding_sorted_map,
-            params=s1_p,
-            cfg=eff_cfg,
-            initial_usdt=initial_usdt,
-            eval_start_ms=dev_end_ms,
-            eval_end_ms=holdout_end_ms,
-            timeframe=timeframe,
-            enable_short=enable_short,
-            trade_prefix=f"{session_id}_ho",
-        )
-        ho_2x = await asyncio.to_thread(
-            simulate_s1_portfolio,
-            symbol_candles=sym_candles,
-            ts_index_map=ts_index_map,
-            regime_map=regime_map,
-            funding_sorted_map=funding_sorted_map,
-            params=s1_p,
-            cfg=eff_cfg_2x,
-            initial_usdt=initial_usdt,
-            eval_start_ms=dev_end_ms,
-            eval_end_ms=holdout_end_ms,
-            timeframe=timeframe,
-            enable_short=enable_short,
-            trade_prefix=f"{session_id}_ho2x",
-        )
-        ex5 = compute_ex_top5_stress(ho_res["trades"], initial_usdt)
-        ho_m = ho_res["metrics"]
-        ho_stress = {
-            "doubleSlippageReturnPct": ho_2x["metrics"]["totalReturnPct"],
-            "doubleSlippageProfitFactor": ho_2x["metrics"]["profitFactor"],
-            **ex5,
-        }
+            def _load_holdout_data() -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+                candles_map: dict[str, list[dict[str, Any]]] = {}
+                funding_map: dict[str, list[dict[str, Any]]] = {}
+                for sym in symbols:
+                    bars = holdout_reader.load_klines(sym, timeframe, warmup_start, holdout_end_ms, market="futures")
+                    if len(bars) >= 220:
+                        candles_map[sym] = bars
+                        _, _, f_hist = holdout_reader.load_derivatives(sym, warmup_start, holdout_end_ms)
+                        funding_map[sym] = f_hist
+                return candles_map, funding_map
 
-        reasons: list[str] = []
-        if float(ho_m["totalReturnPct"]) <= 0:
-            reasons.append(f"盲测净收益率 {ho_m['totalReturnPct']:+.2f}% <= 0%")
-        if float(ho_m["maxDrawdownPct"]) > 18.0:
-            reasons.append(f"盲测最大回撤 {ho_m['maxDrawdownPct']:.2f}% > 18.0%")
-        if float(ho_m["profitFactor"]) < 1.05:
-            reasons.append(f"盲测 Profit Factor {ho_m['profitFactor']:.2f} < 1.05")
-        if float(ho_stress["doubleSlippageReturnPct"]) <= 0:
-            reasons.append(f"盲测 2x 滑点压测收益 {ho_stress['doubleSlippageReturnPct']:+.2f}% <= 0%")
+            sym_candles, sym_funding = await asyncio.to_thread(_load_holdout_data)
+            ts_index_map, regime_map, funding_sorted_map = await asyncio.to_thread(
+                precompute_symbol_cache, sym_candles, sym_funding
+            )
+            s1_p = build_s1_params(best_trial["params"])
 
-        passed = len(reasons) == 0
-        await self.ledger.consume_holdout_audit(
-            dataset_fingerprint=detail["datasetFingerprint"],
-            candidate_trial_id=best_trial["trialId"],
-            candidate_params=best_trial["params"],
-            holdout_metrics=ho_m,
-            holdout_stress=ho_stress,
-            holdout_equity=ho_res["equityCurve"],
-            passed=passed,
-            reject_reasons=reasons,
-        )
+            ho_res = await asyncio.to_thread(
+                simulate_s1_portfolio,
+                symbol_candles=sym_candles,
+                ts_index_map=ts_index_map,
+                regime_map=regime_map,
+                funding_sorted_map=funding_sorted_map,
+                params=s1_p,
+                cfg=eff_cfg,
+                initial_usdt=initial_usdt,
+                eval_start_ms=dev_end_ms,
+                eval_end_ms=holdout_end_ms,
+                timeframe=timeframe,
+                enable_short=enable_short,
+                trade_prefix=f"{session_id}_ho",
+            )
+            ho_2x = await asyncio.to_thread(
+                simulate_s1_portfolio,
+                symbol_candles=sym_candles,
+                ts_index_map=ts_index_map,
+                regime_map=regime_map,
+                funding_sorted_map=funding_sorted_map,
+                params=s1_p,
+                cfg=eff_cfg_2x,
+                initial_usdt=initial_usdt,
+                eval_start_ms=dev_end_ms,
+                eval_end_ms=holdout_end_ms,
+                timeframe=timeframe,
+                enable_short=enable_short,
+                trade_prefix=f"{session_id}_ho2x",
+            )
+            ex5 = compute_ex_top5_stress(ho_res["trades"], initial_usdt)
+            ho_m = ho_res["metrics"]
+            ho_stress = {
+                "doubleSlippageReturnPct": ho_2x["metrics"]["totalReturnPct"],
+                "doubleSlippageProfitFactor": ho_2x["metrics"]["profitFactor"],
+                **ex5,
+            }
+
+            reasons: list[str] = []
+            if float(ho_m["totalReturnPct"]) <= 0:
+                reasons.append(f"盲测净收益率 {ho_m['totalReturnPct']:+.2f}% <= 0%")
+            if float(ho_m["maxDrawdownPct"]) > 18.0:
+                reasons.append(f"盲测最大回撤 {ho_m['maxDrawdownPct']:.2f}% > 18.0%")
+            if float(ho_m["profitFactor"]) < 1.05:
+                reasons.append(f"盲测 Profit Factor {ho_m['profitFactor']:.2f} < 1.05")
+            if float(ho_stress["doubleSlippageReturnPct"]) <= 0:
+                reasons.append(f"盲测 2x 滑点压测收益 {ho_stress['doubleSlippageReturnPct']:+.2f}% <= 0%")
+
+            passed = len(reasons) == 0
+            await self.ledger.consume_holdout_audit(
+                dataset_fingerprint=fp,
+                candidate_trial_id=best_trial["trialId"],
+                candidate_params=best_trial["params"],
+                holdout_metrics=ho_m,
+                holdout_stress=ho_stress,
+                holdout_equity=ho_res["equityCurve"],
+                passed=passed,
+                reject_reasons=reasons,
+            )
+        except Exception as exc:
+            await self.ledger.fail_unseal_holdout_audit(fp, str(exc))
+            await self.ledger.update_session(
+                session_id,
+                status="HOLDOUT_FAILED",
+                error_message=f"盲测解封异常: {exc}",
+            )
+            raise
 
         promoted_profile_id = ""
         profile_doc: dict[str, Any] | None = None

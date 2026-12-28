@@ -37,6 +37,7 @@ import type {
 } from "@/types/optimizer";
 import { cn } from "@/utils/cn";
 import {
+  formatDuration,
   formatFullTime,
   formatPct,
   formatPrice,
@@ -104,8 +105,8 @@ export function AntiOverfitReportDrawer({
   onLinkToThread: (sessionId: string) => void;
   onReuseConfig: (sessionId: string) => void;
   onOpenCreateModal: () => void;
-  onUnseal: () => void;
-  onActivateProfile: (profileId: string) => void;
+  onUnseal: () => Promise<boolean> | void;
+  onActivateProfile: (profileId: string) => Promise<boolean> | void;
   onAskAudit: (sessionId: string) => void;
 }) {
   const mode = useOptimizerStore((s) => s.rightPanelMode);
@@ -135,9 +136,10 @@ export function AntiOverfitReportDrawer({
       className="inspector-container flex h-full w-full flex-col overflow-hidden bg-canvas"
     >
       {/* 顶部固定切换栏 */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-line bg-panel px-3">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-line bg-panel px-2.5">
         <SegmentedControl<RightPanelMode>
           size="sm"
+          className="inspector-header-seg min-w-0 shrink"
           aria-label="切换右侧工作栏视图"
           value={mode}
           onValueChange={setRightPanelMode}
@@ -173,7 +175,7 @@ export function AntiOverfitReportDrawer({
               onClick={() => onAskAudit(detail.sessionId)}
             >
               <Bot className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">问 AI 审计</span>
+              <span className="inspector-ai-label">问 AI 审计</span>
             </Button>
           ) : null}
           <Button
@@ -434,16 +436,16 @@ export function AntiOverfitReportDrawer({
               >
                 <div className="sticky top-0 z-10 -mx-4 overflow-x-auto border-b border-line bg-canvas/95 px-4 backdrop-blur-sm scrollbar-none">
                   <TabsList className="w-full justify-start border-b-0">
-                    <TabsTrigger value="wfa" className="gap-1.5 px-2.5 py-2 text-xs">
+                    <TabsTrigger value="wfa" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
                       WFA 演进
                     </TabsTrigger>
-                    <TabsTrigger value="plateau" className="gap-1.5 px-2.5 py-2 text-xs">
+                    <TabsTrigger value="plateau" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
                       参数高原
                     </TabsTrigger>
-                    <TabsTrigger value="attribution" className="gap-1.5 px-2.5 py-2 text-xs">
+                    <TabsTrigger value="attribution" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
                       归因拆解
                     </TabsTrigger>
-                    <TabsTrigger value="ai" className="gap-1.5 px-2.5 py-2 text-xs">
+                    <TabsTrigger value="ai" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
                       <span>AI 审计轨迹</span>
                       {aiCount > 0 ? (
                         <span className="num rounded bg-elevated px-1 py-0 text-[10px] text-muted">
@@ -451,7 +453,7 @@ export function AntiOverfitReportDrawer({
                         </span>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="trades" className="gap-1.5 px-2.5 py-2 text-xs">
+                    <TabsTrigger value="trades" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
                       <span>最差亏损单</span>
                       {tradesCount > 0 ? (
                         <span className="num rounded bg-elevated px-1 py-0 text-[10px] text-muted">
@@ -459,7 +461,7 @@ export function AntiOverfitReportDrawer({
                         </span>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="vault" className="gap-1.5 px-2.5 py-2 text-xs">
+                    <TabsTrigger value="vault" className="gap-1 whitespace-nowrap px-2 py-2 text-xs">
                       <span>盲测与参数包</span>
                       {canUnseal ? (
                         <span
@@ -500,7 +502,7 @@ export function AntiOverfitReportDrawer({
                           {detail.wfaFolds.map((f) => (
                             <tr key={f.foldIndex} className="hover:bg-hover/40">
                               <td className="num whitespace-nowrap px-3 py-2 font-medium text-ink">
-                                Fold #{f.foldIndex + 1}
+                                第 {f.foldIndex + 1} 折
                               </td>
                               <td
                                 className={cn(
@@ -574,7 +576,7 @@ export function AntiOverfitReportDrawer({
                               开仓价 / 平仓价
                             </th>
                             <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
-                              净盈亏(U)
+                              净盈亏 (USDT)
                             </th>
                             <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
                               R倍数
@@ -623,7 +625,7 @@ export function AntiOverfitReportDrawer({
                                 {t.r_multiple.toFixed(2)}R
                               </td>
                               <td className="num whitespace-nowrap px-3 py-2 text-right text-muted">
-                                {t.hold_hours.toFixed(1)}h
+                                {formatDuration(Math.round(t.hold_hours * 3600))}
                               </td>
                               <td className="num whitespace-nowrap px-3 py-2 text-[11px] text-muted">
                                 {formatFullTime(t.exit_ts)}

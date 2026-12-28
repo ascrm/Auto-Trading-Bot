@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import aiosqlite
+
 from binance_bot.optimizer.ledger import OptimizationLedger
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -136,7 +138,7 @@ class OptimizationReadTools:
 
         try:
             result = await self._dispatch(tool_name, raw_args)
-        except Exception as exc:
+        except (RuntimeError, ValueError, TypeError, KeyError, OSError, aiosqlite.Error) as exc:
             result = {"error": f"工具执行失败: {exc}"}
 
         encoded = json.dumps(result, ensure_ascii=False)

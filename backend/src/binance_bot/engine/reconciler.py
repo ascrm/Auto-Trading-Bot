@@ -70,15 +70,21 @@ class PositionReconciler:
             await self._on_position_disappeared(disappeared)
         self._last_known_positions = set(live_positions.keys())
 
-        # 2. 检查每个真实持仓是否具有 STOP_MARKET 保护单（以 mark/entry 较不利侧兜底防 -2021）
+        # 2. 检查每个真实持仓是否具有足额 STOP_MARKET 保护单（以 mark/entry 较不利侧兜底防 -2021）
         for sym, pos in live_positions.items():
-            if sym in sl_by_sym:
-                continue
             entry = D(pos["entry_price"])
             mark = D(pos.get("mark_price") or entry)
             qty = D(pos["qty"])
             side = str(pos["side"]).upper()
             if entry <= 0 or qty <= 0:
+                continue
+            existing_sls = sl_by_sym.get(sym) or []
+            has_close_all_sl = any(bool(od.get("closePosition")) for od in existing_sls)
+            covered_qty = sum(
+                (D(od.get("quantity") or od.get("origQty") or "0") for od in existing_sls),
+                Decimal(0),
+            )
+            if has_close_all_sl or covered_qty >= qty * Decimal("0.99"):
                 continue
             saved_sl = D(pos.get("stop_loss"))
             if side == "LONG":
@@ -93,10 +99,25 @@ class PositionReconciler:
                 else:
                     base_px = max(entry, mark) if mark > 0 else entry
                     sl_price = base_px * (Decimal(1) + self.fallback_stop_pct)
-            prot = await self.broker.set_protection_orders(sym, side, qty, sl_price)
+            old_ids = [str(od.get("algoId") or "") for od in existing_sls if od.get("algoId")]
+            prot = await self.broker.set_protection_orders(
+                sym,
+                side,
+                qty,
+                sl_price,
+                old_stop_order_id=old_ids[0] if old_ids else None,
+            )
+            if prot.ok and len(old_ids) > 1:
+                for extra_id in old_ids[1:]:
+                    if extra_id != prot.stop_order_id:
+                        try:
+                            await self.broker.cancel_algo_order(sym, extra_id)
+                        except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+                            self._logger.warning("reconcile_cancel_stale_sl_failed", symbol=sym, algo_id=extra_id, error=str(exc))
+            reason_prefix = "止损单数量不足" if existing_sls else "缺少 STOP_MARKET 保护单"
             msg = (
-                f"对账发现 {sym} {side} 缺少 STOP_MARKET 保护单，已按兜底 {self.fallback_stop_pct*100:.1f}% "
-                f"补挂 ({'成功' if prot.ok else '失败: ' + prot.message})"
+                f"对账发现 {sym} {side} {reason_prefix}，已按全量 {qty} 补挂 "
+                f"({'成功' if prot.ok else '失败: ' + prot.message})"
             )
             actions.append(msg)
             await self._emit_alert("NAKED_POSITION_PROTECTED", "CRITICAL" if not prot.ok else "WARN", msg)

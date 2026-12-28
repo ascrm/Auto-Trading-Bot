@@ -4,7 +4,7 @@ services:
     container_name: binance-bot-redis
     ports:
       - "127.0.0.1:6379:6379"
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-lru"]
     volumes:
       - ./data/redis:/data
     restart: unless-stopped

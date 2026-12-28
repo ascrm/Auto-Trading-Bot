@@ -10,12 +10,23 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
-ENV_PATH = PROJECT_ROOT / ".env"
+
+
+def _resolve_env_path() -> Path:
+    explicit = os.getenv("BOT_ENV_PATH")
+    if explicit:
+        return Path(explicit)
+    if os.getenv("BOT_DATA_DIR"):
+        return Path(os.environ["BOT_DATA_DIR"]) / ".env"
+    return PROJECT_ROOT / ".env"
+
+
+ENV_PATH = _resolve_env_path()
 DATA_DIR = Path(os.getenv("BOT_DATA_DIR") or (PROJECT_ROOT / "data"))
 CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = DATA_DIR / "trading.db"
@@ -481,7 +492,7 @@ class EnvSettings(BaseSettings):
     """环境变量配置（仅从系统环境与根目录 .env 加载）。"""
 
     model_config = SettingsConfigDict(
-        env_file=PROJECT_ROOT / ".env",
+        env_file=ENV_PATH,
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -643,15 +654,21 @@ class BotConfig(BaseModel):
             self.watchlist_groups = migrate_watchlist_to_groups(self.watchlist, self.watchlist_tags)
 
 
-def load_env_settings() -> EnvSettings:
-    """加载环境变量与根目录 .env；页面可编辑项以 .env 持久化值为准。"""
-    overrides: dict[str, Any] = {}
-    if ENV_PATH.exists():
-        file_values = dotenv_values(ENV_PATH, encoding="utf-8")
-        for key in UI_EDITABLE_ENV_KEYS:
-            if key in file_values and file_values[key] is not None:
-                overrides[key.lower()] = file_values[key]
-    return EnvSettings(**overrides)
+def validate_http_url(url: str, label: str = "URL") -> str:
+    """校验 URL 仅允许合法的 http:// 或 https:// 协议，空串直接透传。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{label} 必须为合法的 http:// 或 https:// 地址")
+    return text
+
+
+def load_env_settings(env_path: Path | None = None) -> EnvSettings:
+    """加载环境变量与 .env 文件；严格遵循 os.environ > .env > 默认值 优先级。"""
+    target = env_path or ENV_PATH
+    return EnvSettings(_env_file=target if target.exists() else None)
 
 
 def validate_config(raw: dict[str, Any]) -> BotConfig:
@@ -685,6 +702,7 @@ def save_config(cfg: BotConfig, config_path: Path = CONFIG_PATH) -> None:
 def update_env_file(updates: dict[str, str], env_path: Path | None = None) -> None:
     """原子更新根目录 .env 中的指定键，保留未改动行并同步当前进程环境。"""
     target = env_path or ENV_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
     existing_lines: list[str] = []
     if target.exists():
         existing_lines = target.read_text(encoding="utf-8").splitlines()

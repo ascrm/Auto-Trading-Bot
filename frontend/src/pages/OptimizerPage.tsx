@@ -51,6 +51,7 @@ import type { AgentChatThread } from "@/types/agent";
 import type { OptimizerSessionSummary, SearchSpaceOverride } from "@/types/optimizer";
 import { cn } from "@/utils/cn";
 import { formatTime } from "@/utils/format";
+import { isImeComposing } from "@/utils/keyboard";
 
 const LEFT_WIDTH_KEY = "quant_opt_left_width";
 const RIGHT_WIDTH_KEY = "quant_opt_right_width";
@@ -61,6 +62,7 @@ const DEFAULT_RIGHT_WIDTH = 520;
 const MIN_RIGHT_WIDTH = 360;
 const MAX_RIGHT_WIDTH = 860;
 const MIN_CENTER_WIDTH = 380;
+const NARROW_MUTUAL_EXCLUSION_WIDTH = 1040;
 
 function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
   try {
@@ -157,10 +159,10 @@ export function OptimizerPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [threadSearch, setThreadSearch] = useState("");
-  const [leftWidth, setLeftWidth] = useState(() =>
+  const [preferredLeftWidth, setPreferredLeftWidth] = useState(() =>
     readStoredWidth(LEFT_WIDTH_KEY, DEFAULT_LEFT_WIDTH, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
   );
-  const [rightWidth, setRightWidth] = useState(() =>
+  const [preferredRightWidth, setPreferredRightWidth] = useState(() =>
     readStoredWidth(
       RIGHT_WIDTH_KEY,
       DEFAULT_RIGHT_WIDTH,
@@ -168,6 +170,7 @@ export function OptimizerPage() {
       MAX_RIGHT_WIDTH
     )
   );
+  const [containerWidth, setContainerWidth] = useState(0);
   const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
 
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -184,17 +187,39 @@ export function OptimizerPage() {
   const [activatingId, setActivatingId] = useState<string | null>(null);
   const [resettingDrift, setResettingDrift] = useState(false);
 
-  const leftWidthRef = useRef(leftWidth);
-  const rightWidthRef = useRef(rightWidth);
+  // 由偏好宽度和容器宽动态派生有效渲染宽度，窗口放大后自动恢复偏好宽
+  const { effectiveLeftWidth, effectiveRightWidth } = useMemo(() => {
+    let effLeft = preferredLeftWidth;
+    let effRight = preferredRightWidth;
+    if (containerWidth <= 0) {
+      return { effectiveLeftWidth: effLeft, effectiveRightWidth: effRight };
+    }
+    const curLeft = sidebarOpen ? effLeft : 0;
+    const curRight = rightPanelOpen ? effRight : 0;
+    let overflow = curLeft + curRight + MIN_CENTER_WIDTH - containerWidth;
+    if (overflow > 0 && rightPanelOpen) {
+      const nextRight = Math.max(MIN_RIGHT_WIDTH, effRight - overflow);
+      overflow -= effRight - nextRight;
+      effRight = nextRight;
+    }
+    if (overflow > 0 && sidebarOpen) {
+      const nextLeft = Math.max(MIN_LEFT_WIDTH, effLeft - overflow);
+      effLeft = nextLeft;
+    }
+    return { effectiveLeftWidth: effLeft, effectiveRightWidth: effRight };
+  }, [preferredLeftWidth, preferredRightWidth, containerWidth, sidebarOpen, rightPanelOpen]);
+
+  const effectiveLeftWidthRef = useRef(effectiveLeftWidth);
+  const effectiveRightWidthRef = useRef(effectiveRightWidth);
   const sidebarOpenRef = useRef(sidebarOpen);
   const rightPanelOpenRef = useRef(rightPanelOpen);
 
   useEffect(() => {
-    leftWidthRef.current = leftWidth;
-  }, [leftWidth]);
+    effectiveLeftWidthRef.current = effectiveLeftWidth;
+  }, [effectiveLeftWidth]);
   useEffect(() => {
-    rightWidthRef.current = rightWidth;
-  }, [rightWidth]);
+    effectiveRightWidthRef.current = effectiveRightWidth;
+  }, [effectiveRightWidth]);
   useEffect(() => {
     sidebarOpenRef.current = sidebarOpen;
   }, [sidebarOpen]);
@@ -202,49 +227,25 @@ export function OptimizerPage() {
     rightPanelOpenRef.current = rightPanelOpen;
   }, [rightPanelOpen]);
 
-  // 窄窗口自适应压窄左右栏，优先保留中间主舞台可用宽度
-  const clampPanelsToContainer = useCallback((containerWidth: number) => {
-    if (containerWidth <= 0) return;
-    const isLeftOpen = sidebarOpenRef.current;
-    const isRightOpen = rightPanelOpenRef.current;
-    const curLeft = isLeftOpen ? leftWidthRef.current : 0;
-    const curRight = isRightOpen ? rightWidthRef.current : 0;
-    let overflow = curLeft + curRight + MIN_CENTER_WIDTH - containerWidth;
-    if (overflow <= 0) return;
-
-    if (isRightOpen) {
-      const nextRight = Math.max(MIN_RIGHT_WIDTH, rightWidthRef.current - overflow);
-      const saved = rightWidthRef.current - nextRight;
-      if (saved > 0) {
-        overflow -= saved;
-        setRightWidth(nextRight);
-      }
-    }
-    if (overflow > 0 && isLeftOpen) {
-      const nextLeft = Math.max(MIN_LEFT_WIDTH, leftWidthRef.current - overflow);
-      if (nextLeft !== leftWidthRef.current) {
-        setLeftWidth(nextLeft);
-      }
-    }
-  }, []);
-
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    setContainerWidth(el.getBoundingClientRect().width);
     const obs = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      clampPanelsToContainer(entry.contentRect.width);
+      setContainerWidth(entry.contentRect.width);
     });
     obs.observe(el);
     return () => obs.disconnect();
-  }, [clampPanelsToContainer]);
+  }, []);
 
+  // 窄视口（<1040px）同时展开三栏会裁切右侧工作栏，自动互斥收起左侧对话栏
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    clampPanelsToContainer(el.getBoundingClientRect().width);
-  }, [sidebarOpen, rightPanelOpen, clampPanelsToContainer]);
+    if (containerWidth > 0 && containerWidth < NARROW_MUTUAL_EXCLUSION_WIDTH && sidebarOpen && rightPanelOpen) {
+      setSidebarOpen(false);
+    }
+  }, [containerWidth, sidebarOpen, rightPanelOpen]);
 
   useEffect(() => {
     return () => {
@@ -266,9 +267,9 @@ export function OptimizerPage() {
     dragCleanupRef.current?.();
 
     const startX = e.clientX;
-    const startLeft = leftWidthRef.current;
-    const startRight = rightWidthRef.current;
-    const containerWidth = containerRef.current?.getBoundingClientRect().width ?? 1440;
+    const startLeft = effectiveLeftWidthRef.current;
+    const startRight = effectiveRightWidthRef.current;
+    const cw = containerRef.current?.getBoundingClientRect().width ?? 1440;
 
     setResizingSide(side);
     const prevCursor = document.body.style.cursor;
@@ -281,23 +282,23 @@ export function OptimizerPage() {
     const handleMove = (ev: PointerEvent) => {
       const delta = ev.clientX - startX;
       if (side === "left") {
-        const reservedRight = rightPanelOpenRef.current ? rightWidthRef.current : 0;
+        const reservedRight = rightPanelOpenRef.current ? effectiveRightWidthRef.current : 0;
         const maxLeft = Math.max(
           MIN_LEFT_WIDTH,
-          Math.min(MAX_LEFT_WIDTH, containerWidth - MIN_CENTER_WIDTH - reservedRight)
+          Math.min(MAX_LEFT_WIDTH, cw - MIN_CENTER_WIDTH - reservedRight)
         );
         latestValue = Math.round(Math.min(maxLeft, Math.max(MIN_LEFT_WIDTH, startLeft + delta)));
-        setLeftWidth(latestValue);
+        setPreferredLeftWidth(latestValue);
       } else {
-        const reservedLeft = sidebarOpenRef.current ? leftWidthRef.current : 0;
+        const reservedLeft = sidebarOpenRef.current ? effectiveLeftWidthRef.current : 0;
         const maxRight = Math.max(
           MIN_RIGHT_WIDTH,
-          Math.min(MAX_RIGHT_WIDTH, containerWidth - MIN_CENTER_WIDTH - reservedLeft)
+          Math.min(MAX_RIGHT_WIDTH, cw - MIN_CENTER_WIDTH - reservedLeft)
         );
         latestValue = Math.round(
           Math.min(maxRight, Math.max(MIN_RIGHT_WIDTH, startRight - delta))
         );
-        setRightWidth(latestValue);
+        setPreferredRightWidth(latestValue);
       }
     };
 
@@ -326,24 +327,24 @@ export function OptimizerPage() {
   };
 
   const resetPanelWidth = (side: "left" | "right") => {
-    const containerWidth = containerRef.current?.getBoundingClientRect().width ?? 1440;
+    const cw = containerRef.current?.getBoundingClientRect().width ?? 1440;
     if (side === "left") {
-      const reservedRight = rightPanelOpenRef.current ? rightWidthRef.current : 0;
+      const reservedRight = rightPanelOpenRef.current ? effectiveRightWidthRef.current : 0;
       const maxLeft = Math.max(
         MIN_LEFT_WIDTH,
-        Math.min(MAX_LEFT_WIDTH, containerWidth - MIN_CENTER_WIDTH - reservedRight)
+        Math.min(MAX_LEFT_WIDTH, cw - MIN_CENTER_WIDTH - reservedRight)
       );
       const next = Math.min(DEFAULT_LEFT_WIDTH, maxLeft);
-      setLeftWidth(next);
+      setPreferredLeftWidth(next);
       writeStoredWidth(LEFT_WIDTH_KEY, next);
     } else {
-      const reservedLeft = sidebarOpenRef.current ? leftWidthRef.current : 0;
+      const reservedLeft = sidebarOpenRef.current ? effectiveLeftWidthRef.current : 0;
       const maxRight = Math.max(
         MIN_RIGHT_WIDTH,
-        Math.min(MAX_RIGHT_WIDTH, containerWidth - MIN_CENTER_WIDTH - reservedLeft)
+        Math.min(MAX_RIGHT_WIDTH, cw - MIN_CENTER_WIDTH - reservedLeft)
       );
       const next = Math.min(DEFAULT_RIGHT_WIDTH, maxRight);
-      setRightWidth(next);
+      setPreferredRightWidth(next);
       writeStoredWidth(RIGHT_WIDTH_KEY, next);
     }
   };
@@ -368,8 +369,9 @@ export function OptimizerPage() {
   const detailQuery = useQuery({
     queryKey: ["optimizer-detail", activeSessionId],
     queryFn: () => fetchOptimizerSessionDetail(activeSessionId as string),
-    enabled: Boolean(activeSessionId),
-    refetchInterval: (q) => (q.state.data?.status === "RUNNING" ? 4000 : false),
+    enabled: Boolean(activeSessionId) && rightPanelOpen,
+    refetchInterval: (q) =>
+      rightPanelOpen && q.state.data?.status === "RUNNING" ? 4000 : false,
   });
 
   const profilesQuery = useQuery({
@@ -380,7 +382,8 @@ export function OptimizerPage() {
   const driftQuery = useQuery({
     queryKey: ["drift-status"],
     queryFn: fetchDriftStatus,
-    refetchInterval: 30_000,
+    refetchInterval: false,
+    staleTime: 30_000,
   });
 
   const sessions = useMemo(() => sessionsQuery.data ?? [], [sessionsQuery.data]);
@@ -584,8 +587,8 @@ export function OptimizerPage() {
     }
   };
 
-  const handleUnsealHoldout = async () => {
-    if (!activeSessionId) return;
+  const handleUnsealHoldout = async (): Promise<boolean> => {
+    if (!activeSessionId) return false;
     setUnsealing(true);
     try {
       const res = await unsealOptimizerHoldout(activeSessionId);
@@ -599,14 +602,16 @@ export function OptimizerPage() {
         queryKey: ["optimizer-detail", activeSessionId],
       });
       void queryClient.invalidateQueries({ queryKey: ["optimizer-profiles"] });
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "盲测解封失败");
+      return false;
     } finally {
       setUnsealing(false);
     }
   };
 
-  const handleActivateProfile = async (profileId: string) => {
+  const handleActivateProfile = async (profileId: string): Promise<boolean> => {
     setActivatingId(profileId);
     try {
       const res = await activateStrategyProfile(profileId);
@@ -614,24 +619,29 @@ export function OptimizerPage() {
       else toast.warning(res.syncWarning || "参数包已写入配置，但未实时通知引擎");
       void queryClient.invalidateQueries({ queryKey: ["optimizer-profiles"] });
       void queryClient.invalidateQueries({ queryKey: ["optimizer-meta"] });
+      void queryClient.invalidateQueries({ queryKey: ["settings"] });
       void queryClient.invalidateQueries({
         queryKey: ["optimizer-detail", activeSessionId],
       });
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "激活参数包失败");
+      return false;
     } finally {
       setActivatingId(null);
     }
   };
 
-  const handleResetDrift = async () => {
+  const handleResetDrift = async (): Promise<boolean> => {
     setResettingDrift(true);
     try {
       await resetDriftStatus();
-      toast.success("已重置实盘退化监控为 NORMAL");
+      toast.success("已重置实盘退化监控为正常 (L0)");
       void queryClient.invalidateQueries({ queryKey: ["drift-status"] });
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "重置退化状态失败");
+      return false;
     } finally {
       setResettingDrift(false);
     }
@@ -658,7 +668,9 @@ export function OptimizerPage() {
     >
       {/* 左侧对话栏（常驻 DOM，收起时宽过渡到 0 防文字折行抖动） */}
       <div
-        style={{ width: sidebarOpen ? leftWidth : 0 }}
+        aria-hidden={!sidebarOpen}
+        inert={!sidebarOpen}
+        style={{ width: sidebarOpen ? effectiveLeftWidth : 0 }}
         className={cn(
           "relative flex h-full shrink-0 overflow-hidden bg-panel",
           sidebarOpen ? "border-r border-line opacity-100" : "pointer-events-none border-r-0 opacity-0",
@@ -666,7 +678,7 @@ export function OptimizerPage() {
         )}
       >
         <aside
-          style={{ width: leftWidth }}
+          style={{ width: effectiveLeftWidth }}
           className="flex h-full shrink-0 flex-col bg-panel"
         >
           <div className="flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
@@ -774,16 +786,23 @@ export function OptimizerPage() {
                           )}
                         >
                           {isEditing ? (
-                            <input
+                            <Input
+                              size="sm"
                               autoFocus
                               value={editingTitle}
                               onChange={(e) => setEditingTitle(e.target.value)}
                               onBlur={() => void handleCommitRename()}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter") void handleCommitRename();
-                                if (e.key === "Escape") setEditingThreadId(null);
+                                if (e.key === "Enter" && !isImeComposing(e)) {
+                                  e.preventDefault();
+                                  void handleCommitRename();
+                                }
+                                if (e.key === "Escape") {
+                                  e.stopPropagation();
+                                  setEditingThreadId(null);
+                                }
                               }}
-                              className="w-full rounded border border-accent bg-control px-1.5 py-0.5 text-xs text-ink outline-none"
+                              className="h-6 border-accent px-1.5 text-xs"
                             />
                           ) : (
                             <>
@@ -879,7 +898,12 @@ export function OptimizerPage() {
                 className="h-8 w-8 shrink-0"
                 title="展开对话栏"
                 aria-label="展开对话栏"
-                onClick={() => setSidebarOpen(true)}
+                onClick={() => {
+                  if (containerWidth > 0 && containerWidth < NARROW_MUTUAL_EXCLUSION_WIDTH) {
+                    useOptimizerStore.getState().setRightPanelOpen(false);
+                  }
+                  setSidebarOpen(true);
+                }}
               >
                 <PanelLeftOpen className="h-4 w-4" />
               </Button>
@@ -987,7 +1011,12 @@ export function OptimizerPage() {
 
             <button
               type="button"
-              onClick={() => toggleRightPanel()}
+              onClick={() => {
+                if (!rightPanelOpen && containerWidth > 0 && containerWidth < NARROW_MUTUAL_EXCLUSION_WIDTH) {
+                  setSidebarOpen(false);
+                }
+                toggleRightPanel();
+              }}
               aria-label={rightPanelOpen ? "关闭右侧工作栏" : "打开右侧工作栏"}
               title={rightPanelOpen ? "关闭右侧工作栏" : "打开右侧工作栏（报告 / 实验记录）"}
               className={cn(
@@ -1081,7 +1110,9 @@ export function OptimizerPage() {
 
       {/* 右侧平级工作栏（无遮罩，常驻 DOM 平滑伸缩） */}
       <div
-        style={{ width: rightPanelOpen ? rightWidth : 0 }}
+        aria-hidden={!rightPanelOpen}
+        inert={!rightPanelOpen}
+        style={{ width: rightPanelOpen ? effectiveRightWidth : 0 }}
         className={cn(
           "relative flex h-full shrink-0 overflow-hidden bg-canvas",
           rightPanelOpen
@@ -1090,7 +1121,7 @@ export function OptimizerPage() {
           resizingSide === null && "transition-[width,opacity] duration-200 ease-out"
         )}
       >
-        <div style={{ width: rightWidth }} className="h-full shrink-0">
+        <div style={{ width: effectiveRightWidth }} className="h-full shrink-0">
           <AntiOverfitReportDrawer
             detail={detailQuery.data ?? null}
             isLoading={Boolean(activeSessionId && detailQuery.isLoading)}
@@ -1104,8 +1135,8 @@ export function OptimizerPage() {
             onLinkToThread={(sid) => void handleLinkSessionWithCard(sid)}
             onReuseConfig={(sid) => void handleReuseConfig(sid)}
             onOpenCreateModal={() => openCreateModal(null)}
-            onUnseal={() => void handleUnsealHoldout()}
-            onActivateProfile={(pid) => void handleActivateProfile(pid)}
+            onUnseal={handleUnsealHoldout}
+            onActivateProfile={handleActivateProfile}
             onAskAudit={handleAskAudit}
           />
         </div>
@@ -1118,8 +1149,8 @@ export function OptimizerPage() {
         lockedRiskInvariants={metaQuery.data?.lockedRiskInvariants ?? {}}
         resettingDrift={resettingDrift}
         activatingId={activatingId}
-        onResetDrift={() => void handleResetDrift()}
-        onActivateProfile={(pid) => void handleActivateProfile(pid)}
+        onResetDrift={handleResetDrift}
+        onActivateProfile={handleActivateProfile}
       />
 
       {/* 新建 / 微调优化任务弹窗 */}

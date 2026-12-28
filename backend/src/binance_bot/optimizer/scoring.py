@@ -12,7 +12,7 @@ def _snap_value(val: float, step: float, hard_min: float, hard_max: float, is_in
     steps = round((clamped - hard_min) / step)
     snapped = hard_min + steps * step
     snapped = max(hard_min, min(hard_max, snapped))
-    return int(round(snapped)) if is_int else round(snapped, 6)
+    return round(snapped) if is_int else round(snapped, 6)
 
 
 def evaluate_hard_gate(
@@ -64,8 +64,9 @@ def compute_single_utility(
     stress: dict[str, Any],
     *,
     min_oos_trades: int = 80,
+    include_2x_stress: bool = True,
 ) -> float:
-    """第二层：单点 OOS 稳健效用函数 U(theta)。"""
+    """第二层：单点 OOS 稳健效用函数 U(theta)；邻域对比可关闭 2x 项以保证同口径。"""
     oos_ann = float(oos_metrics.get("annualizedReturnPct") or 0.0)
     oos_dd = float(oos_metrics.get("maxDrawdownPct") or 0.0)
     oos_sortino = float(oos_metrics.get("sortinoRatio") or 0.0)
@@ -82,7 +83,11 @@ def compute_single_utility(
     c_tilde = math.tanh((oos_ann / max(oos_dd, 5.0)) * 0.5)
     s_tilde = math.tanh(oos_sortino / 2.5)
     pf_tilde = math.tanh(max(0.0, oos_pf - 1.0)) if oos_pf >= 1.0 else -math.tanh(1.0 - oos_pf)
-    r_stress = 0.5 * math.tanh(ret_2x / 20.0) + 0.5 * math.tanh(ret_ex5 / 20.0)
+    r_stress = (
+        0.5 * math.tanh(ret_2x / 20.0) + 0.5 * math.tanh(ret_ex5 / 20.0)
+        if include_2x_stress
+        else math.tanh(ret_ex5 / 20.0)
+    )
 
     p_dd = 0.8 * ((max(0.0, oos_dd - 12.0) / 8.0) ** 2)
     p_gap = 0.35 * max(0.0, 1.0 - (oos_sharpe / max(is_sharpe, 0.1)))
@@ -156,7 +161,7 @@ def _percentile(values: list[float], pct: float) -> float:
         return 0.0
     ordered = sorted(values)
     idx = (len(ordered) - 1) * max(0.0, min(1.0, pct))
-    lo = int(math.floor(idx))
+    lo = math.floor(idx)
     hi = min(len(ordered) - 1, lo + 1)
     frac = idx - lo
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac

@@ -39,8 +39,8 @@ export function DriftAndProfilesModal({
   lockedRiskInvariants?: Record<string, string | number>;
   resettingDrift: boolean;
   activatingId: string | null;
-  onResetDrift: () => void;
-  onActivateProfile: (profileId: string) => void;
+  onResetDrift: () => Promise<boolean> | void;
+  onActivateProfile: (profileId: string) => Promise<boolean> | void;
 }) {
   const open = useOptimizerStore((s) => s.driftModalOpen);
   const setOpen = useOptimizerStore((s) => s.setDriftModalOpen);

@@ -16,15 +16,44 @@ from binance_bot.config.settings import LOG_DIR
 
 _CONFIGURED = False
 _SENSITIVE_KEY_NAMES = frozenset(
-    {"api_key", "api_secret", "secret", "signature", "listen_key", "listenkey", "password", "token"}
+    {
+        "api_key",
+        "api_secret",
+        "secret",
+        "signature",
+        "listen_key",
+        "listenkey",
+        "password",
+        "token",
+        "opt_llm_api_key",
+        "webhook_url",
+        "notify_webhook_url",
+        "authorization",
+        "access_token",
+        "api_token",
+    }
 )
 _URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
-_PARAM_SECRET_RE = re.compile(r"(signature|listenKey|listen_key|api_secret|password)=([^&\s]+)", re.IGNORECASE)
+_PARAM_SECRET_RE = re.compile(
+    r"(signature|listenKey|listen_key|api_secret|password|access_token|token)=([^&\s]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}")
+_TG_BOT_RE = re.compile(r"(/bot)\d+:[^/\s'\"\\]+")
+
+
+def redact_text(text: str) -> str:
+    """脱敏文本中的 URL 凭据、查询密钥参数、Bearer/sk- Token 与 Telegram Bot Token。"""
+    masked = _URL_CRED_RE.sub(r"\1***@", text)
+    masked = _PARAM_SECRET_RE.sub(r"\1=***", masked)
+    masked = _BEARER_RE.sub("Bearer ***", masked)
+    masked = _SK_KEY_RE.sub("sk-***", masked)
+    return _TG_BOT_RE.sub(r"\1***", masked)
 
 
 def _redact_text(text: str) -> str:
-    masked = _URL_CRED_RE.sub(r"\1***@", text)
-    return _PARAM_SECRET_RE.sub(r"\1=***", masked)
+    return redact_text(text)
 
 
 def _redact_value(value: Any) -> Any:
@@ -82,11 +111,11 @@ def setup_logging(service_name: str = "backend", log_dir: Path | None = None) ->
 
     shared_processors: list[Any] = [
         structlog.contextvars.merge_contextvars,
-        redact_secrets_processor,
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
+        redact_secrets_processor,
     ]
 
     structlog.configure(

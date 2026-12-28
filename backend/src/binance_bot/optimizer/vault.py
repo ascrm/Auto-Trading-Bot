@@ -181,12 +181,13 @@ class VaultSealedMarketReader:
         end_ms: int,
         market: str = "futures",
     ) -> list[dict[str, Any]]:
-        eff_end = min(int(end_ms), self.dev_end_ms) if self.mode == "DEV" else int(end_ms)
+        eff_end = min(int(end_ms), self.dev_end_ms - 1) if self.mode == "DEV" else int(end_ms)
         if eff_end <= int(start_ms):
             return []
         rows = self._store.load_klines(symbol, timeframe, int(start_ms), eff_end, market=market)
         if self.mode == "DEV":
-            return [r for r in rows if int(r["ts"]) <= self.dev_end_ms]
+            step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
+            return [r for r in rows if int(r["ts"]) + step_ms <= self.dev_end_ms]
         return rows
 
     def load_derivatives(
@@ -195,15 +196,15 @@ class VaultSealedMarketReader:
         start_ms: int,
         end_ms: int,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        eff_end = min(int(end_ms), self.dev_end_ms) if self.mode == "DEV" else int(end_ms)
+        eff_end = min(int(end_ms), self.dev_end_ms - 1) if self.mode == "DEV" else int(end_ms)
         if eff_end <= int(start_ms):
             return [], [], []
         oi_hist, ratio_hist, fund_hist = self._store.load_derivatives(symbol, int(start_ms), eff_end)
         if self.mode == "DEV":
             return (
-                [r for r in oi_hist if int(r["ts"]) <= self.dev_end_ms],
-                [r for r in ratio_hist if int(r["ts"]) <= self.dev_end_ms],
-                [r for r in fund_hist if int(r["ts"]) <= self.dev_end_ms],
+                [r for r in oi_hist if int(r["ts"]) < self.dev_end_ms],
+                [r for r in ratio_hist if int(r["ts"]) < self.dev_end_ms],
+                [r for r in fund_hist if int(r["ts"]) < self.dev_end_ms],
             )
         return oi_hist, ratio_hist, fund_hist
 
@@ -214,7 +215,8 @@ def check_holdout_overlap(
     start_b: int,
     end_b: int,
 ) -> float:
-    """计算两个盲测区间相对于区间 A 的时间重叠比例。"""
+    """计算两个盲测区间的对称最大覆盖重叠率（防止拉长回溯期绕过盲测锁定）。"""
     span_a = max(1, int(end_a) - int(start_a))
+    span_b = max(1, int(end_b) - int(start_b))
     inter = max(0, min(int(end_a), int(end_b)) - max(int(start_a), int(start_b)))
-    return inter / span_a
+    return inter / min(span_a, span_b)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import re
 import time
@@ -12,13 +13,14 @@ from dataclasses import asdict
 from typing import Any
 
 import aiohttp
+import aiosqlite
 
 from binance_bot.bus.base import SNAP_DRIFT, BusAdapter
-from binance_bot.config.settings import load_config, load_env_settings, to_binance_symbol
+from binance_bot.config.settings import load_config, load_env_settings, to_binance_symbol, validate_http_url
 from binance_bot.core.strategy import S1Params
 from binance_bot.data.market_store import TIMEFRAME_MS
 from binance_bot.data.repository import TradingRepository
-from binance_bot.logging_setup import get_logger
+from binance_bot.logging_setup import get_logger, redact_text
 from binance_bot.optimizer.ledger import OptimizationLedger
 from binance_bot.optimizer.portfolio_sim import build_wfa_folds
 from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
@@ -27,9 +29,57 @@ from binance_bot.optimizer.search import (
     apply_search_space_override,
     build_initial_s1_space,
 )
-from binance_bot.optimizer.vault import DatasetSplitter, RiskInvariantGuard
+from binance_bot.optimizer.vault import DatasetSplitter, RiskInvariantGuard, check_holdout_overlap
 
 _USDT_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,20}USDT$")
+_ALLOWED_CONTEXT_KEYS = ("route", "sessionId", "activeSessionId", "symbol", "linkedSessionIds")
+
+
+def sanitize_chat_context(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """白名单过滤并限长前端页面上下文，防止超长或恶意文本注入 system prompt。"""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key in _ALLOWED_CONTEXT_KEYS:
+        val = raw.get(key)
+        if val is None:
+            continue
+        if key == "linkedSessionIds":
+            if isinstance(val, list):
+                cleaned[key] = [str(x).strip()[:80] for x in val[:20] if str(x).strip()]
+        else:
+            text = str(val).strip()[:120]
+            if text:
+                cleaned[key] = text
+    if len(json.dumps(cleaned, ensure_ascii=False).encode("utf-8")) > 1024:
+        cleaned.pop("linkedSessionIds", None)
+    if len(json.dumps(cleaned, ensure_ascii=False).encode("utf-8")) > 1024:
+        return {}
+    return cleaned
+
+
+async def _await_with_disconnect(
+    coro: Awaitable[Any],
+    is_disconnected: Callable[[], Awaitable[bool]] | None,
+) -> tuple[bool, Any]:
+    """等待上游网络协程并在首包挂起期间响应客户端断连。"""
+    if is_disconnected is None:
+        return False, await coro
+    task = asyncio.ensure_future(coro)
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=0.4)
+            if done:
+                return False, task.result()
+            if await is_disconnected():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                return True, None
+        return False, task.result()
+    except asyncio.CancelledError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 _CHAT_SYSTEM_PROMPT = """你是部署在 Binance USDⓈ-M U 本位永续合约交易终端内的「AI 量化审计与答疑助手」。
 你的服务对象是准备使用 500~1500 USDT 真实资金上主网实战的交易者（账户最大回撤红线 20%，3x 逐仓，默认单笔风险 2%）。
@@ -180,7 +230,7 @@ class AgentChatTools:
         self.calls_made += 1
         try:
             result = await self._dispatch(tool_name, raw_args)
-        except Exception as exc:
+        except (RuntimeError, ValueError, TypeError, KeyError, OSError, aiosqlite.Error) as exc:
             result = {"error": f"只读查询失败: {exc}"}
 
         encoded = json.dumps(result, ensure_ascii=False, default=str)
@@ -238,7 +288,7 @@ class AgentChatTools:
             sid = str(args.get("session_id") or "").strip()
             if not sid:
                 return {"error": "缺少 session_id"}
-            detail = await self.ledger.get_session_detail(sid)
+            detail = await self.ledger.get_session_audit_summary(sid)
             if detail is None:
                 return {"error": f"未找到优化会话 {sid}"}
             best = detail.get("bestTrial") or {}
@@ -303,7 +353,7 @@ class AgentChatTools:
             sid = str(args.get("session_id") or "").strip()
             if not sid:
                 return {"error": "缺少 session_id"}
-            detail = await self.ledger.get_session_detail(sid)
+            detail = await self.ledger.get_session_audit_summary(sid)
             if detail is None:
                 return {"error": f"未找到优化会话 {sid}"}
             tid = str(args.get("trial_id") or detail.get("bestTrialId") or "").strip()
@@ -407,12 +457,37 @@ class AgentChatTools:
                     build_initial_s1_space(),
                     args.get("searchSpaceOverride"),
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 return {"ok": False, "error": str(exc)}
 
+            # 只读预检盲测区间重叠率，避免用户点击确认后才发现被锁箱拦截
+            conn = self.repo._require_conn()
+            ov_cur = await conn.execute(
+                """
+                SELECT dataset_fingerprint, dev_end_ms, holdout_end_ms
+                FROM opt_holdout_audits
+                WHERE strategy = 's1_donchian' AND status IN ('CONSUMED', 'UNSEALING', 'CONSUMED_ERROR')
+                """
+            )
+            for ov_row in await ov_cur.fetchall():
+                ov = check_holdout_overlap(
+                    split_spec.dev_end_ms,
+                    split_spec.holdout_end_ms,
+                    int(ov_row["dev_end_ms"]),
+                    int(ov_row["holdout_end_ms"]),
+                )
+                if ov > 0.50:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"该方案的盲测区间与已消费盲测 {str(ov_row['dataset_fingerprint'])[:10]} "
+                            f"重叠率达 {ov*100:.0f}%（>50%），请调整回溯月数或标的周期"
+                        ),
+                    }
+
             clean_override = {d["param"]: {"min": d["min"], "max": d["max"]} for d in space_diffs}
-            dev_days = int(round((split_spec.dev_end_ms - split_spec.start_ms) / 86_400_000))
-            holdout_days = int(round((split_spec.holdout_end_ms - split_spec.dev_end_ms) / 86_400_000))
+            dev_days = round((split_spec.dev_end_ms - split_spec.start_ms) / 86_400_000)
+            holdout_days = round((split_spec.holdout_end_ms - split_spec.dev_end_ms) / 86_400_000)
             proposal = {
                 "proposalId": f"prop_{int(time.time())}_{uuid.uuid4().hex[:6]}",
                 "title": title,
@@ -463,8 +538,10 @@ class QuantChatAgent:
         api_key: str,
         model: str,
         messages: list[dict[str, Any]],
+        proxy: str | None = None,
     ) -> dict[str, Any]:
-        url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+        safe_base = validate_http_url(base_url, "OPT_LLM_BASE_URL").rstrip("/")
+        url = safe_base if safe_base.endswith("/chat/completions") else f"{safe_base}/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         payload: dict[str, Any] = {
             "model": model,
@@ -474,7 +551,7 @@ class QuantChatAgent:
         }
         if "reasoner" not in model.lower():
             payload["temperature"] = 0.25
-        async with session.post(url, headers=headers, json=payload) as resp:
+        async with session.post(url, headers=headers, json=payload, proxy=proxy or None) as resp:
             raw = await resp.text()
             if resp.status >= 400:
                 raise RuntimeError(f"LLM HTTP {resp.status}: {raw[:240]}")
@@ -496,8 +573,9 @@ class QuantChatAgent:
         api_key = env.opt_llm_api_key.strip()
         model = env.opt_llm_model.strip() or "deepseek-chat"
         timeout_sec = max(20, int(env.opt_llm_timeout_sec or 90))
+        proxy = env.effective_proxy or None
 
-        ctx = dict(context or {})
+        ctx = sanitize_chat_context(context)
         eff_tid = str(thread_id or "").strip()
         existing = await self.repo.get_chat_thread(eff_tid) if eff_tid else None
         if existing is None:
@@ -542,6 +620,7 @@ class QuantChatAgent:
                         api_key=api_key,
                         model=model,
                         messages=messages,
+                        proxy=proxy,
                     )
                     choice = (resp.get("choices") or [{}])[0]
                     amsg = choice.get("message") or {}
@@ -578,9 +657,9 @@ class QuantChatAgent:
                         )
                 if not reply_text:
                     reply_text = "已完成账本查询，但模型未返回最终文本总结，请重试或换一种问法。"
-        except Exception as exc:
+        except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
             self._logger.warning("quant_chat_agent_error", error=str(exc))
-            reply_text = f"调用 AI 模型时出错：{exc}"
+            reply_text = f"调用 AI 模型时出错：{redact_text(str(exc))[:200]}"
 
         meta: dict[str, Any] = {}
         if tools.proposals:
@@ -655,12 +734,6 @@ class QuantChatAgent:
             if h["role"] in ("user", "assistant"):
                 messages.append({"role": h["role"], "content": h["content"]})
 
-        url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
         tools = AgentChatTools(self.repo, self.bus, max_calls=6)
         emitted_content: list[str] = []
         emitted_reasoning: list[str] = []
@@ -668,6 +741,13 @@ class QuantChatAgent:
         had_error = False
 
         try:
+            safe_base = validate_http_url(base_url, "OPT_LLM_BASE_URL").rstrip("/")
+            url = safe_base if safe_base.endswith("/chat/completions") else f"{safe_base}/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            }
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as http:
                 for _ in range(5):
                     if is_disconnected and await is_disconnected():
@@ -688,17 +768,29 @@ class QuantChatAgent:
                     round_reasoning: list[str] = []
                     tc_map: dict[int, dict[str, str]] = {}
                     sse_buf = ""
+                    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
-                    async with http.post(url, headers=headers, json=payload) as resp:
+                    req_ctx = http.post(url, headers=headers, json=payload, proxy=proxy)
+                    disconnected, resp = await _await_with_disconnect(req_ctx.__aenter__(), is_disconnected)
+                    if disconnected:
+                        truncated = True
+                        break
+                    try:
                         if resp.status >= 400:
                             raw_err = await resp.text()
                             raise RuntimeError(f"LLM HTTP {resp.status}: {raw_err[:240]}")
 
-                        async for chunk in resp.content.iter_any():
-                            if is_disconnected and await is_disconnected():
+                        while True:
+                            disconnected, chunk = await _await_with_disconnect(
+                                resp.content.readany(), is_disconnected
+                            )
+                            if disconnected:
                                 truncated = True
                                 break
-                            sse_buf += chunk.decode("utf-8", errors="ignore")
+                            if not chunk:
+                                sse_buf += utf8_decoder.decode(b"", final=True)
+                                break
+                            sse_buf += utf8_decoder.decode(chunk, final=False)
                             while "\n" in sse_buf:
                                 line, sse_buf = sse_buf.split("\n", 1)
                                 line = line.strip()
@@ -744,6 +836,8 @@ class QuantChatAgent:
                                         acc["name"] += str(fn_d["name"])
                                     if fn_d.get("arguments"):
                                         acc["arguments"] += str(fn_d["arguments"])
+                    finally:
+                        await req_ctx.__aexit__(None, None, None)
 
                     if truncated:
                         break
@@ -751,7 +845,7 @@ class QuantChatAgent:
                     if not tc_map:
                         break
 
-                    ordered_tcs = [
+                    ordered_tcs: list[dict[str, Any]] = [
                         {
                             "id": tc_map[i]["id"] or f"call_{i}_{uuid.uuid4().hex[:6]}",
                             "type": "function",
@@ -775,10 +869,11 @@ class QuantChatAgent:
                         if is_disconnected and await is_disconnected():
                             truncated = True
                             break
-                        call_id = tc["id"]
-                        tname = tc["function"]["name"]
+                        call_id = str(tc["id"])
+                        fn_obj = tc["function"]
+                        tname = str(fn_obj["name"])
                         try:
-                            targs = json.loads(tc["function"]["arguments"])
+                            targs = json.loads(str(fn_obj["arguments"]))
                             if not isinstance(targs, dict):
                                 targs = {}
                         except ValueError:
@@ -806,12 +901,13 @@ class QuantChatAgent:
                                 "content": out,
                             }
                         )
-        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError, OSError) as exc:
+        except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
             had_error = True
-            self._logger.warning("quant_chat_agent_stream_error", error=str(exc))
-            yield ("error", {"message": str(exc)})
+            safe_err = redact_text(str(exc))[:200]
+            self._logger.warning("quant_chat_agent_stream_error", error=safe_err)
+            yield ("error", {"message": safe_err})
             if not emitted_content:
-                emitted_content.append(f"调用 AI 模型时出错：{exc}")
+                emitted_content.append(f"调用 AI 模型时出错：{safe_err}")
 
         final_content = "".join(emitted_content).strip()
         if not final_content and not truncated and not had_error:

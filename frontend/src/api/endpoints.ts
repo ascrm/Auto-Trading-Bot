@@ -1,5 +1,5 @@
 import Decimal from "decimal.js";
-import { apiFetch, resolveApiUrl } from "./http";
+import { apiFetch, parseHttpErrorPayload, resolveApiUrl } from "./http";
 import { tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
@@ -17,6 +17,7 @@ import type {
   BacktestHistoryItem,
   BacktestResult,
   BacktestStrategyMeta,
+  SyncS2ArchiveResponse,
 } from "@/types/backtest";
 import type {
   CreateOptimizerSessionRequest,
@@ -456,7 +457,12 @@ export async function controlStrategy(req: StrategyControlRequest): Promise<Trad
         req.action === "KILL_ALL"
           ? { ...tr.killSwitchState, systemHalted: true, haltReason: "人工触发 Mock Kill Switch" }
           : req.action === "RESUME_HALT"
-            ? { ...tr.killSwitchState, systemHalted: false, haltReason: "" }
+            ? {
+                ...tr.killSwitchState,
+                systemHalted: false,
+                dailyBreakerActive: false,
+                haltReason: "",
+              }
             : tr.killSwitchState,
     });
     tr.applySnapshot(nextSnap);
@@ -525,6 +531,29 @@ export async function fetchBacktestDetail(runId: string): Promise<BacktestResult
     return mock.getMockBacktestDetail(runId);
   }
   return apiFetch<BacktestResult>(`/api/v1/backtest/history/${encodeURIComponent(runId)}`);
+}
+
+export async function syncS2Archive(
+  symbol: string,
+  days: number
+): Promise<SyncS2ArchiveResponse> {
+  if (isMock()) {
+    await new Promise((r) => window.setTimeout(r, 350));
+    return {
+      symbol: symbol.replace("/", "").toUpperCase(),
+      days,
+      oiRowsAdded: days * 288,
+      ratioRowsAdded: days * 288,
+    };
+  }
+  return apiFetch<SyncS2ArchiveResponse>(
+    "/api/v1/market/sync-s2-archive",
+    {
+      method: "POST",
+      body: JSON.stringify({ symbol, days }),
+    },
+    180_000
+  );
 }
 
 export async function fetchRecordsSummary(): Promise<RecordsSummary> {
@@ -695,7 +724,7 @@ export async function cancelOptimizerSession(sessionId: string): Promise<{ cance
 export async function unsealOptimizerHoldout(sessionId: string): Promise<UnsealHoldoutResponse> {
   if (isMock()) {
     const mock = await loadMockOptimizer();
-    return mock.unsealMockHoldout();
+    return mock.unsealMockHoldout(sessionId);
   }
   return apiFetch<UnsealHoldoutResponse>(
     `/api/v1/optimizer/sessions/${encodeURIComponent(sessionId)}/unseal-holdout`,
@@ -717,9 +746,10 @@ export async function activateStrategyProfile(
 ): Promise<{ profile: StrategyProfile; engineSynced: boolean; syncWarning: string }> {
   if (isMock()) {
     const mock = await loadMockOptimizer();
-    const found = mock.getMockStrategyProfiles().find((p) => p.profileId === profileId);
-    if (!found) throw new Error("未找到 Mock 参数包");
-    return { profile: { ...found, status: "ACTIVE" }, engineSynced: true, syncWarning: "" };
+    const res = mock.activateMockStrategyProfile(profileId);
+    const mockData = await loadMockData();
+    mockData.updateMockSettings({ config: { active_s1_profile_id: profileId } });
+    return res;
   }
   return apiFetch<{ profile: StrategyProfile; engineSynced: boolean; syncWarning: string }>(
     `/api/v1/optimizer/profiles/${encodeURIComponent(profileId)}/activate`,
@@ -738,7 +768,7 @@ export async function fetchDriftStatus(): Promise<DriftStatus> {
 export async function resetDriftStatus(): Promise<DriftStatus> {
   if (isMock()) {
     const mock = await loadMockOptimizer();
-    return mock.getMockDriftStatus();
+    return mock.resetMockDriftStatus();
   }
   return apiFetch<DriftStatus>("/api/v1/optimizer/drift/reset", { method: "POST" });
 }
@@ -779,7 +809,7 @@ export async function createAgentThread(
 
 export async function fetchAgentMessages(threadId: string): Promise<AgentChatMessage[]> {
   if (isMock()) {
-    return mockAgentMessages.get(threadId) ?? [];
+    return [...(mockAgentMessages.get(threadId) ?? [])];
   }
   return apiFetch<AgentChatMessage[]>(
     `/api/v1/agent/threads/${encodeURIComponent(threadId)}/messages`
@@ -874,7 +904,7 @@ export async function streamAgentChatMessage(
     onEvent: (evt: AgentStreamEvent) => void;
     signal?: AbortSignal;
   }
-): Promise<void> {
+): Promise<{ receivedDone: boolean }> {
   const { onEvent, signal } = options;
 
   if (isMock()) {
@@ -910,8 +940,7 @@ export async function streamAgentChatMessage(
       model: "",
       createdAtTs: now,
     };
-    const list = mockAgentMessages.get(tid) ?? [];
-    list.push(userMsg);
+    const list = [...(mockAgentMessages.get(tid) ?? []), userMsg];
     mockAgentMessages.set(tid, list);
     const thread = mockAgentThreads.find((t) => t.threadId === tid);
     if (thread) thread.updatedAtTs = now;
@@ -974,7 +1003,7 @@ export async function streamAgentChatMessage(
     }
 
     const content = wantsProposal
-      ? `已完成只读账本核验并生成 **优化启动提案卡片**（不会自动运行，请点击上方卡片确认）：\n\n| 参数 | 默认区间 | 提案收缩区间 |\n| :--- | :--- | :--- |\n| \`adx_threshold\` | 14 ~ 32 | **18 ~ 30** |\n| \`dc_entry_period\` | 12 ~ 48 | **16 ~ 36** |\n\n- 预估 WFA 折数：**6 折**（Dev 288 天 / Holdout 72 天物理隔离）\n- 硬风控红线保持锁定（3x 逐仓 / 单笔 2% / 日亏 6% / 总回撤 20%）`
+      ? `已完成只读账本核验并生成 **优化启动提案卡片**（不会自动运行，请点击下方卡片确认）：\n\n| 参数 | 默认区间 | 提案收缩区间 |\n| :--- | :--- | :--- |\n| \`adx_threshold\` | 14 ~ 32 | **18 ~ 30** |\n| \`dc_entry_period\` | 12 ~ 48 | **16 ~ 36** |\n\n- 预估 WFA 折数：**6 折**（Dev 288 天 / Holdout 72 天物理隔离）\n- 硬风控红线保持锁定（3x 逐仓 / 单笔 2% / 日亏 6% / 总回撤 20%）`
       : `当前为 **Mock 离线演示模式**。\n\n| 检查项 | 当前状态 | 门槛 |\n| :--- | :--- | :--- |\n| 样本外最大回撤 | 13.80% | <= 18.0% |\n| 邻域高原正期望率 | 91.7% | >= 80% |\n| 2x 滑点压测收益 | +13.60% | > 0% |\n\n你可以试着输入「帮我设计并提案一个新的 S1 优化实验」体验交互式提案卡片与启动流。`;
 
     let acc = "";
@@ -995,10 +1024,10 @@ export async function streamAgentChatMessage(
       model: "mock-deepseek-chat",
       createdAtTs: Date.now(),
     };
-    list.push(asstMsg);
+    mockAgentMessages.set(tid, [...(mockAgentMessages.get(tid) ?? []), asstMsg]);
     if (thread) thread.updatedAtTs = asstMsg.createdAtTs;
     onEvent({ event: "done", data: { threadId: tid, assistantMessage: asstMsg } });
-    return;
+    return { receivedDone: true };
   }
 
   const resp = await fetch(resolveApiUrl("/api/v1/agent/chat/stream"), {
@@ -1013,12 +1042,14 @@ export async function streamAgentChatMessage(
 
   if (!resp.ok || !resp.body) {
     const errText = await resp.text().catch(() => "");
-    throw new Error(errText.slice(0, 200) || `SSE 连接失败 (HTTP ${resp.status})`);
+    const { message } = parseHttpErrorPayload(resp.status, resp.statusText, errText);
+    throw new Error(message || `SSE 连接失败 (HTTP ${resp.status})`);
   }
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let receivedDone = false;
 
   const dispatchBlock = (block: string) => {
     const lines = block.split(/\r?\n/);
@@ -1031,6 +1062,7 @@ export async function streamAgentChatMessage(
     if (!dataLines.length) return;
     try {
       const data = JSON.parse(dataLines.join("\n"));
+      if (evtName === "done") receivedDone = true;
       onEvent({ event: evtName, data } as AgentStreamEvent);
     } catch {
       // 忽略损坏的单个 SSE 帧
@@ -1050,17 +1082,24 @@ export async function streamAgentChatMessage(
     }
     buffer += decoder.decode();
     if (buffer.trim()) dispatchBlock(buffer);
+    return { receivedDone };
   } finally {
     reader.releaseLock();
   }
 }
 
-export async function sendAgentChatMessage(req: {
-  threadId?: string | null;
-  message: string;
-  context?: AgentChatContext;
-}): Promise<AgentChatReply> {
+export async function sendAgentChatMessage(
+  req: {
+    threadId?: string | null;
+    message: string;
+    context?: AgentChatContext;
+  },
+  options?: { signal?: AbortSignal }
+): Promise<AgentChatReply> {
   if (isMock()) {
+    if (options?.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     const now = Date.now();
     let tid = req.threadId ?? "";
     if (!tid || !mockAgentMessages.has(tid)) {
@@ -1088,9 +1127,8 @@ export async function sendAgentChatMessage(req: {
       model: "mock-deepseek-chat",
       createdAtTs: now + 50,
     };
-    const list = mockAgentMessages.get(tid) ?? [];
-    list.push(userMsg, asstMsg);
-    mockAgentMessages.set(tid, list);
+    const nextList = [...(mockAgentMessages.get(tid) ?? []), userMsg, asstMsg];
+    mockAgentMessages.set(tid, nextList);
     return { threadId: tid, userMessage: userMsg, assistantMessage: asstMsg };
   }
   return apiFetch<AgentChatReply>(
@@ -1098,6 +1136,7 @@ export async function sendAgentChatMessage(req: {
     {
       method: "POST",
       body: JSON.stringify(req),
+      signal: options?.signal,
     },
     120_000
   );

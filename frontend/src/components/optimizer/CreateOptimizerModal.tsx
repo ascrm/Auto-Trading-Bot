@@ -136,18 +136,71 @@ export function CreateOptimizerModal({
     );
   }, [open, draft, meta, specs]);
 
-  const numLookback = Math.max(6, Math.min(24, Number(lookbackMonths) || 12));
-  const numRounds = Math.max(1, Math.min(5, Number(maxRounds) || 3));
-  const numTrials = Math.max(8, Math.min(60, Number(trialsPerRound) || 20));
-  const numIsDays = Math.max(30, Math.min(180, Number(isDays) || 90));
-  const numOosDays = Math.max(14, Math.min(60, Number(oosDays) || 30));
-  const numMinTrades = Math.max(20, Math.min(200, Number(minOosTrades) || 80));
-  const numInitial = Math.max(100, Number(initialUsdt) || 500);
-  const estimatedTrials = numRounds * numTrials + 1;
+  const baseValidation = useMemo(() => {
+    const errors: Record<string, string> = {};
+    const parseRange = (
+      key: string,
+      raw: string,
+      label: string,
+      min: number,
+      max: number,
+      integer: boolean
+    ): number | null => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        errors[key] = `请输入${label}`;
+        return null;
+      }
+      const val = Number(trimmed);
+      if (!Number.isFinite(val)) {
+        errors[key] = `${label}须为有效数字`;
+        return null;
+      }
+      if (integer && !Number.isInteger(val)) {
+        errors[key] = `${label}须为整数`;
+        return null;
+      }
+      if (val < min || val > max) {
+        errors[key] = `${label}须在 ${min}~${max} 之间`;
+        return null;
+      }
+      return val;
+    };
+
+    const numLookback = parseRange("lookbackMonths", lookbackMonths, "回溯月数", 6, 24, true);
+    const numInitial = parseRange("initialUsdt", initialUsdt, "初始资金", 100, 100_000, false);
+    const numRounds = parseRange("maxRounds", maxRounds, "最大轮次", 1, 5, true);
+    const numTrials = parseRange("trialsPerRound", trialsPerRound, "每轮试验数", 8, 60, true);
+    const numIsDays = parseRange("isDays", isDays, "IS 窗口", 30, 180, true);
+    const numOosDays = parseRange("oosDays", oosDays, "OOS 窗口", 14, 60, true);
+    const numMinTrades = parseRange("minOosTrades", minOosTrades, "最小 OOS 笔数", 20, 200, true);
+
+    return {
+      errors,
+      values: {
+        lookbackMonths: numLookback,
+        initialUsdt: numInitial,
+        maxRounds: numRounds,
+        trialsPerRound: numTrials,
+        isDays: numIsDays,
+        oosDays: numOosDays,
+        minOosTrades: numMinTrades,
+      },
+    };
+  }, [lookbackMonths, initialUsdt, maxRounds, trialsPerRound, isDays, oosDays, minOosTrades]);
+
+  const fieldErrors = baseValidation.errors;
+  const advancedErrorKeys = ["maxRounds", "trialsPerRound", "isDays", "oosDays", "minOosTrades"];
+  const hasFieldError = Object.keys(fieldErrors).length > 0;
+  const previewLookback = baseValidation.values.lookbackMonths ?? 12;
+  const previewIsDays = baseValidation.values.isDays ?? 90;
+  const previewOosDays = baseValidation.values.oosDays ?? 30;
+  const estimatedTrials =
+    (baseValidation.values.maxRounds ?? 3) * (baseValidation.values.trialsPerRound ?? 20) + 1;
 
   const preview = useMemo(
-    () => estimateWfaFolds(numLookback, numIsDays, numOosDays),
-    [numLookback, numIsDays, numOosDays]
+    () => estimateWfaFolds(previewLookback, previewIsDays, previewOosDays),
+    [previewLookback, previewIsDays, previewOosDays]
   );
 
   const rangeValidation = useMemo(() => {
@@ -180,16 +233,30 @@ export function CreateOptimizerModal({
   const overrideCount = Object.keys(rangeValidation.override).length;
   const hasRangeError = Object.keys(rangeValidation.errors).length > 0;
   const canSubmit =
-    symbols.length >= 3 && preview.folds >= 2 && !hasRangeError && !submitting;
+    symbols.length >= 3 &&
+    !hasFieldError &&
+    preview.folds >= 2 &&
+    !hasRangeError &&
+    !submitting;
+
+  const firstFieldErrKey = Object.keys(fieldErrors)[0];
+  const firstFieldErr = firstFieldErrKey ? fieldErrors[firstFieldErrKey] : "";
+  const errInCollapsedAdvanced =
+    !advancedOpen &&
+    Boolean(firstFieldErrKey && advancedErrorKeys.includes(firstFieldErrKey));
 
   const validationSummary =
     symbols.length < 3
       ? "请至少选择 3 个永续合约标的"
-      : preview.folds < 2
-        ? "WFA 折数不足 2 折，请调整回溯周期或窗口"
-        : hasRangeError
-          ? "存在无效的参数搜索区间，请检查红框项"
-          : `共 ${estimatedTrials} 组试验 · 预计 ${preview.folds} 折滚动评估`;
+      : hasFieldError
+        ? errInCollapsedAdvanced
+          ? `高级设置：${firstFieldErr}`
+          : firstFieldErr
+        : preview.folds < 2
+          ? "WFA 折数不足 2 折，请调整回溯周期或窗口"
+          : hasRangeError
+            ? "存在无效的参数搜索区间，请检查红框项"
+            : `共 ${estimatedTrials} 组试验 · 预计 ${preview.folds} 折滚动评估`;
 
   const handleResetRanges = () => {
     const defaults: Record<string, { min: string; max: string }> = {};
@@ -201,21 +268,33 @@ export function CreateOptimizerModal({
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
+    const v = baseValidation.values;
+    if (
+      v.lookbackMonths === null ||
+      v.maxRounds === null ||
+      v.trialsPerRound === null ||
+      v.isDays === null ||
+      v.oosDays === null ||
+      v.minOosTrades === null ||
+      v.initialUsdt === null
+    ) {
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await startOptimizerSession({
         strategy: "s1_donchian",
         timeframe: "1h",
         symbols,
-        lookbackMonths: numLookback,
-        maxRounds: numRounds,
-        trialsPerRound: numTrials,
-        isDays: numIsDays,
-        oosDays: numOosDays,
-        minOosTrades: numMinTrades,
+        lookbackMonths: v.lookbackMonths,
+        maxRounds: v.maxRounds,
+        trialsPerRound: v.trialsPerRound,
+        isDays: v.isDays,
+        oosDays: v.oosDays,
+        minOosTrades: v.minOosTrades,
         useAi,
         enableShort,
-        initialUsdt: numInitial,
+        initialUsdt: v.initialUsdt,
         searchSpaceOverride: overrideCount > 0 ? rangeValidation.override : undefined,
         threadId,
       });
@@ -287,9 +366,13 @@ export function CreateOptimizerModal({
                   step={1}
                   stepper
                   unit="月"
+                  invalid={Boolean(fieldErrors.lookbackMonths)}
                   value={lookbackMonths}
                   onValueChange={setLookbackMonths}
                 />
+                {fieldErrors.lookbackMonths ? (
+                  <p className="text-[10.5px] text-down">{fieldErrors.lookbackMonths}</p>
+                ) : null}
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-medium text-muted">模拟初始资金</label>
@@ -299,9 +382,13 @@ export function CreateOptimizerModal({
                   max={100000}
                   step={100}
                   unit="USDT"
+                  invalid={Boolean(fieldErrors.initialUsdt)}
                   value={initialUsdt}
                   onValueChange={setInitialUsdt}
                 />
+                {fieldErrors.initialUsdt ? (
+                  <p className="text-[10.5px] text-down">{fieldErrors.initialUsdt}</p>
+                ) : null}
               </div>
             </div>
 
@@ -403,9 +490,13 @@ export function CreateOptimizerModal({
                       integer
                       min={1}
                       max={5}
+                      invalid={Boolean(fieldErrors.maxRounds)}
                       value={maxRounds}
                       onValueChange={setMaxRounds}
                     />
+                    {fieldErrors.maxRounds ? (
+                      <p className="text-[10.5px] text-down">{fieldErrors.maxRounds}</p>
+                    ) : null}
                   </div>
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted">每轮试验数（8~60）</label>
@@ -414,9 +505,13 @@ export function CreateOptimizerModal({
                       integer
                       min={8}
                       max={60}
+                      invalid={Boolean(fieldErrors.trialsPerRound)}
                       value={trialsPerRound}
                       onValueChange={setTrialsPerRound}
                     />
+                    {fieldErrors.trialsPerRound ? (
+                      <p className="text-[10.5px] text-down">{fieldErrors.trialsPerRound}</p>
+                    ) : null}
                   </div>
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted">最小 OOS 笔数</label>
@@ -425,9 +520,13 @@ export function CreateOptimizerModal({
                       integer
                       min={20}
                       max={200}
+                      invalid={Boolean(fieldErrors.minOosTrades)}
                       value={minOosTrades}
                       onValueChange={setMinOosTrades}
                     />
+                    {fieldErrors.minOosTrades ? (
+                      <p className="text-[10.5px] text-down">{fieldErrors.minOosTrades}</p>
+                    ) : null}
                   </div>
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted">IS 窗口（天）</label>
@@ -436,9 +535,13 @@ export function CreateOptimizerModal({
                       integer
                       min={30}
                       max={180}
+                      invalid={Boolean(fieldErrors.isDays)}
                       value={isDays}
                       onValueChange={setIsDays}
                     />
+                    {fieldErrors.isDays ? (
+                      <p className="text-[10.5px] text-down">{fieldErrors.isDays}</p>
+                    ) : null}
                   </div>
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted">OOS 窗口（天）</label>
@@ -447,9 +550,13 @@ export function CreateOptimizerModal({
                       integer
                       min={14}
                       max={60}
+                      invalid={Boolean(fieldErrors.oosDays)}
                       value={oosDays}
                       onValueChange={setOosDays}
                     />
+                    {fieldErrors.oosDays ? (
+                      <p className="text-[10.5px] text-down">{fieldErrors.oosDays}</p>
+                    ) : null}
                   </div>
                 </div>
 

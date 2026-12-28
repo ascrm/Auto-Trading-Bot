@@ -29,7 +29,10 @@ export default defineConfig({
         manualChunks(id) {
           const norm = id.replace(/\\/g, "/");
           if (!norm.includes("/node_modules/")) return undefined;
-          if (norm.includes("/echarts/") || norm.includes("/zrender/")) {
+          if (norm.includes("/zrender/")) {
+            return "charts-zrender";
+          }
+          if (norm.includes("/echarts/")) {
             return "charts-echarts";
           }
           if (norm.includes("/lightweight-charts/")) {

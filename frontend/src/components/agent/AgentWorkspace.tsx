@@ -31,6 +31,20 @@ import { useOptimizerStore } from "@/stores/useOptimizerStore";
 import type { AgentChatMessage, AgentToolCallTrace, OptimizerProposal } from "@/types/agent";
 import { cn } from "@/utils/cn";
 import { formatTime } from "@/utils/format";
+import { isImeComposing } from "@/utils/keyboard";
+
+function upsertMessage(
+  list: AgentChatMessage[],
+  msg: AgentChatMessage
+): AgentChatMessage[] {
+  const idx = list.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    const next = list.slice();
+    next[idx] = msg;
+    return next;
+  }
+  return [...list, msg];
+}
 
 const QUICK_CARDS = [
   {
@@ -112,12 +126,22 @@ export function AgentWorkspace({
   const [hoveredTurn, setHoveredTurn] = useState<HoveredTurnState | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const streamRunIdRef = useRef(0);
+  const manualStopRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const shouldStickBottomRef = useRef(true);
   const prevThreadRef = useRef<string | null>(threadId);
   const scrollRafRef = useRef<number>(0);
   const highlightTimerRef = useRef<number>(0);
+
+  const cancelActiveStream = useCallback(() => {
+    streamRunIdRef.current += 1;
+    manualStopRef.current = false;
+    const ctrl = abortRef.current;
+    abortRef.current = null;
+    ctrl?.abort();
+  }, []);
 
   const messagesQuery = useQuery({
     queryKey: ["agent-messages", threadId],
@@ -133,8 +157,7 @@ export function AgentWorkspace({
   // 自动同步当前线程消息并避免切换线程闪烁
   useEffect(() => {
     if (prevThreadRef.current !== threadId) {
-      abortRef.current?.abort();
-      abortRef.current = null;
+      cancelActiveStream();
       setStreaming(false);
       setStreamContent("");
       setStreamReasoning("");
@@ -171,7 +194,7 @@ export function AgentWorkspace({
     if (messagesQuery.data && !streaming) {
       setMessages(messagesQuery.data);
     }
-  }, [threadId, messagesQuery.data, streaming, queryClient]);
+  }, [threadId, messagesQuery.data, streaming, queryClient, cancelActiveStream]);
 
   useEffect(() => {
     if (chatFocusNonce > 0) {
@@ -232,11 +255,11 @@ export function AgentWorkspace({
 
   useEffect(() => {
     return () => {
-      abortRef.current?.abort();
+      cancelActiveStream();
       if (scrollRafRef.current) window.cancelAnimationFrame(scrollRafRef.current);
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
     };
-  }, []);
+  }, [cancelActiveStream]);
 
   const handleScroll = () => {
     if (hoveredTurn) setHoveredTurn(null);
@@ -307,7 +330,12 @@ export function AgentWorkspace({
     setMessages((prev) => [...prev, tempUser]);
 
     const controller = new AbortController();
+    const runId = ++streamRunIdRef.current;
+    manualStopRef.current = false;
     abortRef.current = controller;
+    const isCurrentRun = () =>
+      streamRunIdRef.current === runId && abortRef.current === controller;
+
     let resolvedTid = threadId;
     let accContent = "";
     let accReasoning = "";
@@ -315,7 +343,7 @@ export function AgentWorkspace({
     const accTraces: AgentToolCallTrace[] = [];
 
     try {
-      await streamAgentChatMessage(
+      const { receivedDone } = await streamAgentChatMessage(
         {
           threadId,
           message: text,
@@ -328,6 +356,7 @@ export function AgentWorkspace({
         {
           signal: controller.signal,
           onEvent: (evt) => {
+            if (!isCurrentRun()) return;
             if (evt.event === "meta") {
               resolvedTid = evt.data.threadId;
               prevThreadRef.current = resolvedTid;
@@ -337,9 +366,12 @@ export function AgentWorkspace({
                   queryKey: ["agent-messages", evt.data.threadId],
                 });
               }
-              setMessages((prev) =>
-                prev.map((m) => (m.id === tempId ? evt.data.userMessage : m))
-              );
+              setMessages((prev) => {
+                const withoutDup = prev.filter(
+                  (m) => m.id !== tempId && m.id !== evt.data.userMessage.id
+                );
+                return [...withoutDup, evt.data.userMessage];
+              });
               void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
             } else if (evt.event === "tool_start") {
               setStreamTools((prev) => [
@@ -377,7 +409,7 @@ export function AgentWorkspace({
               toast.error(evt.data.message);
             } else if (evt.event === "done") {
               resolvedTid = evt.data.threadId;
-              setMessages((prev) => [...prev, evt.data.assistantMessage]);
+              setMessages((prev) => upsertMessage(prev, evt.data.assistantMessage));
               resetStreamState();
               void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
               void queryClient.invalidateQueries({
@@ -387,17 +419,17 @@ export function AgentWorkspace({
           },
         }
       );
-    } catch (err) {
-      const aborted = err instanceof DOMException && err.name === "AbortError";
-      if (aborted) {
-        if (accContent.trim() || accProposals.length > 0) {
+
+      if (!isCurrentRun()) return;
+      if (!receivedDone) {
+        if (accContent.trim() || accProposals.length > 0 || accReasoning.trim()) {
           setMessages((prev) => [
             ...prev,
             {
               id: -Date.now() - 1,
-              threadId: resolvedTid ?? "__aborted__",
+              threadId: resolvedTid ?? "__truncated__",
               role: "assistant",
-              content: accContent.trim() || "已手动停止生成。",
+              content: accContent.trim() || "流式连接提前结束。",
               toolCalls: accTraces,
               metadata: {
                 proposals: accProposals,
@@ -409,26 +441,69 @@ export function AgentWorkspace({
             },
           ]);
         }
-        toast.info("已停止生成");
+        resetStreamState();
+        toast.warning("流式连接提前结束，已保留已生成内容");
+        if (resolvedTid) {
+          void queryClient.invalidateQueries({
+            queryKey: ["agent-messages", resolvedTid],
+          });
+        }
+      }
+    } catch (err) {
+      if (!isCurrentRun()) return;
+      const aborted = err instanceof DOMException && err.name === "AbortError";
+      if (aborted) {
+        if (manualStopRef.current) {
+          if (accContent.trim() || accProposals.length > 0 || accReasoning.trim()) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: -Date.now() - 1,
+                threadId: resolvedTid ?? "__aborted__",
+                role: "assistant",
+                content: accContent.trim() || "已手动停止生成。",
+                toolCalls: accTraces,
+                metadata: {
+                  proposals: accProposals,
+                  reasoning: accReasoning || undefined,
+                  truncated: true,
+                },
+                model: "",
+                createdAtTs: Date.now(),
+              },
+            ]);
+          }
+          toast.info("已停止生成");
+        }
       } else {
+        setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        setInput((cur) => (cur ? cur : text));
         toast.error(err instanceof Error ? err.message : "流式对话失败");
       }
       resetStreamState();
     } finally {
-      abortRef.current = null;
-      setStreaming(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      if (streamRunIdRef.current === runId) {
+        manualStopRef.current = false;
+        setStreaming(false);
+      }
     }
   };
+
+  const sendMessageRef = useRef(sendMessage);
+  sendMessageRef.current = sendMessage;
 
   useEffect(() => {
     if (!pendingPrompt || streaming) return;
     const p = pendingPrompt;
     onConsumePendingPrompt();
-    void sendMessage(p);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingPrompt, streaming]);
+    void sendMessageRef.current(p);
+  }, [pendingPrompt, streaming, onConsumePendingPrompt]);
 
   const handleStop = () => {
+    manualStopRef.current = true;
     abortRef.current?.abort();
   };
 
@@ -885,12 +960,7 @@ export function AgentWorkspace({
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
-                if (
-                  e.key === "Enter" &&
-                  !e.shiftKey &&
-                  !e.nativeEvent.isComposing &&
-                  e.keyCode !== 229
-                ) {
+                if (e.key === "Enter" && !e.shiftKey && !isImeComposing(e)) {
                   e.preventDefault();
                   void sendMessage(input);
                 }

@@ -127,7 +127,7 @@ def _extract_actual_value(
     return None
 
 
-def _values_consistent(observed: float | int | str, actual: float | str) -> bool:
+def _values_consistent(observed: float | str, actual: float | str) -> bool:
     try:
         obs_f = float(observed)
         act_f = float(actual)
@@ -264,7 +264,7 @@ class HypothesisValidator:
                 )
                 continue
 
-            next_space[pname]["min"] = int(round(new_min)) if spec.get("isInt") else round(new_min, 6)
-            next_space[pname]["max"] = int(round(new_max)) if spec.get("isInt") else round(new_max, 6)
+            next_space[pname]["min"] = round(new_min) if spec.get("isInt") else round(new_min, 6)
+            next_space[pname]["max"] = round(new_max) if spec.get("isInt") else round(new_max, 6)
 
         return len(errors) == 0, errors, next_space

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Command } from "cmdk";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import {
   Activity,
   BarChart3,
@@ -21,6 +21,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { switchMockMode } from "@/services/switchMockMode";
 import { useAgentChatStore } from "@/stores/useAgentChatStore";
 import { useMarketStore } from "@/stores/useMarketStore";
+import { useOptimizerStore } from "@/stores/useOptimizerStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import { normalizeBinanceSymbol } from "@/utils/format";
@@ -41,6 +42,7 @@ export function CommandMenu() {
   const watchlist = useWatchlistStore((s) => s.items);
   const setActiveInstrument = useMarketStore((s) => s.setActiveInstrument);
   const navigate = useNavigate();
+  const location = useLocation();
   const [search, setSearch] = useState("");
 
   const symbolsQuery = useQuery({
@@ -219,7 +221,15 @@ export function CommandMenu() {
             <Command.Group heading="快捷指令" className="text-xs text-muted px-2 py-1">
               <Command.Item
                 value="ai agent 对话 审计 答疑 参数 chat"
-                onSelect={() => run(() => setAgentOpen(true))}
+                onSelect={() =>
+                  run(() => {
+                    if (location.pathname.startsWith("/optimizer")) {
+                      useOptimizerStore.getState().requestChatFocus();
+                    } else {
+                      setAgentOpen(true);
+                    }
+                  })
+                }
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-2 aria-selected:bg-hover"
               >
                 <Bot className="h-3.5 w-3.5 text-accent-soft" /> 打开 AI 量化审计助手 (Ctrl+J)

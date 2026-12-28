@@ -374,6 +374,7 @@ def _execute_backtest_core(
                 enable_drawdown_guard=enable_drawdown_guard,
                 short_funding_block_rate=short_funding_block_rate,
                 s1_params=s1_params,
+                eval_start_ts=payload.get("eval_start_ts"),
             )
         else:
             oi_hist, ratio_hist, fund_hist = store.load_derivatives(
@@ -539,7 +540,8 @@ class BacktestManager:
         self.rest = rest
         self.store = store
         self.repo = repo
-        self._executor = ProcessPoolExecutor(max_workers=max_workers)
+        self._max_workers = max_workers
+        self._executor: ProcessPoolExecutor | None = None
         self._jobs: dict[str, tuple[Future[dict[str, Any]] | None, Path, threading.Event]] = {}
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._logger = get_logger("gateway.backtest")
@@ -568,7 +570,10 @@ class BacktestManager:
             if fut is not None:
                 fut.cancel()
         self._jobs.clear()
-        await asyncio.to_thread(self._executor.shutdown, wait=True, cancel_futures=True)
+        if self._executor is not None:
+            executor = self._executor
+            self._executor = None
+            await asyncio.to_thread(executor.shutdown, wait=True, cancel_futures=True)
 
     async def cancel(self, job_id: str) -> bool:
         entry = self._jobs.get(job_id)
@@ -605,6 +610,8 @@ class BacktestManager:
         loop = asyncio.get_running_loop()
         try:
             if self.redis_url:
+                if self._executor is None:
+                    self._executor = ProcessPoolExecutor(max_workers=self._max_workers)
                 std_fut = self._executor.submit(execute_backtest_job, payload)
                 self._jobs[job_id] = (std_fut, cancel_file, cancel_ev)
                 result = await asyncio.wrap_future(std_fut, loop=loop)
@@ -723,9 +730,12 @@ class BacktestManager:
         }
         cfg = base_cfg.model_copy(update=cfg_updates)
 
-        if req.get("startTs") is not None and req.get("endTs") is not None:
-            if int(req["startTs"]) >= int(req["endTs"]):
-                raise ValueError("回测开始时间必须早于结束时间")
+        if (
+            req.get("startTs") is not None
+            and req.get("endTs") is not None
+            and int(req["startTs"]) >= int(req["endTs"])
+        ):
+            raise ValueError("回测开始时间必须早于结束时间")
 
         end_ms = int(req.get("endTs") or int(time.time() * 1000))
         if exec_strategy == "s1_donchian":
@@ -801,6 +811,7 @@ class BacktestManager:
             "timeframe": timeframe,
             "start_ms": start_ms,
             "end_ms": end_ms,
+            "eval_start_ts": int(req["startTs"]) if req.get("startTs") is not None else None,
             "initial_usdt": initial_usdt,
             "enable_short": eff_enable_short,
             "enable_drawdown_guard": enable_drawdown_guard,
@@ -812,21 +823,28 @@ class BacktestManager:
         self._jobs[job_id] = (None, cancel_file, cancel_ev)
 
         if req.get("asyncMode"):
-            task = asyncio.create_task(
-                self._execute_and_persist(
-                    job_id=job_id,
-                    run_id=run_id,
-                    canonical_strategy=canonical_strategy,
-                    symbol=symbol,
-                    market=market,
-                    timeframe=timeframe,
-                    req=req_meta,
-                    payload=payload,
-                    cancel_file=cancel_file,
-                    cancel_ev=cancel_ev,
-                ),
-                name=f"bt-{job_id}",
-            )
+            async def _run_async_job() -> None:
+                try:
+                    await self._execute_and_persist(
+                        job_id=job_id,
+                        run_id=run_id,
+                        canonical_strategy=canonical_strategy,
+                        symbol=symbol,
+                        market=market,
+                        timeframe=timeframe,
+                        req=req_meta,
+                        payload=payload,
+                        cancel_file=cancel_file,
+                        cancel_ev=cancel_ev,
+                    )
+                except asyncio.CancelledError:
+                    await self._publish_progress(job_id, 0, "回测已取消", status="CANCELED")
+                    raise
+                except Exception as exc:
+                    self._logger.exception("async_backtest_failed", job_id=job_id, error=str(exc))
+                    await self._publish_progress(job_id, 0, f"回测失败: {exc}", status="FAILED")
+
+            task = asyncio.create_task(_run_async_job(), name=f"bt-{job_id}")
             self._active_tasks[job_id] = task
             return {
                 "runId": run_id,

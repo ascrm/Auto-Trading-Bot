@@ -477,7 +477,7 @@ export const MOCK_STRATEGIES: BacktestStrategyMeta[] = [
     summary: "盯合约主力资金异动：2A 抓 OI 激增+买盘占优的轧空做多，2B 抓暴涨 ≥25% 后滞涨撤退确认做空。",
     paramsSchema: [
       { key: "timeframe", label: "周期", type: "select", options: ["5m", "15m", "1h", "4h"], default: "15m" },
-      { key: "days", label: "回测天数", type: "select", options: [3, 7, 14, 28], default: 7 },
+      { key: "days", label: "回测天数", type: "select", options: [3, 7, 14, 28, 60, 90, 180], default: 7 },
       { key: "enable2a", label: "主力轧空（做多）", type: "boolean", default: true },
       { key: "enable2b", label: "高位撤退（做空）", type: "boolean", default: true },
       { key: "initialUsdt", label: "初始资金", type: "number", min: 10, default: 500 },
@@ -999,6 +999,14 @@ export function updateMockSettings(req: SettingsUpdateRequest): SettingsResponse
       req.notifyWebhookUrl && !req.notifyWebhookUrl.includes("****")
         ? maskMockSecret(req.notifyWebhookUrl)
         : cur.notifyWebhookUrlMasked,
+    optLlmBaseUrl: req.optLlmBaseUrl !== undefined ? req.optLlmBaseUrl : cur.optLlmBaseUrl,
+    optLlmApiKeyMasked:
+      req.optLlmApiKey && !req.optLlmApiKey.includes("****")
+        ? maskMockSecret(req.optLlmApiKey)
+        : cur.optLlmApiKeyMasked,
+    optLlmModel: req.optLlmModel !== undefined ? req.optLlmModel : cur.optLlmModel,
+    optLlmTimeoutSec:
+      req.optLlmTimeoutSec !== undefined ? req.optLlmTimeoutSec : cur.optLlmTimeoutSec,
     config: {
       ...cur.config,
       ...(req.config ?? {}),
@@ -1050,6 +1058,10 @@ export function createMockSettings(): SettingsResponse {
     testnetApiSecretMasked: "",
     proxy: "http://127.0.0.1:7890",
     notifyWebhookUrlMasked: "",
+    optLlmBaseUrl: "",
+    optLlmApiKeyMasked: "",
+    optLlmModel: "deepseek-chat",
+    optLlmTimeoutSec: 90,
     redisUrl: "redis://127.0.0.1:6379/0",
     gatewayHost: "127.0.0.1",
     gatewayPort: 8000,

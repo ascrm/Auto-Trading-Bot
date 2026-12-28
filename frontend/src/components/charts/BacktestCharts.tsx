@@ -150,7 +150,7 @@ export function BacktestCharts({
             itemHeight: 140,
             textStyle: { color: theme.textSecondary, fontSize: 11 },
             inRange: {
-              color: [theme.down, "#3b1d24", theme.bgElevated, "#0e3325", theme.up],
+              color: [theme.down, theme.heatDownMid, theme.bgElevated, theme.heatUpMid, theme.up],
             },
           },
           series: [

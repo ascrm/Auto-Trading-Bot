@@ -32,6 +32,7 @@ import { tickerKey, useMarketStore } from "@/stores/useMarketStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { DEFAULT_WATCHLIST_GROUP_ID, DEFAULT_WATCHLIST_GROUP_NAME, useWatchlistStore } from "@/stores/useWatchlistStore";
 import type { MarketSymbolItem, MarketType, TickerData, WatchlistGroup } from "@/types/market";
+import { isImeComposing } from "@/utils/keyboard";
 import { cn } from "@/utils/cn";
 import { formatPct, formatPrice, formatVolume, normalizeBinanceSymbol, pnlColorClass } from "@/utils/format";
 
@@ -624,7 +625,7 @@ function SymbolPickerContent({
       setKeyboardCursor(prev);
       const rowIdx = rows.findIndex((r) => r.kind === "symbol" && r.selectableIndex === prev);
       if (rowIdx >= 0) rowVirtualizer.scrollToIndex(rowIdx, { align: "auto" });
-    } else if (e.key === "Enter") {
+    } else if (e.key === "Enter" && !isImeComposing(e)) {
       const target = selectableItems[keyboardCursor ?? 0];
       if (!target) return;
       e.preventDefault();
@@ -685,32 +686,23 @@ function SymbolPickerContent({
 
       {view === "browse" ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-3 pr-11">
-            <Search className="h-4 w-4 shrink-0 text-muted" />
-            <input
+          <div className="flex h-12 shrink-0 items-center border-b border-line px-3 pr-11">
+            <Input
               ref={searchInputRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleBrowseKeyDown}
+              prefix={<Search className="h-4 w-4" />}
+              clearable
+              onClear={() => setQuery("")}
+              suffix={
+                <kbd className="shrink-0 rounded border border-line bg-control px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                  Esc
+                </kbd>
+              }
               placeholder="搜索币种，如 ETH、SOL、PEPE…"
-              className="h-full w-full bg-transparent text-sm text-ink outline-none placeholder:text-muted"
+              className="h-full border-0 bg-transparent px-0 text-sm focus-within:ring-0"
             />
-            {query ? (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                onClick={() => {
-                  setQuery("");
-                  searchInputRef.current?.focus();
-                }}
-                className="rounded p-1 text-muted hover:bg-hover hover:text-ink"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            ) : null}
-            <kbd className="shrink-0 rounded border border-line bg-control px-1.5 py-0.5 font-mono text-[10px] text-muted">
-              Esc
-            </kbd>
           </div>
 
           <div className="flex h-10 shrink-0 items-center justify-between border-b border-line bg-panel px-3">
@@ -931,7 +923,7 @@ function SymbolPickerContent({
                         setManageCreateErr("");
                       }}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") {
+                        if (e.key === "Enter" && !isImeComposing(e)) {
                           e.preventDefault();
                           handleManageCreateSubmit();
                         } else if (e.key === "Escape") {
@@ -1026,7 +1018,7 @@ function SymbolPickerContent({
                                 setRenameErr("");
                               }}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter") {
+                                if (e.key === "Enter" && !isImeComposing(e)) {
                                   e.preventDefault();
                                   handleRenameSubmit(g.id);
                                 } else if (e.key === "Escape") {

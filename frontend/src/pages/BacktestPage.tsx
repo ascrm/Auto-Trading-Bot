@@ -15,6 +15,7 @@ import {
   Clock,
   Maximize2,
   Play,
+  RefreshCw,
   RotateCcw,
   Square,
   X,
@@ -51,6 +52,7 @@ import {
   fetchBacktestHistory,
   fetchBacktestStrategies,
   runBacktest,
+  syncS2Archive,
 } from "@/api/endpoints";
 import {
   BacktestCharts,
@@ -173,7 +175,7 @@ function KpiCard({
   return (
     <div
       title={title}
-      className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-3 py-2.5"
+      className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-2.5 py-2.5"
     >
       <span className="truncate text-[11px] text-muted">{label}</span>
       <span
@@ -184,7 +186,9 @@ function KpiCard({
       >
         {value}
       </span>
-      <span className="num mt-1 truncate text-[11px] text-muted">{sub}</span>
+      <span title={sub} className="num mt-1 truncate text-[10.5px] text-muted">
+        {sub}
+      </span>
     </div>
   );
 }
@@ -219,6 +223,7 @@ export function BacktestPage() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [bottomTab, setBottomTab] = useState<BottomTab>("trades");
   const [isRunning, setIsRunning] = useState(false);
+  const [syncingArchive, setSyncingArchive] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<BacktestProgress | null>(null);
   const [indicators, setIndicators] = useState<KLineIndicatorsState>(DEFAULT_BT_INDICATORS);
@@ -276,6 +281,41 @@ export function BacktestPage() {
 
   const isS2 = watchStrategy === "s2_oi_funding";
   const isSpot = !isS2 && watchMarket === "spot";
+
+  const syncArchiveDays = useMemo<number | null>(() => {
+    if (!isS2) return null;
+    if (s2RangeMode !== "custom") {
+      const presetDays = Number(s2RangeMode);
+      return presetDays > 28 ? presetDays : null;
+    }
+    if (!watchStartDate) return null;
+    const startMs = new Date(`${watchStartDate}T00:00:00`).getTime();
+    if (!Number.isFinite(startMs)) return null;
+    const ageDays = Math.ceil((Date.now() - startMs) / 86_400_000);
+    if (ageDays <= 29) return null;
+    return Math.min(180, Math.max(7, ageDays + 1));
+  }, [isS2, s2RangeMode, watchStartDate]);
+
+  const handleSyncS2Archive = useCallback(
+    async (days: number) => {
+      if (!watchSymbol) {
+        toast.error("请先选择永续合约币种");
+        return;
+      }
+      setSyncingArchive(true);
+      try {
+        const res = await syncS2Archive(watchSymbol, days);
+        toast.success(
+          `已同步 ${res.symbol} 近 ${res.days} 天归档：OI +${res.oiRowsAdded} 条，买卖比 +${res.ratioRowsAdded} 条`
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "同步历史归档失败");
+      } finally {
+        setSyncingArchive(false);
+      }
+    },
+    [watchSymbol]
+  );
 
   const s1TimeframeOptions = useMemo<S1Timeframe[]>(() => {
     const allowed: S1Timeframe[] = ["15m", "1h", "4h", "1d"];
@@ -687,9 +727,17 @@ export function BacktestPage() {
       setFormDraft(nextValues);
 
       const nextS2Mode: S2RangeMode =
-        cfg.days === 3 || cfg.days === 7 || cfg.days === 14 || cfg.days === 28
+        cfg.days === 3 ||
+        cfg.days === 7 ||
+        cfg.days === 14 ||
+        cfg.days === 28 ||
+        cfg.days === 60 ||
+        cfg.days === 90 ||
+        cfg.days === 180
           ? (String(cfg.days) as S2RangeMode)
-          : "7";
+          : cfg.days && cfg.days >= 2 && cfg.days <= 180
+            ? "custom"
+            : "7";
       if (strat === "s1_donchian") {
         setRangeDraft({ s1RangeMode: "limit", startDate: "", endDate: "" });
       } else {
@@ -739,7 +787,7 @@ export function BacktestPage() {
       {
         accessorKey: "ts",
         header: "时间",
-        size: 136,
+        size: 124,
         cell: ({ row }) => (
           <span className="num text-muted">{formatTime(row.original.ts, true)}</span>
         ),
@@ -747,7 +795,7 @@ export function BacktestPage() {
       {
         accessorKey: "side",
         header: "方向",
-        size: 84,
+        size: 76,
         cell: ({ row }) => {
           const info = formatOrderSide(row.original.side);
           return <Badge variant={info.variant}>{info.label}</Badge>;
@@ -755,7 +803,7 @@ export function BacktestPage() {
       },
       {
         accessorKey: "price",
-        header: "成交价 (USDT)",
+        header: "成交价",
         meta: { align: "right" },
         cell: ({ row }) => <span className="num">{formatPrice(row.original.price)}</span>,
       },
@@ -767,19 +815,19 @@ export function BacktestPage() {
       },
       {
         accessorKey: "cost",
-        header: "成交额 (USDT)",
+        header: "成交额",
         meta: { align: "right" },
         cell: ({ row }) => <span className="num">{formatUsdt(row.original.cost)}</span>,
       },
       {
         accessorKey: "fee",
-        header: "手续费 (USDT)",
+        header: "手续费",
         meta: { align: "right" },
         cell: ({ row }) => <span className="num text-muted">{formatUsdt(row.original.fee, 4)}</span>,
       },
       {
         accessorKey: "pnl",
-        header: "净盈亏 (USDT)",
+        header: "净盈亏",
         meta: { align: "right" },
         cell: ({ row }) =>
           row.original.pnl === null ? (
@@ -794,7 +842,7 @@ export function BacktestPage() {
         accessorKey: "reason",
         header: "原因",
         cell: ({ row }) => (
-          <span className="text-muted" title={row.original.reason}>
+          <span className="block max-w-[200px] truncate text-muted" title={row.original.reason}>
             {row.original.reason || "--"}
           </span>
         ),
@@ -804,6 +852,15 @@ export function BacktestPage() {
   );
 
   const metrics = result?.metrics;
+  const headerRangeLabel = useMemo(() => {
+    if (!result || !metrics) return "";
+    const firstTs = result.klines[0]?.ts;
+    const lastTs = result.klines[result.klines.length - 1]?.ts;
+    if (firstTs && lastTs) {
+      return `${formatFullTime(firstTs).slice(0, 16)} ~ ${formatFullTime(lastTs).slice(0, 16)}`;
+    }
+    return `${metrics.startTime} ~ ${metrics.endTime}`;
+  }, [result, metrics]);
   const resultStrategyId = String(result?.config.strategy ?? "s1_donchian");
   const resultMarket: MarketType =
     result?.config.market === "spot" ? "spot" : "futures";
@@ -1007,6 +1064,9 @@ export function BacktestPage() {
                         <SelectItem value="7">近 7 天</SelectItem>
                         <SelectItem value="14">近 14 天</SelectItem>
                         <SelectItem value="28">近 28 天</SelectItem>
+                        <SelectItem value="60">近 60 天</SelectItem>
+                        <SelectItem value="90">近 90 天</SelectItem>
+                        <SelectItem value="180">近 180 天</SelectItem>
                         <SelectItem value="custom">自定义日期</SelectItem>
                       </SelectContent>
                     </Select>
@@ -1024,9 +1084,25 @@ export function BacktestPage() {
                           setRangeDraft({ startDate: next.start, endDate: next.end });
                         }}
                       />
+                    </div>
+                  ) : null}
+                  {syncArchiveDays !== null ? (
+                    <div className="space-y-1.5 rounded-md border border-line/70 bg-canvas/50 p-2">
                       <p className="text-[10px] leading-snug text-muted">
-                        币安 5m OI/买卖比仅保留近 30 天，更早区间依赖本地缓存
+                        超过 30 天的 5m OI/买卖比需同步 Binance Vision 历史归档
                       </p>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="secondary"
+                        className="w-full"
+                        loading={syncingArchive}
+                        disabled={!watchSymbol || isRunning}
+                        onClick={() => void handleSyncS2Archive(syncArchiveDays)}
+                      >
+                        {!syncingArchive ? <RefreshCw className="h-3 w-3" /> : null}
+                        同步近 {syncArchiveDays} 天历史归档
+                      </Button>
                     </div>
                   ) : null}
                   {errors.timeframe?.message ? (
@@ -1225,7 +1301,7 @@ export function BacktestPage() {
               <span className="text-muted">·</span>
               <span className="num shrink-0 text-ink">{chartInterval}</span>
               <span className="num hidden truncate text-muted lg:inline">
-                {metrics.startTime} ~ {metrics.endTime} ({metrics.barCount} 根)
+                {headerRangeLabel} ({metrics.barCount} 根)
               </span>
               {result.note ? (
                 <span
@@ -1320,7 +1396,8 @@ export function BacktestPage() {
                   <KpiCard
                     label="总收益率"
                     value={formatPct(metrics.totalReturnPct)}
-                    sub={`期末 ${formatUsdt(metrics.finalEquity)} USDT · 基准 ${formatPct(metrics.buyAndHoldPct)}`}
+                    sub={`期末 ${formatUsdt(metrics.finalEquity)} · 基准 ${formatPct(metrics.buyAndHoldPct)}`}
+                    title={`期末净值 ${formatUsdt(metrics.finalEquity)} USDT · 买入持有基准 ${formatPct(metrics.buyAndHoldPct)}`}
                     valueClassName={pnlColorClass(metrics.totalReturnPct)}
                   />
                   <KpiCard
@@ -1473,6 +1550,7 @@ export function BacktestPage() {
                     indicators={indicators}
                     markers={result.markers}
                     live={false}
+                    fitTriggerKey={result.runId}
                     onChartReady={setKlineHandle}
                   />
                 </div>

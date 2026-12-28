@@ -221,7 +221,9 @@ class BinanceMarketWS:
                             break
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             self._last_msg_ts_by_market[market] = int(time.time() * 1000)
-                            await self._dispatch(market, msg.data)
+                            need_reconnect = await self._dispatch(market, msg.data)
+                            if need_reconnect:
+                                break
                         elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
                             break
                         elif msg.type == aiohttp.WSMsgType.ERROR:
@@ -255,13 +257,16 @@ class BinanceMarketWS:
             backoff = min(backoff * 2.0, 15.0)
         await self._set_status(market, "idle", None)
 
-    async def _dispatch(self, market: str, raw_text: str) -> None:
+    async def _dispatch(self, market: str, raw_text: str) -> bool:
         try:
             msg = json.loads(raw_text)
         except json.JSONDecodeError:
-            return
+            return False
+        if isinstance(msg, dict) and "error" in msg:
+            self._logger.warning("market_ws_subscribe_error", market=market, error=msg.get("error"), id=msg.get("id"))
+            return True
         if isinstance(msg, dict) and "result" in msg and "id" in msg:
-            return
+            return False
         stream_name = msg.get("stream") if isinstance(msg, dict) else None
         payload = msg.get("data") if isinstance(msg, dict) and "data" in msg else msg
 
@@ -285,10 +290,10 @@ class BinanceMarketWS:
                     )
                 if items:
                     await self._on_mark_prices(items)
-            return
+            return False
 
         if not isinstance(payload, dict):
-            return
+            return False
         event_type = payload.get("e")
         try:
             if event_type == "aggTrade":
@@ -331,3 +336,4 @@ class BinanceMarketWS:
                 await self._on_kline(market, raw_sym, interval, candle, is_closed, ts)
         except (KeyError, TypeError, ValueError, RuntimeError) as exc:
             self._logger.warning("market_ws_dispatch_error", market=market, event_type=event_type, error=str(exc))
+        return False

@@ -54,7 +54,7 @@ def _downsample_curve(curve: list[dict[str, Any]], max_points: int = 360) -> lis
     if len(curve) <= max_points:
         return curve
     step = (len(curve) - 1) / float(max_points - 1)
-    sampled = [curve[int(round(i * step))] for i in range(max_points)]
+    sampled = [curve[round(i * step)] for i in range(max_points)]
     sampled[-1] = curve[-1]
     return sampled
 
@@ -270,7 +270,7 @@ def simulate_s1_portfolio(
     step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
     fee_rate = float(eff_cfg.fee_rate)
     slip = float(eff_cfg.slippage_rate)
-    cooldown_ms = int(round(max(0.0, params.cooldown_hours) * 3_600_000))
+    cooldown_ms = round(max(0.0, params.cooldown_hours) * 3_600_000)
     warmup_bars = params.warmup_bars
 
     indicators_by_sym: dict[str, dict[str, list[float | None]]] = {}
@@ -292,7 +292,7 @@ def simulate_s1_portfolio(
         )
         for b in bars:
             ts = int(b["ts"])
-            if eval_start_ms <= ts <= eval_end_ms:
+            if eval_start_ms <= ts < eval_end_ms:
                 timeline_set.add(ts)
         f_list = funding_sorted_map.get(sym) or []
         f_ts = [x[0] for x in f_list]
@@ -319,6 +319,7 @@ def simulate_s1_portfolio(
             "regimeAttribution": reg,
             "symbolBreakdown": sym_a,
             "equityCurve": [],
+            "rawEquityCurve": [],
             "trades": [],
         }
 
@@ -331,8 +332,10 @@ def simulate_s1_portfolio(
         "peak_equity": cash,
         "daily_start_equity": cash,
         "daily_utc_date": "",
+        "daily_breaker_active": False,
         "system_halted": False,
         "halt_reason": "",
+        "kill_switch_triggered": False,
     }
     peak_equity = cash
     max_drawdown_pct = 0.0
@@ -586,7 +589,7 @@ def simulate_s1_portfolio(
                 bar_idx = ts_index_map[sym].get(ts)
                 if bar_idx is None or bar_idx < warmup_bars:
                     continue
-                sig = evaluate_s1_entry(
+                entry_sig = evaluate_s1_entry(
                     sym,
                     symbol_candles[sym],
                     enable_short=enable_short,
@@ -594,33 +597,23 @@ def simulate_s1_portfolio(
                     indicators=indicators_by_sym[sym],
                     params=params,
                 )
-                if sig.action in ("OPEN_LONG", "OPEN_SHORT"):
-                    side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
-                    reg = regime_map[sym][bar_idx] if bar_idx < len(regime_map[sym]) else REGIME_SIDEWAYS
+                if entry_sig.action in ("OPEN_LONG", "OPEN_SHORT"):
+                    side = "LONG" if entry_sig.action == "OPEN_LONG" else "SHORT"
+                    entry_regime = regime_map[sym][bar_idx] if bar_idx < len(regime_map[sym]) else REGIME_SIDEWAYS
                     pending_entries.append(
                         {
                             "symbol": sym,
                             "side": side,
-                            "stop_loss": sig.stop_loss,
-                            "atr": sig.atr,
-                            "meta": dict(sig.meta),
-                            "regime": reg,
-                            "reason": sig.reason,
+                            "stop_loss": entry_sig.stop_loss,
+                            "atr": entry_sig.atr,
+                            "meta": dict(entry_sig.meta),
+                            "regime": entry_regime,
+                            "reason": entry_sig.reason,
                         }
                     )
 
-    # 窗口末尾按收盘价强制盯市结算未平仓位（不计入真实平仓冷却，但计入期末归因）
-    last_ts = timeline[-1]
-    for sym in list(positions.keys()):
-        _close_position(
-            sym,
-            last_ts,
-            last_close_by_sym.get(sym, float(positions[sym]["entry_price"])),
-            "窗口期末盯市结算",
-            False,
-        )
-
-    final_equity = cash
+    # 窗口末尾按最新收盘价盯市计入期末净值，不强制伪造平仓记录灌水 closedTrades
+    final_equity = _total_equity()
     metrics = _compute_metrics(
         initial_usdt=initial_usdt,
         final_equity=final_equity,
@@ -638,6 +631,7 @@ def simulate_s1_portfolio(
         "regimeAttribution": reg_attr,
         "symbolBreakdown": sym_attr,
         "equityCurve": _downsample_curve(equity_curve),
+        "rawEquityCurve": equity_curve,
         "trades": closed_trades,
     }
 
@@ -782,8 +776,9 @@ def run_wfa_evaluation(
         is_metrics_list.append(is_m)
         oos_metrics_list.append(oos_m)
         stitched_eq = float(oos_m["finalEquity"])
-        if oos_res["equityCurve"]:
-            stitched_oos_curve.extend(oos_res["equityCurve"])
+        raw_oos_curve = oos_res.get("rawEquityCurve") or oos_res["equityCurve"]
+        if raw_oos_curve:
+            stitched_oos_curve.extend(raw_oos_curve)
         for t in oos_res["trades"]:
             t["fold_index"] = f_idx
             oos_trades_all.append(t)

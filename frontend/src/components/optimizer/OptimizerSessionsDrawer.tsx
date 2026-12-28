@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { CopyPlus, Link2, Loader2, Search } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -46,6 +46,12 @@ export function OptimizerSessionsList({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<StatusFilter>("ALL");
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [query, filter]);
 
   const filtered = useMemo(() => {
     const kw = query.trim().toLowerCase();

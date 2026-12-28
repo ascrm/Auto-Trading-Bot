@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from decimal import Decimal
 from types import SimpleNamespace
@@ -14,6 +15,8 @@ from redis.exceptions import RedisError
 from binance_bot.bus.base import (
     CMD_REPLY_PREFIX,
     PUB_LOG,
+    PUB_RISK,
+    SNAP_ACCOUNT,
     SNAP_HEALTH,
     BusCommand,
     BusReply,
@@ -22,6 +25,7 @@ from binance_bot.bus.memory_bus import InMemoryBus
 from binance_bot.bus.redis_bus import RedisBus
 from binance_bot.config.schemas import (
     BacktestRunRequest,
+    SettingsUpdateRequest,
     WatchlistGroupDTO,
     WatchlistItemDTO,
     WatchlistStateUpdateRequest,
@@ -35,6 +39,7 @@ from binance_bot.config.settings import (
     BotConfig,
     EnvSettings,
     flatten_watchlist_groups,
+    load_env_settings,
     validate_watchlist,
     validate_watchlist_groups,
     validate_watchlist_tags,
@@ -52,12 +57,20 @@ from binance_bot.execution.base import (
     floor_step,
     round_tick,
 )
-from binance_bot.execution.binance_broker import LIVE_POS_META_KEY, BinanceBroker
+from binance_bot.execution.binance_broker import BinanceBroker
 from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.execution.paper_broker import PaperBroker
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
 from binance_bot.gateway import rest_routes as rest_mod
-from binance_bot.gateway.rest_routes import ApiError, get_health, get_watchlist, run_backtest, update_watchlist
+from binance_bot.gateway.rest_routes import (
+    ApiError,
+    get_health,
+    get_watchlist,
+    run_backtest,
+    update_settings,
+    update_watchlist,
+)
+from binance_bot.gateway.ws_hub import WebSocketHub, _ClientState
 
 
 def test_decimal_step_and_tick_rounding() -> None:
@@ -218,8 +231,8 @@ async def test_binance_broker_idempotency_and_algo_only_cancel_all(tmp_path) -> 
         assert r1.ok is True
         assert broker._signed_request.await_count == 1
 
-        meta = await repo.get_state(LIVE_POS_META_KEY)
-        assert isinstance(meta, dict) and meta["ETHUSDT"]["stop_order_id"] == "algo-sl-1"
+        positions = await repo.get_positions("TESTNET")
+        assert "ETHUSDT" in positions and positions["ETHUSDT"]["stop_order_id"] == "algo-sl-1"
 
         total_fills, fills = await repo.query_records(tab="fills")
         assert total_fills == 1 and fills[0]["symbol"] == "ETHUSDT"
@@ -455,7 +468,7 @@ async def test_watchlist_rest_and_engine_sync(tmp_path, monkeypatch) -> None:
     cfg_path = tmp_path / "config.json"
     state = {"cfg": BotConfig()}
 
-    async def _fake_load_cfg() -> BotConfig:
+    async def _fake_load_cfg(_req=None) -> BotConfig:
         return state["cfg"]
 
     def _fake_save_config(cfg: BotConfig) -> None:
@@ -521,7 +534,7 @@ async def test_backtest_run_rejects_symbol_not_in_watchlist(monkeypatch) -> None
         watchlist_tags=[],
     )
 
-    async def _fake_load_cfg() -> BotConfig:
+    async def _fake_load_cfg(_req=None) -> BotConfig:
         return cfg
 
     monkeypatch.setattr(rest_mod, "_load_cfg", _fake_load_cfg)
@@ -660,7 +673,7 @@ async def test_watchlist_groups_rest_put_and_engine_sync(tmp_path, monkeypatch) 
     cfg_path = tmp_path / "config.json"
     state = {"cfg": BotConfig()}
 
-    async def _fake_load_cfg() -> BotConfig:
+    async def _fake_load_cfg(_req=None) -> BotConfig:
         return state["cfg"]
 
     def _fake_save_config(cfg: BotConfig) -> None:
@@ -937,3 +950,354 @@ def test_notifier_override_and_telegram_payload() -> None:
     assert feishu_payload == {"msg_type": "text", "content": {"text": "[T] M"}}
     tg_payload = notifier._build_payload("T", "M", target_url="https://api.telegram.org/bot123/sendMessage?chat_id=999")
     assert tg_payload == {"text": "[T] M", "chat_id": "999"}
+
+
+async def test_settings_config_mode_live_blocked_without_confirm_and_empty_pos(monkeypatch) -> None:
+    cfg = BotConfig(mode="PAPER")
+    env = EnvSettings(run_mode="PAPER", binance_api_key="", binance_api_secret="")
+    bus = InMemoryBus()
+    await bus.connect()
+    await bus.set_snapshot(SNAP_ACCOUNT, {"mode": "PAPER", "positions": [{"symbol": "ETHUSDT"}]})
+
+    async def _fake_load_cfg(_req=None) -> BotConfig:
+        return cfg
+
+    async def _fake_load_env() -> EnvSettings:
+        return env
+
+    monkeypatch.setattr(rest_mod, "_load_cfg", _fake_load_cfg)
+    monkeypatch.setattr(rest_mod, "_load_env", _fake_load_env)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(bus=bus, repo=None)))
+
+    with pytest.raises(ApiError) as exc_info:
+        await update_settings(SettingsUpdateRequest(config={"mode": "LIVE"}), req)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == "LIVE_CONFIRM_REQUIRED"
+
+    with pytest.raises(ApiError) as exc_key:
+        await update_settings(
+            SettingsUpdateRequest(config={"mode": "LIVE"}, confirmLiveText="LIVE"), req
+        )
+    assert exc_key.value.status_code == 400
+    assert exc_key.value.code == "LIVE_CREDENTIALS_REQUIRED"
+
+    env_with_key = EnvSettings(run_mode="PAPER", binance_api_key="k", binance_api_secret="s")
+
+    async def _fake_load_env_key() -> EnvSettings:
+        return env_with_key
+
+    monkeypatch.setattr(rest_mod, "_load_env", _fake_load_env_key)
+    with pytest.raises(ApiError) as exc_pos:
+        await update_settings(
+            SettingsUpdateRequest(config={"mode": "LIVE"}, confirmLiveText="LIVE"), req
+        )
+    assert exc_pos.value.status_code == 400
+    assert exc_pos.value.code == "OPEN_POSITIONS_EXIST"
+    await bus.close()
+
+
+async def test_zero_equity_single_cached_glitch_does_not_trigger_kill_switch(tmp_path) -> None:
+    repo = TradingRepository(db_path=tmp_path / "zero_eq.db")
+    await repo.connect()
+    bus = InMemoryBus()
+    await bus.connect()
+    try:
+        env = EnvSettings(run_mode="TESTNET", binance_testnet_api_key="k", binance_testnet_api_secret="s")
+        engine = TradingEngine(env=env, bus=bus, repository=repo, config=BotConfig(mode="TESTNET"))
+        engine.risk_state = {
+            "peak_equity": 1000.0,
+            "daily_start_equity": 1000.0,
+            "daily_utc_date": engine._utc_date_str(),
+            "daily_loss_pct": 0.0,
+            "drawdown_pct": 0.0,
+            "daily_breaker_active": False,
+            "system_halted": False,
+            "halt_reason": "",
+            "kill_switch_triggered": False,
+        }
+        assert isinstance(engine.broker, BinanceBroker)
+        glitch_snap = {
+            "wallet_balance": Decimal(0),
+            "available_balance": Decimal(0),
+            "used_margin": Decimal(0),
+            "unrealized_pnl": Decimal(0),
+            "total_equity": Decimal(0),
+            "positions": [{"symbol": "ETHUSDT", "side": "LONG", "qty": 0.1}],
+            "raw_positions": {"ETHUSDT": {"symbol": "ETHUSDT", "side": "LONG", "qty": 0.1, "mark_price": 2000.0, "entry_price": 2000.0}},
+            "open_orders": [],
+        }
+        healthy_snap = {**glitch_snap, "total_equity": Decimal(1000), "wallet_balance": Decimal(1000)}
+        calls: list[bool] = []
+
+        async def _fake_snap(_prices, *, force: bool = False):
+            calls.append(force)
+            return glitch_snap if not force else healthy_snap
+
+        engine.broker.fetch_account_snapshot = AsyncMock(side_effect=_fake_snap)
+        engine.broker.close_all_positions = AsyncMock()
+        await engine._monitor_once()
+        assert calls == [False, True]
+        assert not engine.risk_state.get("system_halted")
+        engine.broker.close_all_positions.assert_not_awaited()
+        await engine.broker.close()
+        await engine.rest.close()
+    finally:
+        await bus.close()
+        await repo.close()
+
+
+async def test_binance_limit_fill_and_partial_market_fill_attach_full_protection(tmp_path) -> None:
+    repo = TradingRepository(db_path=tmp_path / "partial_prot.db")
+    await repo.connect()
+    bus = InMemoryBus()
+    await bus.connect()
+    try:
+        env = EnvSettings(run_mode="TESTNET", binance_testnet_api_key="k", binance_testnet_api_secret="s")
+        engine = TradingEngine(env=env, bus=bus, repository=repo, config=BotConfig(mode="TESTNET"))
+        assert isinstance(engine.broker, BinanceBroker)
+        engine.broker.set_protection_orders = AsyncMock(
+            return_value=ProtectionResult(ok=True, stop_order_id="sl-full", take_profit_order_id="tp-full")
+        )
+        await repo.create_order(
+            client_order_id="lim_cid_001",
+            symbol="ETHUSDT",
+            side="LONG",
+            order_type="LIMIT",
+            price=Decimal(2000),
+            signal_price=Decimal(2000),
+            quantity=Decimal("1.0"),
+            sl_price=Decimal(1900),
+            tp_price=Decimal(2200),
+            status="OPEN",
+            strategy="s1_donchian",
+            mode="TESTNET",
+        )
+        await engine._handle_order_trade_update(
+            {
+                "s": "ETHUSDT",
+                "c": "lim_cid_001",
+                "x": "TRADE",
+                "X": "PARTIALLY_FILLED",
+                "S": "BUY",
+                "ot": "LIMIT",
+                "R": False,
+                "i": "501",
+                "t": "9001",
+                "L": "2000",
+                "l": "0.4",
+                "z": "0.4",
+                "q": "1.0",
+                "n": "0.4",
+                "N": "USDT",
+                "rp": "0",
+                "T": int(time.time() * 1000),
+            }
+        )
+        await engine._handle_order_trade_update(
+            {
+                "s": "ETHUSDT",
+                "c": "lim_cid_001",
+                "x": "TRADE",
+                "X": "FILLED",
+                "S": "BUY",
+                "ot": "LIMIT",
+                "R": False,
+                "i": "501",
+                "t": "9002",
+                "L": "2002",
+                "l": "0.6",
+                "z": "1.0",
+                "q": "1.0",
+                "n": "0.6",
+                "N": "USDT",
+                "rp": "0",
+                "T": int(time.time() * 1000),
+            }
+        )
+        assert engine.broker.set_protection_orders.await_count == 2
+        last_args = engine.broker.set_protection_orders.await_args_list[-1].args
+        assert last_args[2] == Decimal("1.0")
+        assert last_args[3] == Decimal(1900)
+        assert last_args[4] == Decimal(2200)
+        pos_db = await repo.get_positions("TESTNET")
+        assert Decimal(pos_db["ETHUSDT"]["qty"]) == Decimal("1.0")
+        assert pos_db["ETHUSDT"]["stop_order_id"] == "sl-full"
+        await engine.broker.close()
+        await engine.rest.close()
+    finally:
+        await bus.close()
+        await repo.close()
+
+
+async def test_binance_protection_retry_rechecks_open_algo_before_emergency_close(tmp_path) -> None:
+    repo = TradingRepository(db_path=tmp_path / "algo_recheck.db")
+    await repo.connect()
+    try:
+        env = EnvSettings(run_mode="TESTNET", binance_testnet_api_key="k", binance_testnet_api_secret="s")
+        rest = MagicMock()
+        rest.get_symbol_rules = AsyncMock(
+            return_value=MagicMock(
+                tick_size=Decimal("0.01"),
+                step_size=Decimal("0.001"),
+                min_notional=Decimal(10),
+                min_qty=Decimal("0.001"),
+            )
+        )
+        broker = BinanceBroker(
+            env=env,
+            mode="TESTNET",
+            repository=repo,
+            rest_client=rest,
+            rate_limiter=BinanceRateLimiter(),
+            leverage=3,
+        )
+        submitted_cids: list[str] = []
+
+        async def _fake_signed(_method: str, path: str, params=None, **_kwargs):
+            if path == "/fapi/v1/algoOrder":
+                submitted_cids.append(str((params or {}).get("clientAlgoId") or ""))
+                raise TimeoutError("read timeout")
+            return {}
+
+        broker._signed_request = AsyncMock(side_effect=_fake_signed)
+
+        async def _fake_open_algos(_sym=None):
+            return [{"clientAlgoId": submitted_cids[0], "algoId": "ALGO_OK_1"}]
+
+        broker.get_open_algo_orders = AsyncMock(side_effect=_fake_open_algos)
+        prot = await broker.set_protection_orders("ETHUSDT", "LONG", Decimal("0.2"), Decimal(1900))
+        assert prot.ok is True
+        assert prot.stop_order_id == "ALGO_OK_1"
+        await broker.close()
+    finally:
+        await repo.close()
+
+
+def test_ws_hub_never_drops_risk_alert_when_market_queue_full() -> None:
+    hub = WebSocketHub(InMemoryBus())
+    state = _ClientState(ws=MagicMock())
+    for i in range(256):
+        hub._enqueue_client(state, f'{{"type":"TICKER_UPDATE","i":{i}}}', droppable=True)
+    alert_raw = json.dumps({"type": "RISK_ALERT", "data": {"code": "KILL_SWITCH", "level": "CRITICAL"}})
+    hub._enqueue_client(state, alert_raw, droppable=False)
+    assert state.market_queue.full()
+    assert state.priority_queue.qsize() == 1
+    assert state.priority_queue.get_nowait() == alert_raw
+    assert PUB_RISK != PUB_LOG
+
+
+async def test_reinit_runtime_rescopes_drift_monitor_and_leverage(tmp_path) -> None:
+    repo = TradingRepository(db_path=tmp_path / "reinit.db")
+    await repo.connect()
+    bus = InMemoryBus()
+    await bus.connect()
+    try:
+        env = EnvSettings(run_mode="PAPER", binance_testnet_api_key="tk", binance_testnet_api_secret="ts")
+        engine = TradingEngine(env=env, bus=bus, repository=repo, config=BotConfig(mode="PAPER", leverage=3))
+        engine._load_persisted_state = AsyncMock()
+        engine._sync_watchlist_from_repo = AsyncMock()
+        engine._load_active_s1_profile = AsyncMock()
+        engine.market_ws = None
+        engine.user_data_ws = None
+        new_cfg = BotConfig(mode="TESTNET", leverage=5)
+        new_env = EnvSettings(run_mode="TESTNET", binance_testnet_api_key="tk", binance_testnet_api_secret="ts")
+        engine._build_broker = MagicMock(
+            return_value=BinanceBroker(
+                env=new_env,
+                mode="TESTNET",
+                repository=repo,
+                rest_client=engine.rest,
+                rate_limiter=engine.rate_limiter,
+                leverage=5,
+            )
+        )
+        assert isinstance(engine._build_broker.return_value, BinanceBroker)
+        engine._build_broker.return_value.initialize_account = AsyncMock()
+        engine._build_broker.return_value._margin_ready.add("ETHUSDT")
+        engine._build_broker.return_value.update_leverage(7)
+        assert engine._build_broker.return_value.leverage == 7
+        assert not engine._build_broker.return_value._margin_ready
+
+        await engine._reinit_runtime(new_cfg, new_env)
+        assert engine.drift_monitor is not None
+        assert engine.drift_monitor.mode == "TESTNET"
+        await engine.shutdown()
+    finally:
+        await bus.close()
+        await repo.close()
+
+
+async def test_env_precedence_and_paper_reduce_only_guards(tmp_path, monkeypatch) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("RUN_MODE=PAPER\n", encoding="utf-8")
+    monkeypatch.setenv("RUN_MODE", "TESTNET")
+    loaded = load_env_settings(env_path=env_file)
+    assert loaded.run_mode == "TESTNET"
+
+    repo = TradingRepository(db_path=tmp_path / "ro_guard.db")
+    await repo.connect()
+    try:
+        broker = PaperBroker(repository=repo, initial_usdt=1000.0, fee_rate=0.0005, slippage_rate=0.0, leverage=3)
+        open_res = await broker.place_order(
+            OrderRequest(
+                client_order_id="ro_open_0001",
+                symbol="ETHUSDT",
+                side="LONG",
+                order_type="MARKET",
+                quantity=Decimal("0.2"),
+                leverage=3,
+            ),
+            Decimal(2000),
+        )
+        assert open_res.ok is True
+        bad_dir = await broker.place_order(
+            OrderRequest(
+                client_order_id="ro_bad_dir_01",
+                symbol="ETHUSDT",
+                side="BUY",
+                order_type="LIMIT",
+                quantity=Decimal("0.1"),
+                price=Decimal(2500),
+                reduce_only=True,
+            ),
+            Decimal(2000),
+        )
+        assert bad_dir.ok is False
+        lim_ro = await broker.place_order(
+            OrderRequest(
+                client_order_id="ro_lim_ok_01",
+                symbol="ETHUSDT",
+                side="SELL",
+                order_type="LIMIT",
+                quantity=Decimal("0.1"),
+                price=Decimal(2500),
+                reduce_only=True,
+            ),
+            Decimal(2000),
+        )
+        assert lim_ro.ok is True and lim_ro.status == OrderState.OPEN
+        snap = await broker.fetch_account_snapshot({"ETHUSDT": Decimal(2000)})
+        assert Decimal(str(snap["raw_positions"]["ETHUSDT"]["qty"])) == Decimal("0.2")
+
+        # 触发限价挂单在 max_positions 已满时不得成交新开仓
+        open_lim = await broker.place_order(
+            OrderRequest(
+                client_order_id="open_lim_cap_01",
+                symbol="SOLUSDT",
+                side="LONG",
+                order_type="LIMIT",
+                quantity=Decimal("1.0"),
+                price=Decimal(150),
+                leverage=3,
+            ),
+            Decimal(160),
+        )
+        assert open_lim.ok is True and open_lim.status == OrderState.OPEN
+        filled_blocked = await broker.check_pending_orders(
+            {"SOLUSDT": Decimal(140), "ETHUSDT": Decimal(2000)},
+            can_open=True,
+            max_positions=1,
+        )
+        assert filled_blocked == []
+    finally:
+        await repo.close()

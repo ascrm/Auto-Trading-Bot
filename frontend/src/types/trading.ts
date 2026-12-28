@@ -122,7 +122,7 @@ export interface StrategyLogItem {
 
 export interface RiskAlertItem {
   code: string;
-  level: "WARN" | "CRITICAL";
+  level: "INFO" | "WARN" | "CRITICAL";
   message: string;
   ts?: number;
 }

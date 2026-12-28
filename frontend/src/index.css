@@ -65,6 +65,10 @@
   --color-warn: #f0b90b;
   --color-accent: #2962ff;
   --color-accent-soft: #7fa4ff;
+
+  --color-ma25: #a855f7;
+  --color-heat-down-mid: #3b1d24;
+  --color-heat-up-mid: #0e3325;
 }
 
 * {
@@ -266,6 +270,18 @@ body {
 @container inspector (min-width: 760px) {
   .inspector-grid-3 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container inspector (max-width: 440px) {
+  .inspector-ai-label {
+    display: none;
+  }
+
+  .inspector-header-seg [role="radio"] {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+    font-size: 11px;
   }
 }
 

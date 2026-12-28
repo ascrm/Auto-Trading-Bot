@@ -66,7 +66,7 @@ export function AiAuditTimeline({
                   <XCircle className="h-4 w-4 text-down" />
                 )}
                 <span className="num text-xs font-semibold text-ink">
-                  Round {rec.roundIndex} · Attempt {rec.attempt}
+                  第 {rec.roundIndex + 1} 轮 · 第 {rec.attempt} 次尝试
                 </span>
                 <Badge variant={ok ? "up" : "down"}>
                   {ok ? "防幻觉校验通过" : rec.status === "LLM_ERROR" ? "调用异常" : "已拒单拦截"}

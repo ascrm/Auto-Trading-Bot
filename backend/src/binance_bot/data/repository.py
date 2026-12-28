@@ -2,30 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
+from decimal import Decimal
 from typing import Any
 
-import aiosqlite
-
-from binance_bot.config.settings import (
-    DB_PATH,
-    BotConfig,
-    flatten_watchlist_groups,
-    migrate_watchlist_to_groups,
-    validate_config,
-    validate_watchlist,
-    validate_watchlist_groups,
-    validate_watchlist_tags,
-)
-
-NumericValue = Decimal | float | int | str
+from binance_bot.data.base_repo import NumericValue, _escape_like, _now_ms, _to_dec, _to_float
+from binance_bot.data.chat_repo import ChatRepositoryMixin
+from binance_bot.data.config_watchlist_repo import ConfigWatchlistRepositoryMixin
 
 _MODE_TABLES = ("orders", "fills", "closed_pnl", "funding_fees", "transfers")
 _ALLOWED_RECORD_TABS = ("fills", "closed_pnl", "funding", "transfers")
@@ -39,131 +23,8 @@ _LONG_FILL_SIDES = ("LONG", "OPEN_LONG", "CLOSE_LONG", "PARTIAL_LONG", "BUY")
 _SHORT_FILL_SIDES = ("SHORT", "OPEN_SHORT", "CLOSE_SHORT", "PARTIAL_SHORT", "SELL")
 
 
-def _now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def _to_dec(val: NumericValue | None, default: str = "0") -> Decimal:
-    if isinstance(val, Decimal):
-        return val if val.is_finite() else Decimal(default)
-    if val is None or val == "":
-        return Decimal(default)
-    try:
-        dec = Decimal(str(val))
-    except (InvalidOperation, ValueError, TypeError):
-        return Decimal(default)
-    return dec if dec.is_finite() else Decimal(default)
-
-
-def _to_float(val: NumericValue | None, places: int = 8) -> float:
-    quant = Decimal(10) ** (-places)
-    return float(_to_dec(val).quantize(quant, rounding=ROUND_HALF_UP))
-
-
-def _escape_like(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-class TradingRepository:
+class TradingRepository(ConfigWatchlistRepositoryMixin, ChatRepositoryMixin):
     """异步 SQLite WAL 交易账本，支持可重入原子事务、mode 隔离与 Decimal 精确汇总。"""
-
-    def __init__(self, db_path: Path | str | None = None) -> None:
-        self.db_path = Path(db_path) if db_path is not None else DB_PATH
-        self._conn: aiosqlite.Connection | None = None
-        self._write_lock = asyncio.Lock()
-        self._tx_task: asyncio.Task[Any] | None = None
-        self._tx_depth: int = 0
-
-    async def connect(self) -> None:
-        """建立 SQLite 连接并初始化表结构与索引（幂等，可安全重复调用）。"""
-        if self._conn is not None:
-            return
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
-        conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA synchronous=NORMAL;")
-        await conn.execute("PRAGMA busy_timeout=5000;")
-        await conn.execute("PRAGMA foreign_keys=OFF;")
-        self._conn = conn
-        try:
-            await self._init_schema()
-        except BaseException:
-            self._conn = None
-            await conn.close()
-            raise
-
-    @property
-    def is_connected(self) -> bool:
-        """返回当前 SQLite 连接是否已建立。"""
-        return self._conn is not None
-
-    async def close(self) -> None:
-        """关闭数据库连接并重置事务上下文（幂等）。"""
-        conn = self._conn
-        self._conn = None
-        self._tx_task = None
-        self._tx_depth = 0
-        if conn is not None:
-            await conn.close()
-
-    def _require_conn(self) -> aiosqlite.Connection:
-        if self._conn is None:
-            raise RuntimeError("TradingRepository 尚未连接")
-        return self._conn
-
-    @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[None]:
-        """可重入原子写事务上下文，确保多表落账与钱包状态一致提交或回滚。"""
-        cur = asyncio.current_task()
-        if self._tx_depth > 0 and cur is self._tx_task:
-            self._tx_depth += 1
-            try:
-                yield
-            finally:
-                self._tx_depth -= 1
-            return
-
-        async with self._write_lock:
-            conn = self._require_conn()
-            self._tx_task = cur
-            self._tx_depth = 1
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield
-            except BaseException:
-                try:
-                    await conn.execute("ROLLBACK")
-                except aiosqlite.Error:
-                    pass
-                raise
-            else:
-                await conn.execute("COMMIT")
-            finally:
-                self._tx_depth = 0
-                self._tx_task = None
-
-    @asynccontextmanager
-    async def _write_scope(self) -> AsyncIterator[aiosqlite.Connection]:
-        """参与当前任务的外层 transaction()，否则独立开启 BEGIN IMMEDIATE 短事务。"""
-        cur = asyncio.current_task()
-        if self._tx_depth > 0 and cur is self._tx_task:
-            yield self._require_conn()
-            return
-
-        async with self._write_lock:
-            conn = self._require_conn()
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-            except BaseException:
-                try:
-                    await conn.execute("ROLLBACK")
-                except aiosqlite.Error:
-                    pass
-                raise
-            else:
-                await conn.execute("COMMIT")
 
     async def _init_schema(self) -> None:
         conn = self._require_conn()
@@ -183,8 +44,12 @@ class TradingRepository:
                 side TEXT NOT NULL,
                 order_type TEXT NOT NULL,
                 price REAL NOT NULL DEFAULT 0,
+                signal_price REAL NOT NULL DEFAULT 0,
                 quantity REAL NOT NULL DEFAULT 0,
                 filled_qty REAL NOT NULL DEFAULT 0,
+                sl_price REAL NOT NULL DEFAULT 0,
+                tp_price REAL NOT NULL DEFAULT 0,
+                meta_json TEXT NOT NULL DEFAULT '{}',
                 status TEXT NOT NULL,
                 reduce_only INTEGER NOT NULL DEFAULT 0,
                 strategy TEXT NOT NULL DEFAULT '',
@@ -198,6 +63,7 @@ class TradingRepository:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 order_id INTEGER,
                 client_order_id TEXT NOT NULL DEFAULT '',
+                exchange_trade_id TEXT NOT NULL DEFAULT '',
                 symbol TEXT NOT NULL,
                 side TEXT NOT NULL,
                 price REAL NOT NULL,
@@ -536,7 +402,7 @@ class TradingRepository:
             """
         )
 
-        # 兼容旧库：为 agent_chat_messages 补齐 metadata_json 列
+        # 兼容旧库：补齐新增列
         cur = await conn.execute("PRAGMA table_info(agent_chat_messages)")
         msg_cols = {str(r["name"]) for r in await cur.fetchall()}
         if "metadata_json" not in msg_cols:
@@ -544,11 +410,27 @@ class TradingRepository:
                 "ALTER TABLE agent_chat_messages ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"
             )
 
-        # 兼容旧库：在创建依赖 mode 的复合索引前先补齐缺失列
+        cur = await conn.execute("PRAGMA table_info(orders)")
+        order_cols = {str(r["name"]) for r in await cur.fetchall()}
+        for col_name, col_def in (
+            ("signal_price", "REAL NOT NULL DEFAULT 0"),
+            ("sl_price", "REAL NOT NULL DEFAULT 0"),
+            ("tp_price", "REAL NOT NULL DEFAULT 0"),
+            ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col_name not in order_cols:
+                await conn.execute(f"ALTER TABLE orders ADD COLUMN {col_name} {col_def}")
+
+        cur = await conn.execute("PRAGMA table_info(fills)")
+        fill_cols = {str(r["name"]) for r in await cur.fetchall()}
+        if "exchange_trade_id" not in fill_cols:
+            await conn.execute(
+                "ALTER TABLE fills ADD COLUMN exchange_trade_id TEXT NOT NULL DEFAULT ''"
+            )
+
         for table in _MODE_TABLES:
             cur = await conn.execute(f"PRAGMA table_info({table})")
-            rows = await cur.fetchall()
-            cols = {str(r["name"]) for r in rows}
+            cols = {str(r["name"]) for r in await cur.fetchall()}
             if "mode" not in cols:
                 await conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN mode TEXT NOT NULL DEFAULT 'PAPER'"
@@ -564,6 +446,9 @@ class TradingRepository:
                 ON fills (mode, ts_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts
                 ON fills (symbol, ts_ms DESC);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_fills_mode_sym_trade
+                ON fills (mode, symbol, exchange_trade_id)
+                WHERE exchange_trade_id != '';
             CREATE INDEX IF NOT EXISTS idx_closed_pnl_mode_ts
                 ON closed_pnl (mode, close_ts_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_closed_pnl_symbol_ts
@@ -666,18 +551,25 @@ class TradingRepository:
         reason: str = "",
         mode: str = "PAPER",
         ts_ms: int | None = None,
+        signal_price: NumericValue | None = None,
+        sl_price: NumericValue = 0,
+        tp_price: NumericValue = 0,
+        meta: dict[str, Any] | None = None,
     ) -> int:
         """新增订单记录并返回自增主键 ID。"""
         ts = int(ts_ms) if ts_ms is not None else _now_ms()
+        sig_px = _to_float(signal_price if signal_price is not None else price, 8)
+        meta_str = json.dumps(meta or {}, ensure_ascii=False, default=str)
         async with self._write_scope() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO orders (
                     client_order_id, exchange_order_id, symbol, side, order_type,
-                    price, quantity, filled_qty, status, reduce_only,
-                    strategy, reason, mode, created_at_ms, updated_at_ms
+                    price, signal_price, quantity, filled_qty, sl_price, tp_price,
+                    meta_json, status, reduce_only, strategy, reason, mode,
+                    created_at_ms, updated_at_ms
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(client_order_id),
@@ -686,8 +578,12 @@ class TradingRepository:
                     str(side).upper(),
                     str(order_type).upper(),
                     _to_float(price, 8),
+                    sig_px,
                     _to_float(quantity, 8),
                     _to_float(filled_qty, 8),
+                    _to_float(sl_price, 8),
+                    _to_float(tp_price, 8),
+                    meta_str,
                     str(status).upper(),
                     1 if reduce_only else 0,
                     str(strategy or ""),
@@ -716,18 +612,25 @@ class TradingRepository:
         reason: str = "",
         mode: str = "PAPER",
         ts_ms: int | None = None,
+        signal_price: NumericValue | None = None,
+        sl_price: NumericValue = 0,
+        tp_price: NumericValue = 0,
+        meta: dict[str, Any] | None = None,
     ) -> int:
-        """按 client_order_id 幂等写入或更新订单，保留非空元数据。"""
+        """按 client_order_id 幂等写入或更新订单，保留非空元数据与预设保护参数。"""
         ts = int(ts_ms) if ts_ms is not None else _now_ms()
+        sig_px = _to_float(signal_price if signal_price is not None else 0, 8)
+        meta_str = json.dumps(meta or {}, ensure_ascii=False, default=str) if meta else "{}"
         async with self._write_scope() as conn:
             await conn.execute(
                 """
                 INSERT INTO orders (
                     client_order_id, exchange_order_id, symbol, side, order_type,
-                    price, quantity, filled_qty, status, reduce_only,
-                    strategy, reason, mode, created_at_ms, updated_at_ms
+                    price, signal_price, quantity, filled_qty, sl_price, tp_price,
+                    meta_json, status, reduce_only, strategy, reason, mode,
+                    created_at_ms, updated_at_ms
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(client_order_id) DO UPDATE SET
                     exchange_order_id = CASE
                         WHEN excluded.exchange_order_id != '' THEN excluded.exchange_order_id
@@ -737,8 +640,24 @@ class TradingRepository:
                     side = excluded.side,
                     order_type = excluded.order_type,
                     price = excluded.price,
+                    signal_price = CASE
+                        WHEN orders.signal_price > 0 THEN orders.signal_price
+                        ELSE excluded.signal_price
+                    END,
                     quantity = excluded.quantity,
-                    filled_qty = excluded.filled_qty,
+                    filled_qty = MAX(orders.filled_qty, excluded.filled_qty),
+                    sl_price = CASE
+                        WHEN excluded.sl_price > 0 THEN excluded.sl_price
+                        ELSE orders.sl_price
+                    END,
+                    tp_price = CASE
+                        WHEN excluded.tp_price > 0 THEN excluded.tp_price
+                        ELSE orders.tp_price
+                    END,
+                    meta_json = CASE
+                        WHEN excluded.meta_json != '{}' THEN excluded.meta_json
+                        ELSE orders.meta_json
+                    END,
                     status = excluded.status,
                     reduce_only = excluded.reduce_only,
                     strategy = CASE
@@ -759,8 +678,12 @@ class TradingRepository:
                     str(side).upper(),
                     str(order_type).upper(),
                     _to_float(price, 8),
+                    sig_px,
                     _to_float(quantity, 8),
                     _to_float(filled_qty, 8),
+                    _to_float(sl_price, 8),
+                    _to_float(tp_price, 8),
+                    meta_str,
                     str(status).upper(),
                     1 if reduce_only else 0,
                     str(strategy or ""),
@@ -798,7 +721,7 @@ class TradingRepository:
             sets.append("price = ?")
             params.append(_to_float(price, 8))
         if filled_qty is not None:
-            sets.append("filled_qty = ?")
+            sets.append("filled_qty = MAX(filled_qty, ?)")
             params.append(_to_float(filled_qty, 8))
         if reason is not None:
             sets.append("reason = ?")
@@ -817,8 +740,9 @@ class TradingRepository:
             """
             SELECT
                 id, client_order_id, exchange_order_id, symbol, side, order_type,
-                price, quantity, filled_qty, status, reduce_only,
-                strategy, reason, mode, created_at_ms, updated_at_ms
+                price, signal_price, quantity, filled_qty, sl_price, tp_price,
+                meta_json, status, reduce_only, strategy, reason, mode,
+                created_at_ms, updated_at_ms
             FROM orders
             WHERE client_order_id = ?
             """,
@@ -829,6 +753,11 @@ class TradingRepository:
             return None
         data = dict(row)
         data["reduce_only"] = bool(data.get("reduce_only"))
+        try:
+            parsed_meta = json.loads(str(data.get("meta_json") or "{}"))
+            data["meta"] = parsed_meta if isinstance(parsed_meta, dict) else {}
+        except (TypeError, ValueError):
+            data["meta"] = {}
         return data
 
     async def add_fill(
@@ -847,21 +776,26 @@ class TradingRepository:
         strategy: str = "",
         mode: str = "PAPER",
         ts_ms: int | None = None,
+        exchange_trade_id: str = "",
     ) -> int:
-        """记录一条成交明细。"""
+        """记录一条成交明细；若传入 exchange_trade_id 则落库级幂等去重。"""
         ts = int(ts_ms) if ts_ms is not None else _now_ms()
+        ex_tid = str(exchange_trade_id or "").strip()
+        verb = "INSERT OR IGNORE" if ex_tid else "INSERT"
         async with self._write_scope() as conn:
             cur = await conn.execute(
-                """
-                INSERT INTO fills (
-                    order_id, client_order_id, symbol, side, price, quantity,
-                    quote_amount, role, fee, fee_asset, strategy, mode, ts_ms
+                f"""
+                {verb} INTO fills (
+                    order_id, client_order_id, exchange_trade_id, symbol, side,
+                    price, quantity, quote_amount, role, fee, fee_asset,
+                    strategy, mode, ts_ms
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     order_id,
                     str(client_order_id or ""),
+                    ex_tid,
                     str(symbol).upper(),
                     str(side).upper(),
                     _to_float(price, 8),
@@ -875,7 +809,32 @@ class TradingRepository:
                     ts,
                 ),
             )
+            if ex_tid and int(cur.rowcount or 0) == 0:
+                return 0
             return int(cur.lastrowid or 0)
+
+    async def update_fill_commission(
+        self,
+        client_order_id: str,
+        mode: str,
+        fee: NumericValue,
+        fee_asset: str = "USDT",
+    ) -> None:
+        """用币安私有流真实手续费回填同步估算的成交记录（仅限单笔同步成交）。"""
+        cid = str(client_order_id or "").strip()
+        if not cid:
+            return
+        async with self._write_scope() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM fills WHERE mode = ? AND client_order_id = ?",
+                (str(mode or "PAPER").upper(), cid),
+            )
+            rows = await cur.fetchall()
+            if len(rows) == 1:
+                await conn.execute(
+                    "UPDATE fills SET fee = ?, fee_asset = ? WHERE id = ?",
+                    (_to_float(fee, 8), str(fee_asset or "USDT").upper(), int(rows[0]["id"])),
+                )
 
     async def add_closed_pnl(
         self,
@@ -1035,6 +994,30 @@ class TradingRepository:
             )
             return int(cur.lastrowid or 0)
 
+    async def get_latest_equity_snapshot(self, mode: str) -> dict[str, float] | None:
+        """读取指定模式最近一条账户净值快照。"""
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT wallet_balance, available_balance, total_equity, drawdown_pct, ts_ms
+            FROM equity_snapshots
+            WHERE mode = ?
+            ORDER BY ts_ms DESC, id DESC
+            LIMIT 1
+            """,
+            (str(mode or "PAPER").upper(),),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "walletBalance": _to_float(row["wallet_balance"], 4),
+            "availableBalance": _to_float(row["available_balance"], 4),
+            "totalEquity": _to_float(row["total_equity"], 4),
+            "drawdownPct": _to_float(row["drawdown_pct"], 4),
+            "ts": float(row["ts_ms"] or 0),
+        }
+
     async def add_log(
         self,
         *,
@@ -1164,7 +1147,7 @@ class TradingRepository:
         available_balance: NumericValue = 0.0,
         mode: str | None = None,
     ) -> dict[str, float]:
-        """汇总指定模式下的盈亏、手续费与资金费率（内部使用 Decimal 累加避免尾差）。"""
+        """汇总指定模式下的盈亏、手续费与资金费率（30 天索引裁剪 + SQL 聚合）。"""
         conn = self._require_conn()
         now_ms = _now_ms()
         now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC)
@@ -1177,21 +1160,24 @@ class TradingRepository:
         mode_filter = str(mode).strip().upper() if mode else ""
         if mode_filter:
             pnl_cur = await conn.execute(
-                "SELECT close_ts_ms, net_pnl FROM closed_pnl WHERE mode = ?",
-                (mode_filter,),
+                "SELECT close_ts_ms, net_pnl FROM closed_pnl WHERE mode = ? AND close_ts_ms >= ?",
+                (mode_filter, start_30d_ms),
             )
             fee_cur = await conn.execute(
-                "SELECT fee FROM fills WHERE mode = ?",
+                "SELECT COALESCE(SUM(fee), 0) AS total FROM fills WHERE mode = ?",
                 (mode_filter,),
             )
             fund_cur = await conn.execute(
-                "SELECT amount FROM funding_fees WHERE mode = ?",
+                "SELECT COALESCE(SUM(amount), 0) AS total FROM funding_fees WHERE mode = ?",
                 (mode_filter,),
             )
         else:
-            pnl_cur = await conn.execute("SELECT close_ts_ms, net_pnl FROM closed_pnl")
-            fee_cur = await conn.execute("SELECT fee FROM fills")
-            fund_cur = await conn.execute("SELECT amount FROM funding_fees")
+            pnl_cur = await conn.execute(
+                "SELECT close_ts_ms, net_pnl FROM closed_pnl WHERE close_ts_ms >= ?",
+                (start_30d_ms,),
+            )
+            fee_cur = await conn.execute("SELECT COALESCE(SUM(fee), 0) AS total FROM fills")
+            fund_cur = await conn.execute("SELECT COALESCE(SUM(amount), 0) AS total FROM funding_fees")
 
         today_pnl = Decimal(0)
         pnl_7d = Decimal(0)
@@ -1206,13 +1192,10 @@ class TradingRepository:
             if close_ts >= start_30d_ms:
                 pnl_30d += net_val
 
-        total_fees = Decimal(0)
-        for row in await fee_cur.fetchall():
-            total_fees += _to_dec(row["fee"])
-
-        total_funding = Decimal(0)
-        for row in await fund_cur.fetchall():
-            total_funding += _to_dec(row["amount"])
+        fee_row = await fee_cur.fetchone()
+        fund_row = await fund_cur.fetchone()
+        total_fees = _to_dec(fee_row["total"] if fee_row is not None else 0)
+        total_funding = _to_dec(fund_row["total"] if fund_row is not None else 0)
 
         return {
             "totalEquity": _to_float(total_equity, 4),
@@ -1242,6 +1225,7 @@ class TradingRepository:
         if tab not in _ALLOWED_RECORD_TABS:
             raise ValueError(f"不支持的账本页签: {tab}")
 
+        search_cols: tuple[str, ...]
         if tab == "fills":
             table = "fills"
             cols = (
@@ -1403,746 +1387,3 @@ class TradingRepository:
             eq_deleted += max(0, int(eq_ds_cur.rowcount or 0))
 
         return {"logs_deleted": logs_deleted, "equity_deleted": eq_deleted}
-
-    async def _read_watchlist_state(
-        self, conn: aiosqlite.Connection
-    ) -> dict[str, list[dict[str, Any]]] | None:
-        groups_cur = await conn.execute(
-            """
-            SELECT id, name, is_default, sort_order
-            FROM watchlist_groups
-            ORDER BY sort_order ASC, id ASC
-            """
-        )
-        group_rows = await groups_cur.fetchall()
-        # 内置默认「合约」分组始终存在，表空即可精确判定为尚未初始化/迁移
-        if not group_rows:
-            return None
-
-        gi_cur = await conn.execute(
-            """
-            SELECT group_id, symbol, market, sort_order
-            FROM watchlist_group_items
-            ORDER BY group_id ASC, sort_order ASC
-            """
-        )
-        group_items_map: dict[str, list[dict[str, str]]] = {}
-        for row in await gi_cur.fetchall():
-            gid = str(row["group_id"])
-            group_items_map.setdefault(gid, []).append(
-                {
-                    "symbol": str(row["symbol"]),
-                    "market": str(row["market"]),
-                }
-            )
-
-        groups = [
-            {
-                "id": str(row["id"]),
-                "name": str(row["name"]),
-                "isDefault": bool(row["is_default"]),
-                "items": group_items_map.get(str(row["id"]), []),
-            }
-            for row in group_rows
-        ]
-
-        tags_cur = await conn.execute(
-            """
-            SELECT id, name, color, sort_order
-            FROM watchlist_tags
-            ORDER BY sort_order ASC, id ASC
-            """
-        )
-        tags = [
-            {
-                "id": str(row["id"]),
-                "name": str(row["name"]),
-                "color": str(row["color"]),
-                "order": int(row["sort_order"]),
-            }
-            for row in await tags_cur.fetchall()
-        ]
-
-        items_cur = await conn.execute(
-            """
-            SELECT symbol, market, label, tag_ids_json, added_at_ts, sort_order
-            FROM watchlist_items
-            ORDER BY sort_order ASC, symbol ASC
-            """
-        )
-        raw_items: list[dict[str, Any]] = []
-        for row in await items_cur.fetchall():
-            try:
-                parsed_tags = json.loads(str(row["tag_ids_json"]))
-            except (TypeError, ValueError):
-                parsed_tags = []
-            tag_ids = [str(t) for t in parsed_tags if str(t).strip()] if isinstance(parsed_tags, list) else []
-            raw_items.append(
-                {
-                    "symbol": str(row["symbol"]),
-                    "market": str(row["market"]),
-                    "label": str(row["label"]),
-                    "tagIds": tag_ids,
-                    "addedAtTs": int(row["added_at_ts"]),
-                }
-            )
-
-        items = flatten_watchlist_groups(groups, existing_items=raw_items)
-        return {"items": items, "tags": tags, "groups": groups}
-
-    async def _write_watchlist_rows(
-        self,
-        conn: aiosqlite.Connection,
-        *,
-        items: list[dict[str, Any]],
-        tags: list[dict[str, Any]],
-        groups: list[dict[str, Any]],
-    ) -> None:
-        now = _now_ms()
-        await conn.execute("DELETE FROM watchlist_group_items")
-        await conn.execute("DELETE FROM watchlist_groups")
-        await conn.execute("DELETE FROM watchlist_items")
-        await conn.execute("DELETE FROM watchlist_tags")
-
-        if groups:
-            await conn.executemany(
-                """
-                INSERT INTO watchlist_groups (id, name, is_default, sort_order, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        str(group["id"]),
-                        str(group["name"]),
-                        1 if group.get("isDefault") else 0,
-                        idx,
-                        now,
-                    )
-                    for idx, group in enumerate(groups)
-                ],
-            )
-            group_item_rows = [
-                (
-                    str(group["id"]),
-                    str(ref["symbol"]),
-                    str(ref["market"]),
-                    item_idx,
-                )
-                for group in groups
-                for item_idx, ref in enumerate(group.get("items") or [])
-            ]
-            if group_item_rows:
-                await conn.executemany(
-                    """
-                    INSERT INTO watchlist_group_items (group_id, symbol, market, sort_order)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    group_item_rows,
-                )
-
-        if items:
-            await conn.executemany(
-                """
-                INSERT INTO watchlist_items (
-                    symbol, market, label, tag_ids_json, added_at_ts, sort_order, updated_at_ms
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        str(item["symbol"]),
-                        str(item["market"]),
-                        str(item.get("label") or ""),
-                        json.dumps(item.get("tagIds") or [], ensure_ascii=False),
-                        int(item.get("addedAtTs") or 0),
-                        idx,
-                        now,
-                    )
-                    for idx, item in enumerate(items)
-                ],
-            )
-
-        if tags:
-            await conn.executemany(
-                """
-                INSERT INTO watchlist_tags (id, name, color, sort_order, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        str(tag["id"]),
-                        str(tag["name"]),
-                        str(tag.get("color") or "blue"),
-                        idx,
-                        now,
-                    )
-                    for idx, tag in enumerate(tags)
-                ],
-            )
-
-    async def get_watchlist_state(self) -> dict[str, list[dict[str, Any]]] | None:
-        """从数据库读取自选分组、分组内币种与元数据；未初始化时返回 None。"""
-        return await self._read_watchlist_state(self._require_conn())
-
-    async def save_watchlist_state(
-        self,
-        *,
-        items: list[dict[str, Any]],
-        tags: list[dict[str, Any]],
-        groups: list[dict[str, Any]],
-    ) -> dict[str, list[dict[str, Any]]]:
-        """校验并在单个原子事务中全量替换自选分组、分组下币种、元数据与标签。"""
-        norm_tags = validate_watchlist_tags(tags)
-        norm_groups = validate_watchlist_groups(groups)
-        norm_items = flatten_watchlist_groups(norm_groups, existing_items=items)
-        async with self._write_scope() as conn:
-            await self._write_watchlist_rows(
-                conn,
-                items=norm_items,
-                tags=norm_tags,
-                groups=norm_groups,
-            )
-        return {"items": norm_items, "tags": norm_tags, "groups": norm_groups}
-
-    async def ensure_watchlist_seeded(
-        self,
-        *,
-        fallback_items: list[dict[str, Any]] | None = None,
-        fallback_tags: list[dict[str, Any]] | None = None,
-        fallback_groups: list[dict[str, Any]] | None = None,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """若自选表为空，则在写锁内将配置数据迁移落库（双检避免多进程重复初始化）。"""
-        existing = await self.get_watchlist_state()
-        if existing is not None:
-            return existing
-
-        async with self._write_scope() as conn:
-            existing = await self._read_watchlist_state(conn)
-            if existing is not None:
-                return existing
-
-            norm_tags = validate_watchlist_tags(fallback_tags or [])
-            if fallback_groups is not None:
-                norm_groups = validate_watchlist_groups(fallback_groups)
-                norm_items = flatten_watchlist_groups(
-                    norm_groups, existing_items=fallback_items or []
-                )
-            else:
-                valid_tag_ids = {t["id"] for t in norm_tags}
-                norm_items = validate_watchlist(fallback_items, valid_tag_ids=valid_tag_ids)
-                norm_groups = migrate_watchlist_to_groups(norm_items, norm_tags)
-
-            await self._write_watchlist_rows(
-                conn,
-                items=norm_items,
-                tags=norm_tags,
-                groups=norm_groups,
-            )
-            return {"items": norm_items, "tags": norm_tags, "groups": norm_groups}
-
-    @staticmethod
-    def _strip_watchlist_fields(raw: dict[str, Any]) -> dict[str, Any]:
-        return {
-            k: v
-            for k, v in raw.items()
-            if k not in ("watchlist", "watchlist_tags", "watchlist_groups")
-        }
-
-    async def get_bot_config(self) -> dict[str, Any] | None:
-        """从 bot_settings 表读取运行配置字典（不含自选表字段）。"""
-        conn = self._require_conn()
-        cur = await conn.execute("SELECT config_json FROM bot_settings WHERE id = 1")
-        row = await cur.fetchone()
-        if row is None:
-            return None
-        try:
-            parsed = json.loads(str(row["config_json"]))
-        except (TypeError, ValueError):
-            return None
-        return parsed if isinstance(parsed, dict) else None
-
-    async def save_bot_config(self, cfg: BotConfig, *, source: str = "system") -> BotConfig:
-        """原子写入 bot_settings（剥离自选冗余字段）并记录键级变更审计日志。"""
-        stripped = self._strip_watchlist_fields(cfg.model_dump(mode="json"))
-        now = _now_ms()
-        async with self._write_scope() as conn:
-            cur = await conn.execute("SELECT config_json FROM bot_settings WHERE id = 1")
-            prev_row = await cur.fetchone()
-            prev_map: dict[str, Any] = {}
-            if prev_row is not None:
-                try:
-                    loaded = json.loads(str(prev_row["config_json"]))
-                    if isinstance(loaded, dict):
-                        prev_map = loaded
-                except (TypeError, ValueError):
-                    prev_map = {}
-
-            diff: dict[str, dict[str, Any]] = {}
-            all_keys = set(prev_map.keys()) | set(stripped.keys())
-            for k in sorted(all_keys):
-                if prev_map.get(k) != stripped.get(k):
-                    diff[k] = {"old": prev_map.get(k), "new": stripped.get(k)}
-
-            await conn.execute(
-                """
-                INSERT INTO bot_settings (id, config_json, updated_at_ms)
-                VALUES (1, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    config_json = excluded.config_json,
-                    updated_at_ms = excluded.updated_at_ms
-                """,
-                (json.dumps(stripped, ensure_ascii=False), now),
-            )
-            if diff:
-                await conn.execute(
-                    """
-                    INSERT INTO settings_audit_log (source, diff_json, created_at_ms)
-                    VALUES (?, ?, ?)
-                    """,
-                    (str(source or "system"), json.dumps(diff, ensure_ascii=False), now),
-                )
-        return cfg
-
-    async def ensure_bot_config_seeded(self, fallback_cfg: BotConfig) -> BotConfig:
-        """若 bot_settings 为空则用 fallback_cfg（如遗留 config.json）单次播种，并合并库内实时自选。"""
-        stored = await self.get_bot_config()
-        if stored is None:
-            async with self._write_scope() as conn:
-                cur = await conn.execute("SELECT config_json FROM bot_settings WHERE id = 1")
-                row = await cur.fetchone()
-                if row is None:
-                    stripped = self._strip_watchlist_fields(fallback_cfg.model_dump(mode="json"))
-                    now = _now_ms()
-                    await conn.execute(
-                        "INSERT INTO bot_settings (id, config_json, updated_at_ms) VALUES (1, ?, ?)",
-                        (json.dumps(stripped, ensure_ascii=False), now),
-                    )
-                    stored = stripped
-                else:
-                    try:
-                        parsed = json.loads(str(row["config_json"]))
-                        stored = parsed if isinstance(parsed, dict) else {}
-                    except (TypeError, ValueError):
-                        stored = {}
-
-        merged = dict(stored)
-        wl = await self.get_watchlist_state()
-        if wl is not None:
-            merged["watchlist"] = wl["items"]
-            merged["watchlist_tags"] = wl["tags"]
-            merged["watchlist_groups"] = wl["groups"]
-        else:
-            merged["watchlist"] = fallback_cfg.watchlist
-            merged["watchlist_tags"] = fallback_cfg.watchlist_tags
-            merged["watchlist_groups"] = fallback_cfg.watchlist_groups
-        return validate_config(merged)
-
-    async def list_settings_audit(self, limit: int = 50) -> list[dict[str, Any]]:
-        """按时间倒序读取配置变更审计日志。"""
-        conn = self._require_conn()
-        eff = max(1, min(int(limit), 200))
-        cur = await conn.execute(
-            "SELECT id, source, diff_json, created_at_ms FROM settings_audit_log ORDER BY created_at_ms DESC, id DESC LIMIT ?",
-            (eff,),
-        )
-        items: list[dict[str, Any]] = []
-        for row in await cur.fetchall():
-            try:
-                diff = json.loads(str(row["diff_json"]))
-            except (TypeError, ValueError):
-                diff = {}
-            items.append(
-                {
-                    "id": int(row["id"]),
-                    "source": str(row["source"]),
-                    "diff": diff,
-                    "createdAtTs": int(row["created_at_ms"]),
-                }
-            )
-        return items
-
-    _POSITION_CORE_KEYS = (
-        "symbol",
-        "side",
-        "strategy",
-        "entry_price",
-        "qty",
-        "margin",
-        "leverage",
-        "stop_loss",
-        "init_stop_loss",
-        "take_profit",
-        "stop_order_id",
-        "take_profit_order_id",
-        "peak_price",
-        "trough_price",
-        "entry_fee_share",
-        "opened_at_ms",
-        "partial_closed",
-        "trailing_activated",
-    )
-
-    async def get_positions(self, mode: str) -> dict[str, dict[str, Any]]:
-        """读取指定模式下全部结构化持仓元数据并无损还原 extra_json 字段。"""
-        conn = self._require_conn()
-        eff_mode = str(mode or "PAPER").upper()
-        cur = await conn.execute(
-            """
-            SELECT symbol, side, strategy, entry_price, qty, margin, leverage,
-                   stop_loss, init_stop_loss, take_profit, stop_order_id,
-                   take_profit_order_id, peak_price, trough_price, entry_fee_share,
-                   opened_at_ms, partial_closed, trailing_activated, extra_json
-            FROM positions
-            WHERE mode = ?
-            """,
-            (eff_mode,),
-        )
-        result: dict[str, dict[str, Any]] = {}
-        for row in await cur.fetchall():
-            sym = str(row["symbol"]).upper()
-            try:
-                extra = json.loads(str(row["extra_json"]))
-                if not isinstance(extra, dict):
-                    extra = {}
-            except (TypeError, ValueError):
-                extra = {}
-            entry: dict[str, Any] = {
-                **extra,
-                "symbol": sym,
-                "side": str(row["side"]).upper(),
-                "strategy": str(row["strategy"] or ""),
-                "entry_price": str(row["entry_price"]),
-                "qty": str(row["qty"]),
-                "margin": str(row["margin"]),
-                "leverage": int(row["leverage"] or 3),
-                "stop_loss": str(row["stop_loss"]),
-                "init_stop_loss": str(row["init_stop_loss"]),
-                "take_profit": str(row["take_profit"]),
-                "stop_order_id": str(row["stop_order_id"] or ""),
-                "take_profit_order_id": str(row["take_profit_order_id"] or ""),
-                "peak_price": str(row["peak_price"]),
-                "trough_price": str(row["trough_price"]),
-                "entry_fee_share": str(row["entry_fee_share"]),
-                "opened_at_ms": int(row["opened_at_ms"] or 0),
-                "partial_closed": bool(row["partial_closed"]),
-                "trailing_activated": bool(row["trailing_activated"]),
-            }
-            result[sym] = entry
-        return result
-
-    @classmethod
-    def _position_row_params(cls, mode: str, symbol: str, pos: dict[str, Any], now_ms: int) -> tuple[Any, ...]:
-        sym = str(symbol or pos.get("symbol") or "").upper()
-        extra = {
-            k: (str(v) if isinstance(v, Decimal) else v)
-            for k, v in pos.items()
-            if k not in cls._POSITION_CORE_KEYS
-        }
-        return (
-            str(mode or "PAPER").upper(),
-            sym,
-            str(pos.get("side") or "LONG").upper(),
-            str(pos.get("strategy") or ""),
-            str(pos.get("entry_price") if pos.get("entry_price") is not None else "0"),
-            str(pos.get("qty") if pos.get("qty") is not None else "0"),
-            str(pos.get("margin") if pos.get("margin") is not None else "0"),
-            int(pos.get("leverage") or 3),
-            str(pos.get("stop_loss") if pos.get("stop_loss") is not None else "0"),
-            str(pos.get("init_stop_loss") if pos.get("init_stop_loss") is not None else "0"),
-            str(pos.get("take_profit") if pos.get("take_profit") is not None else "0"),
-            str(pos.get("stop_order_id") or ""),
-            str(pos.get("take_profit_order_id") or ""),
-            str(pos.get("peak_price") if pos.get("peak_price") is not None else "0"),
-            str(pos.get("trough_price") if pos.get("trough_price") is not None else "0"),
-            str(pos.get("entry_fee_share") if pos.get("entry_fee_share") is not None else "0"),
-            int(pos.get("opened_at_ms") or 0),
-            1 if pos.get("partial_closed") else 0,
-            1 if pos.get("trailing_activated") else 0,
-            json.dumps(extra, ensure_ascii=False, default=str),
-            now_ms,
-        )
-
-    _POSITION_UPSERT_SQL = """
-        INSERT INTO positions (
-            mode, symbol, side, strategy, entry_price, qty, margin, leverage,
-            stop_loss, init_stop_loss, take_profit, stop_order_id,
-            take_profit_order_id, peak_price, trough_price, entry_fee_share,
-            opened_at_ms, partial_closed, trailing_activated, extra_json, updated_at_ms
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(mode, symbol) DO UPDATE SET
-            side = excluded.side,
-            strategy = excluded.strategy,
-            entry_price = excluded.entry_price,
-            qty = excluded.qty,
-            margin = excluded.margin,
-            leverage = excluded.leverage,
-            stop_loss = excluded.stop_loss,
-            init_stop_loss = excluded.init_stop_loss,
-            take_profit = excluded.take_profit,
-            stop_order_id = excluded.stop_order_id,
-            take_profit_order_id = excluded.take_profit_order_id,
-            peak_price = excluded.peak_price,
-            trough_price = excluded.trough_price,
-            entry_fee_share = excluded.entry_fee_share,
-            opened_at_ms = excluded.opened_at_ms,
-            partial_closed = excluded.partial_closed,
-            trailing_activated = excluded.trailing_activated,
-            extra_json = excluded.extra_json,
-            updated_at_ms = excluded.updated_at_ms
-    """
-
-    async def upsert_position(self, mode: str, symbol: str, pos: dict[str, Any]) -> None:
-        """按 (mode, symbol) 增量更新单条持仓元数据。"""
-        now = _now_ms()
-        async with self._write_scope() as conn:
-            await conn.execute(self._POSITION_UPSERT_SQL, self._position_row_params(mode, symbol, pos, now))
-
-    async def delete_position(self, mode: str, symbol: str) -> None:
-        async with self._write_scope() as conn:
-            await conn.execute(
-                "DELETE FROM positions WHERE mode = ? AND symbol = ?",
-                (str(mode or "PAPER").upper(), str(symbol).upper()),
-            )
-
-    async def clear_positions(self, mode: str) -> None:
-        async with self._write_scope() as conn:
-            await conn.execute("DELETE FROM positions WHERE mode = ?", (str(mode or "PAPER").upper(),))
-
-    async def replace_positions(self, mode: str, positions_map: dict[str, dict[str, Any]]) -> None:
-        """在原子作用域内同步指定模式的全部持仓行（清理已平仓标的并 upsert 活跃持仓）。"""
-        eff_mode = str(mode or "PAPER").upper()
-        now = _now_ms()
-        keep_syms = [str(k).upper() for k in positions_map.keys()]
-        async with self._write_scope() as conn:
-            if not keep_syms:
-                await conn.execute("DELETE FROM positions WHERE mode = ?", (eff_mode,))
-            else:
-                placeholders = ", ".join("?" for _ in keep_syms)
-                await conn.execute(
-                    f"DELETE FROM positions WHERE mode = ? AND symbol NOT IN ({placeholders})",
-                    [eff_mode, *keep_syms],
-                )
-                rows = [
-                    self._position_row_params(eff_mode, sym, pos, now)
-                    for sym, pos in positions_map.items()
-                    if isinstance(pos, dict)
-                ]
-                if rows:
-                    await conn.executemany(self._POSITION_UPSERT_SQL, rows)
-
-    async def create_chat_thread(
-        self,
-        *,
-        thread_id: str,
-        title: str,
-        context: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        now = _now_ms()
-        ctx = context or {}
-        async with self._write_scope() as conn:
-            await conn.execute(
-                """
-                INSERT INTO agent_chat_threads (thread_id, title, context_json, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (thread_id, title[:60], json.dumps(ctx, ensure_ascii=False), now, now),
-            )
-        return {
-            "threadId": thread_id,
-            "title": title[:60],
-            "context": ctx,
-            "createdAtTs": now,
-            "updatedAtTs": now,
-        }
-
-    async def list_chat_threads(self, limit: int = 30) -> list[dict[str, Any]]:
-        conn = self._require_conn()
-        eff = max(1, min(int(limit), 100))
-        cur = await conn.execute(
-            """
-            SELECT thread_id, title, context_json, created_at_ms, updated_at_ms
-            FROM agent_chat_threads
-            ORDER BY updated_at_ms DESC
-            LIMIT ?
-            """,
-            (eff,),
-        )
-        items: list[dict[str, Any]] = []
-        for r in await cur.fetchall():
-            try:
-                ctx = json.loads(str(r["context_json"]))
-            except (TypeError, ValueError):
-                ctx = {}
-            items.append(
-                {
-                    "threadId": str(r["thread_id"]),
-                    "title": str(r["title"]),
-                    "context": ctx if isinstance(ctx, dict) else {},
-                    "createdAtTs": int(r["created_at_ms"]),
-                    "updatedAtTs": int(r["updated_at_ms"]),
-                }
-            )
-        return items
-
-    async def get_chat_thread(self, thread_id: str) -> dict[str, Any] | None:
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT thread_id, title, context_json, created_at_ms, updated_at_ms
-            FROM agent_chat_threads
-            WHERE thread_id = ?
-            """,
-            (thread_id,),
-        )
-        r = await cur.fetchone()
-        if r is None:
-            return None
-        try:
-            ctx = json.loads(str(r["context_json"]))
-        except (TypeError, ValueError):
-            ctx = {}
-        return {
-            "threadId": str(r["thread_id"]),
-            "title": str(r["title"]),
-            "context": ctx if isinstance(ctx, dict) else {},
-            "createdAtTs": int(r["created_at_ms"]),
-            "updatedAtTs": int(r["updated_at_ms"]),
-        }
-
-    async def touch_chat_thread(
-        self,
-        thread_id: str,
-        *,
-        title: str | None = None,
-        context: dict[str, Any] | None = None,
-    ) -> None:
-        now = _now_ms()
-        sets = ["updated_at_ms = ?"]
-        params: list[Any] = [now]
-        if title is not None:
-            sets.append("title = ?")
-            params.append(title[:60])
-        if context is not None:
-            sets.append("context_json = ?")
-            params.append(json.dumps(context, ensure_ascii=False))
-        params.append(thread_id)
-        async with self._write_scope() as conn:
-            await conn.execute(
-                f"UPDATE agent_chat_threads SET {', '.join(sets)} WHERE thread_id = ?",
-                params,
-            )
-
-    async def delete_chat_thread(self, thread_id: str) -> bool:
-        async with self._write_scope() as conn:
-            await conn.execute("DELETE FROM agent_chat_messages WHERE thread_id = ?", (thread_id,))
-            cur = await conn.execute("DELETE FROM agent_chat_threads WHERE thread_id = ?", (thread_id,))
-            return int(cur.rowcount or 0) > 0
-
-    async def add_chat_message(
-        self,
-        *,
-        thread_id: str,
-        role: str,
-        content: str,
-        tool_calls: list[dict[str, Any]] | None = None,
-        metadata: dict[str, Any] | None = None,
-        model: str = "",
-    ) -> dict[str, Any]:
-        now = _now_ms()
-        tc = tool_calls or []
-        meta = dict(metadata or {})
-        async with self._write_scope() as conn:
-            cur = await conn.execute(
-                """
-                INSERT INTO agent_chat_messages (thread_id, role, content, tool_calls_json, metadata_json, model, created_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    thread_id,
-                    role,
-                    content,
-                    json.dumps(tc, ensure_ascii=False),
-                    json.dumps(meta, ensure_ascii=False),
-                    model,
-                    now,
-                ),
-            )
-            msg_id = int(cur.lastrowid or 0)
-        return {
-            "id": msg_id,
-            "threadId": thread_id,
-            "role": role,
-            "content": content,
-            "toolCalls": tc,
-            "metadata": meta,
-            "model": model,
-            "createdAtTs": now,
-        }
-
-    async def list_chat_messages(self, thread_id: str, limit: int = 80) -> list[dict[str, Any]]:
-        conn = self._require_conn()
-        eff = max(1, min(int(limit), 200))
-        cur = await conn.execute(
-            """
-            SELECT id, thread_id, role, content, tool_calls_json, metadata_json, model, created_at_ms
-            FROM agent_chat_messages
-            WHERE thread_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (thread_id, eff),
-        )
-        rows = list(reversed(await cur.fetchall()))
-        items: list[dict[str, Any]] = []
-        for r in rows:
-            try:
-                tc = json.loads(str(r["tool_calls_json"]))
-            except (TypeError, ValueError):
-                tc = []
-            try:
-                meta = json.loads(str(r["metadata_json"]))
-            except (TypeError, ValueError):
-                meta = {}
-            items.append(
-                {
-                    "id": int(r["id"]),
-                    "threadId": str(r["thread_id"]),
-                    "role": str(r["role"]),
-                    "content": str(r["content"]),
-                    "toolCalls": tc if isinstance(tc, list) else [],
-                    "metadata": meta if isinstance(meta, dict) else {},
-                    "model": str(r["model"]),
-                    "createdAtTs": int(r["created_at_ms"]),
-                }
-            )
-        return items
-
-    async def link_session_to_chat_thread(
-        self,
-        thread_id: str,
-        session_id: str,
-        *,
-        append_card: bool = True,
-        card_type: str = "session_launched",
-        summary: str = "",
-    ) -> dict[str, Any]:
-        thread = await self.get_chat_thread(thread_id)
-        if thread is None:
-            raise ValueError(f"未找到对话线程: {thread_id}")
-        ctx = dict(thread.get("context") or {})
-        linked = [str(x) for x in (ctx.get("linkedSessionIds") or []) if str(x).strip() and str(x) != session_id]
-        linked.insert(0, session_id)
-        ctx["activeSessionId"] = session_id
-        ctx["linkedSessionIds"] = linked[:30]
-        await self.touch_chat_thread(thread_id, context=ctx)
-        card_msg: dict[str, Any] | None = None
-        if append_card:
-            card_msg = await self.add_chat_message(
-                thread_id=thread_id,
-                role="system_card",
-                content=summary or f"已关联优化会话 {session_id}",
-                metadata={"cardType": card_type, "sessionId": session_id},
-            )
-        updated = await self.get_chat_thread(thread_id)
-        return {"thread": updated, "cardMessage": card_msg}

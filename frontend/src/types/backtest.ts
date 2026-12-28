@@ -209,3 +209,10 @@ export interface BacktestProgress {
   stage: string;
   status: "RUNNING" | "DONE" | "CANCELED" | "FAILED";
 }
+
+export interface SyncS2ArchiveResponse {
+  symbol: string;
+  days: number;
+  oiRowsAdded: number;
+  ratioRowsAdded: number;
+}

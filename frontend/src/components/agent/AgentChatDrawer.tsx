@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -10,6 +10,7 @@ import {
   Plus,
   Send,
   ShieldCheck,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -21,6 +22,9 @@ import {
   sendAgentChatMessage,
 } from "@/api/endpoints";
 import { MarkdownRenderer } from "@/components/agent/MarkdownRenderer";
+import { OptimizerProposalCard } from "@/components/agent/OptimizerProposalCard";
+import { SessionSummaryCard } from "@/components/agent/SessionSummaryCard";
+import { ConfirmActionDialog } from "@/components/optimizer/ConfirmActionDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,6 +38,7 @@ import { useAgentChatStore } from "@/stores/useAgentChatStore";
 import { useMarketStore } from "@/stores/useMarketStore";
 import type { AgentChatMessage } from "@/types/agent";
 import { cn } from "@/utils/cn";
+import { isImeComposing } from "@/utils/keyboard";
 
 const QUICK_PROMPTS = [
   "用通俗语言解释 S1 可调 4 个参数与锁死风控红线的含义",
@@ -41,6 +46,19 @@ const QUICK_PROMPTS = [
   "分析当前最优实验的 OOS 最差亏损单和横盘磨损",
   "检查当前实盘退化监控状态与已签发参数包",
 ];
+
+function upsertMessage(
+  list: AgentChatMessage[],
+  msg: AgentChatMessage
+): AgentChatMessage[] {
+  const idx = list.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    const next = list.slice();
+    next[idx] = msg;
+    return next;
+  }
+  return [...list, msg];
+}
 
 export function AgentChatDrawer() {
   const location = useLocation();
@@ -59,7 +77,21 @@ export function AgentChatDrawer() {
   const [sending, setSending] = useState(false);
   const [localMessages, setLocalMessages] = useState<AgentChatMessage[]>([]);
   const [expandedTraces, setExpandedTraces] = useState<Set<number>>(new Set());
+  const [expandedReasonings, setExpandedReasonings] = useState<Set<number>>(new Set());
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingThread, setDeletingThread] = useState(false);
+
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const cancelPendingRequest = useCallback(() => {
+    reqIdRef.current += 1;
+    const ctrl = abortRef.current;
+    abortRef.current = null;
+    ctrl?.abort();
+    setSending(false);
+  }, []);
 
   const threadsQuery = useQuery({
     queryKey: ["agent-threads"],
@@ -78,10 +110,10 @@ export function AgentChatDrawer() {
       setLocalMessages([]);
       return;
     }
-    if (messagesQuery.data) {
+    if (messagesQuery.data && !sending) {
       setLocalMessages(messagesQuery.data);
     }
-  }, [activeThreadId, messagesQuery.data]);
+  }, [activeThreadId, messagesQuery.data, sending]);
 
   useEffect(() => {
     if (open && !activeThreadId && threadsQuery.data?.length) {
@@ -101,10 +133,30 @@ export function AgentChatDrawer() {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [open, localMessages.length, sending]);
 
+  useEffect(() => {
+    if (!open || confirmDeleteOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, confirmDeleteOpen, setOpen]);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingRequest();
+    };
+  }, [cancelPendingRequest]);
+
   if (!open) return null;
 
-  const toggleTrace = (id: number) => {
-    setExpandedTraces((prev) => {
+  const toggleSet = (
+    setter: React.Dispatch<React.SetStateAction<Set<number>>>,
+    id: number
+  ) => {
+    setter((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -118,8 +170,9 @@ export function AgentChatDrawer() {
     setInput("");
     setSending(true);
 
+    const tempId = -Date.now();
     const tempUserMsg: AgentChatMessage = {
-      id: -Date.now(),
+      id: tempId,
       threadId: activeThreadId ?? "pending",
       role: "user",
       content: text,
@@ -129,52 +182,94 @@ export function AgentChatDrawer() {
     };
     setLocalMessages((prev) => [...prev, tempUserMsg]);
 
+    const reqId = ++reqIdRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
-      const reply = await sendAgentChatMessage({
-        threadId: activeThreadId,
-        message: text,
-        context: {
-          route: location.pathname,
-          sessionId: contextSessionId,
-          symbol: activeSymbol,
+      const reply = await sendAgentChatMessage(
+        {
+          threadId: activeThreadId,
+          message: text,
+          context: {
+            route: location.pathname,
+            sessionId: contextSessionId,
+            symbol: activeSymbol,
+          },
         },
-      });
+        { signal: controller.signal }
+      );
+      if (reqIdRef.current !== reqId) return;
       if (reply.threadId !== activeThreadId) {
         setActiveThreadId(reply.threadId);
       }
       setLocalMessages((prev) => {
-        const filtered = prev.filter((m) => m.id !== tempUserMsg.id);
-        return [...filtered, reply.userMessage, reply.assistantMessage];
+        const cleaned = prev.filter((m) => m.id !== tempId);
+        return upsertMessage(upsertMessage(cleaned, reply.userMessage), reply.assistantMessage);
       });
       void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
       void queryClient.invalidateQueries({ queryKey: ["agent-messages", reply.threadId] });
     } catch (err) {
-      setLocalMessages((prev) => prev.filter((m) => m.id !== tempUserMsg.id));
-      toast.error(err instanceof Error ? err.message : "发送消息失败");
-      setInput(text);
+      if (reqIdRef.current !== reqId) return;
+      setLocalMessages((prev) => prev.filter((m) => m.id !== tempId));
+      setInput((cur) => (cur ? cur : text));
+      const aborted = err instanceof DOMException && err.name === "AbortError";
+      if (!aborted) {
+        toast.error(err instanceof Error ? err.message : "发送消息失败");
+      }
     } finally {
-      setSending(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      if (reqIdRef.current === reqId) {
+        setSending(false);
+      }
+    }
+  };
+
+  const handleSwitchThread = (v: string) => {
+    cancelPendingRequest();
+    setExpandedTraces(new Set());
+    setExpandedReasonings(new Set());
+    if (v === "__new__") {
+      setActiveThreadId(null);
+      setLocalMessages([]);
+    } else {
+      setActiveThreadId(v);
+      const cached = queryClient.getQueryData<AgentChatMessage[]>(["agent-messages", v]);
+      setLocalMessages(cached ?? []);
     }
   };
 
   const handleNewThread = () => {
+    cancelPendingRequest();
     setActiveThreadId(null);
     setLocalMessages([]);
     setExpandedTraces(new Set());
+    setExpandedReasonings(new Set());
   };
 
-  const handleDeleteThread = async () => {
+  const handleConfirmDeleteThread = async () => {
     if (!activeThreadId) return;
+    const tid = activeThreadId;
+    cancelPendingRequest();
+    setDeletingThread(true);
     try {
-      await deleteAgentThread(activeThreadId);
+      await deleteAgentThread(tid);
       setActiveThreadId(null);
       setLocalMessages([]);
+      setConfirmDeleteOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
       toast.info("已删除该对话线程");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "删除失败");
+    } finally {
+      setDeletingThread(false);
     }
   };
+
+  const activeThreadTitle =
+    threadsQuery.data?.find((t) => t.threadId === activeThreadId)?.title ?? activeThreadId ?? "";
 
   return (
     <aside
@@ -206,10 +301,7 @@ export function AgentChatDrawer() {
           <div className="min-w-0 flex-1">
             <Select
               value={activeThreadId ?? "__new__"}
-              onValueChange={(v) => {
-                if (v === "__new__") handleNewThread();
-                else setActiveThreadId(v);
-              }}
+              onValueChange={handleSwitchThread}
             >
               <SelectTrigger className="h-7 text-xs">
                 <SelectValue placeholder="新对话" />
@@ -232,8 +324,9 @@ export function AgentChatDrawer() {
               variant="ghost"
               size="icon"
               className="h-7 w-7 text-muted hover:text-down"
-              onClick={handleDeleteThread}
+              onClick={() => setConfirmDeleteOpen(true)}
               title="删除当前对话"
+              aria-label="删除当前对话"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </Button>
@@ -276,8 +369,34 @@ export function AgentChatDrawer() {
         ) : null}
 
         {localMessages.map((msg) => {
+          if (msg.role === "system_card") {
+            const sid = msg.metadata?.sessionId;
+            return (
+              <div key={msg.id} className="w-full">
+                {sid ? (
+                  <SessionSummaryCard
+                    sessionId={sid}
+                    onAskAudit={(targetId) =>
+                      void handleSend(
+                        `请对优化会话 ${targetId} 做一次完整的反过拟合深度审计（检查 IS/OOS 衰减、高原正期望率、压力测试、最差亏损单及盲测状态）。`
+                      )
+                    }
+                  />
+                ) : (
+                  <div className="rounded-lg border border-line bg-elevated/40 px-3 py-2 text-xs text-muted">
+                    {msg.content}
+                  </div>
+                )}
+              </div>
+            );
+          }
+
           const isUser = msg.role === "user";
           const traceOpen = expandedTraces.has(msg.id);
+          const reasonOpen = expandedReasonings.has(msg.id);
+          const reasoning = msg.metadata?.reasoning;
+          const proposals = msg.metadata?.proposals ?? [];
+
           return (
             <div
               key={msg.id}
@@ -288,20 +407,52 @@ export function AgentChatDrawer() {
                   "max-w-[92%] rounded-lg px-3 py-2.5",
                   isUser
                     ? "bg-accent text-white text-[12.5px] leading-relaxed"
-                    : "border border-line bg-elevated/60 text-ink"
+                    : "w-full border border-line bg-elevated/60 text-ink"
                 )}
               >
                 {isUser ? (
                   <div className="whitespace-pre-wrap break-words">{msg.content}</div>
                 ) : (
-                  <MarkdownRenderer content={msg.content} className="text-[12.5px]" />
+                  <div className="space-y-2">
+                    {reasoning ? (
+                      <div className="rounded border border-line/70 bg-canvas/60 px-2.5 py-1.5">
+                        <button
+                          type="button"
+                          onClick={() => toggleSet(setExpandedReasonings, msg.id)}
+                          className="flex w-full items-center gap-1 text-[10.5px] text-muted hover:text-ink"
+                        >
+                          {reasonOpen ? (
+                            <ChevronDown className="h-3 w-3" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" />
+                          )}
+                          <span>深度思考过程</span>
+                        </button>
+                        {reasonOpen ? (
+                          <div className="mt-1 whitespace-pre-wrap border-t border-line/60 pt-1 text-[11px] leading-relaxed text-muted">
+                            {reasoning}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    <MarkdownRenderer content={msg.content} className="text-[12.5px]" />
+
+                    {proposals.map((prop) => (
+                      <OptimizerProposalCard
+                        key={prop.proposalId}
+                        proposal={prop}
+                        threadId={activeThreadId}
+                      />
+                    ))}
+                  </div>
                 )}
 
                 {!isUser && msg.toolCalls?.length ? (
                   <div className="mt-2 border-t border-line/70 pt-1.5">
                     <button
                       type="button"
-                      onClick={() => toggleTrace(msg.id)}
+                      onClick={() => toggleSet(setExpandedTraces, msg.id)}
                       className="flex items-center gap-1 text-[10px] text-muted hover:text-ink"
                     >
                       {traceOpen ? (
@@ -366,7 +517,7 @@ export function AgentChatDrawer() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !isImeComposing(e)) {
                 e.preventDefault();
                 void handleSend();
               }
@@ -375,20 +526,49 @@ export function AgentChatDrawer() {
             placeholder="提问参数含义、审计某次优化会话过拟合风险…（Enter 发送，Shift+Enter 换行）"
             className="min-h-[42px] max-h-[120px] flex-1 resize-none rounded-md border border-line bg-control px-3 py-2 text-xs text-ink outline-none placeholder:text-muted focus:border-accent focus:ring-2 focus:ring-accent/25"
           />
-          <Button
-            size="icon"
-            className="h-[42px] w-[42px] shrink-0"
-            disabled={!input.trim() || sending}
-            onClick={() => void handleSend()}
-            aria-label="发送消息"
-          >
-            {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-          </Button>
+          {sending ? (
+            <Button
+              variant="danger"
+              size="icon"
+              className="h-[42px] w-[42px] shrink-0"
+              onClick={cancelPendingRequest}
+              aria-label="停止请求"
+              title="停止请求"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+            </Button>
+          ) : (
+            <Button
+              size="icon"
+              className="h-[42px] w-[42px] shrink-0"
+              disabled={!input.trim()}
+              onClick={() => void handleSend()}
+              aria-label="发送消息"
+            >
+              <Send className="h-4 w-4" />
+            </Button>
+          )}
         </div>
         <div className="mt-1.5 text-center text-[10px] text-muted/80">
-          Ctrl/Cmd+J 开关面板 · 严格只读账本与配置 · 无权下单或修改风控红线
+          Ctrl/Cmd+J 开关面板 · Esc 关闭 · 严格只读账本与配置
         </div>
       </footer>
+
+      <ConfirmActionDialog
+        open={confirmDeleteOpen}
+        onOpenChange={setConfirmDeleteOpen}
+        tone="danger"
+        title="删除当前对话？"
+        description="删除后该对话的全部消息记录将无法恢复，已关联的优化实验记录不受影响。"
+        summary={
+          activeThreadTitle ? (
+            <div className="truncate font-medium text-ink">{activeThreadTitle}</div>
+          ) : undefined
+        }
+        confirmText="确认删除"
+        loading={deletingThread}
+        onConfirm={() => void handleConfirmDeleteThread()}
+      />
     </aside>
   );
 }

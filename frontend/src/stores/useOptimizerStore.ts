@@ -5,6 +5,38 @@ export type ReportDrawerTab = "wfa" | "plateau" | "attribution" | "ai" | "trades
 export type RightPanelMode = "report" | "sessions";
 export type SystemStatusModalTab = "drift" | "profiles" | "risk";
 
+const SUBMITTED_PROPOSALS_KEY = "quant_opt_submitted_proposals";
+const MAX_SUBMITTED_PROPOSALS = 100;
+
+function readSubmittedProposals(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(SUBMITTED_PROPOSALS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeSubmittedProposals(map: Record<string, string>): void {
+  try {
+    const entries = Object.entries(map);
+    const trimmed =
+      entries.length > MAX_SUBMITTED_PROPOSALS
+        ? Object.fromEntries(entries.slice(entries.length - MAX_SUBMITTED_PROPOSALS))
+        : map;
+    window.localStorage.setItem(SUBMITTED_PROPOSALS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // 忽略本地存储写入异常
+  }
+}
+
 export interface OptimizerModalDraft extends Partial<CreateOptimizerSessionRequest> {
   title?: string;
   rationale?: string;
@@ -55,7 +87,7 @@ export const useOptimizerStore = create<OptimizerState>((set) => ({
   driftModalTab: "drift",
   createModalOpen: false,
   createModalDraft: null,
-  submittedProposals: {},
+  submittedProposals: readSubmittedProposals(),
   chatFocusNonce: 0,
   setActiveSessionId: (activeSessionId) => set({ activeSessionId }),
   setLiveProgress: (progress) =>
@@ -146,8 +178,10 @@ export const useOptimizerStore = create<OptimizerState>((set) => ({
   openCreateModal: (draft = null) => set({ createModalOpen: true, createModalDraft: draft }),
   closeCreateModal: () => set({ createModalOpen: false, createModalDraft: null }),
   markProposalSubmitted: (proposalId, sessionId) =>
-    set((s) => ({
-      submittedProposals: { ...s.submittedProposals, [proposalId]: sessionId },
-    })),
+    set((s) => {
+      const next = { ...s.submittedProposals, [proposalId]: sessionId };
+      writeSubmittedProposals(next);
+      return { submittedProposals: next };
+    }),
   requestChatFocus: () => set((s) => ({ chatFocusNonce: s.chatFocusNonce + 1 })),
 }));

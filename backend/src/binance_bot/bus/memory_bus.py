@@ -4,17 +4,39 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from typing import Any
 
-from binance_bot.bus.base import BusCommand, BusReply, CommandHandler
+from binance_bot.bus.base import (
+    PUB_ACCOUNT,
+    PUB_BACKTEST,
+    PUB_OPTIMIZER,
+    PUB_RISK,
+    BusCommand,
+    BusReply,
+    CommandHandler,
+)
+
+_PRIORITY_CHANNELS = frozenset({PUB_RISK, PUB_ACCOUNT, PUB_BACKTEST, PUB_OPTIMIZER})
+
+
+@dataclass(eq=False)
+class _SubChannel:
+    priority_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=512)
+    )
+    market_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=256)
+    )
+    wakeup: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class InMemoryBus:
-    """基于 asyncio.Queue 的内存 BusAdapter 实现，与 RedisBus 契约完全一致。"""
+    """基于 asyncio.Queue 的内存 BusAdapter 实现，高优风控/账户频道与高频行情隔离缓冲。"""
 
     def __init__(self) -> None:
         self._stopping = False
-        self._subscribers: dict[str, set[asyncio.Queue[tuple[str, dict[str, Any]]]]] = {}
+        self._subscribers: dict[str, set[_SubChannel]] = {}
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._hashes: dict[str, dict[str, dict[str, Any]]] = {}
         self._cmd_queue: asyncio.Queue[BusCommand] = asyncio.Queue()
@@ -31,9 +53,11 @@ class InMemoryBus:
         self._pending_replies.clear()
 
     async def publish(self, channel: str, payload: dict[str, Any]) -> None:
-        queues = list(self._subscribers.get(channel, ()))
+        subs = list(self._subscribers.get(channel, ()))
         item = (channel, dict(payload))
-        for q in queues:
+        is_priority = channel in _PRIORITY_CHANNELS
+        for sub in subs:
+            q = sub.priority_queue if is_priority else sub.market_queue
             if q.full():
                 try:
                     q.get_nowait()
@@ -43,26 +67,37 @@ class InMemoryBus:
                 q.put_nowait(item)
             except asyncio.QueueFull:
                 pass
+            sub.wakeup.set()
 
     async def subscribe(
         self, channels: tuple[str, ...] | list[str]
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=256)
+        sub = _SubChannel()
         target = list(channels)
         for ch in target:
-            self._subscribers.setdefault(ch, set()).add(queue)
+            self._subscribers.setdefault(ch, set()).add(sub)
         try:
             while not self._stopping:
-                try:
-                    channel, payload = await asyncio.wait_for(queue.get(), timeout=0.5)
+                if not sub.priority_queue.empty():
+                    channel, payload = sub.priority_queue.get_nowait()
                     yield channel, payload
+                    continue
+                if not sub.market_queue.empty():
+                    channel, payload = sub.market_queue.get_nowait()
+                    yield channel, payload
+                    continue
+                sub.wakeup.clear()
+                if not sub.priority_queue.empty() or not sub.market_queue.empty():
+                    continue
+                try:
+                    await asyncio.wait_for(sub.wakeup.wait(), timeout=0.5)
                 except TimeoutError:
                     continue
         finally:
             for ch in target:
                 subs = self._subscribers.get(ch)
                 if subs:
-                    subs.discard(queue)
+                    subs.discard(sub)
 
     async def set_snapshot(self, key: str, payload: dict[str, Any]) -> None:
         self._snapshots[key] = dict(payload)

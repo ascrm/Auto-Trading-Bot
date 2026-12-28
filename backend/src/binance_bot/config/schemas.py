@@ -509,3 +509,225 @@ class TestConnectionResponse(CamelModel):
     apiAuthOk: bool | None = None
     webhookOk: bool | None = None
     messages: list[str] = Field(default_factory=list)
+
+
+class SyncS2ArchiveRequest(CamelModel):
+    symbol: str = Field(..., min_length=2, max_length=24)
+    days: int = Field(default=90, ge=7, le=180)
+
+
+class SyncS2ArchiveResponse(CamelModel):
+    symbol: str
+    days: int
+    oiRowsAdded: int
+    ratioRowsAdded: int
+
+
+class TestLlmResponse(CamelModel):
+    ok: bool
+    baseUrl: str = ""
+    model: str = ""
+    rttMs: float | None = None
+    message: str = ""
+
+
+class SearchSpaceRangeDTO(CamelModel):
+    min: float
+    max: float
+
+
+class CreateOptimizerSessionRequest(CamelModel):
+    strategy: str = "s1_donchian"
+    symbols: list[str] | None = None
+    timeframe: str = "1h"
+    lookbackMonths: int = Field(default=12, ge=6, le=24)
+    maxRounds: int = Field(default=4, ge=1, le=5)
+    trialsPerRound: int = Field(default=24, ge=8, le=60)
+    isDays: int = Field(default=90, ge=30, le=180)
+    oosDays: int = Field(default=30, ge=14, le=60)
+    minOosTrades: int = Field(default=80, ge=20, le=200)
+    useAi: bool = True
+    enableShort: bool = True
+    initialUsdt: float = Field(default=500.0, ge=100.0, le=100_000.0)
+    searchSpaceOverride: dict[str, SearchSpaceRangeDTO] | None = None
+    threadId: str | None = None
+
+
+class CreateOptimizerSessionResponse(CamelModel):
+    sessionId: str
+    status: str
+    datasetFingerprint: str = ""
+    symbols: list[str] = Field(default_factory=list)
+    maxRounds: int = 0
+    searchSpace: dict[str, Any] = Field(default_factory=dict)
+
+
+class OptimizerMetaResponseDTO(CamelModel):
+    strategy: str
+    tunableParamSpecs: dict[str, Any] = Field(default_factory=dict)
+    lockedRiskInvariants: dict[str, Any] = Field(default_factory=dict)
+    activeS1ProfileId: str = ""
+    activeS1ProfileStatus: str = "DEFAULT"
+    activeS1Params: dict[str, Any] = Field(default_factory=dict)
+    defaultPool: list[str] = Field(default_factory=list)
+
+
+class OptimizerSessionSummaryDTO(CamelModel):
+    sessionId: str
+    strategy: str
+    timeframe: str
+    symbols: list[str] = Field(default_factory=list)
+    status: str
+    datasetFingerprint: str = ""
+    devStartMs: int = 0
+    devEndMs: int = 0
+    holdoutEndMs: int = 0
+    currentRound: int = 0
+    maxRounds: int = 0
+    bestTrialId: str = ""
+    bestScore: float | None = None
+    gateResult: dict[str, Any] = Field(default_factory=dict)
+    promotedProfileId: str = ""
+    errorMessage: str = ""
+    liveProgress: dict[str, Any] | None = None
+    createdAtTs: int = 0
+    updatedAtTs: int = 0
+
+
+class OptimizerSessionDetailDTO(OptimizerSessionSummaryDTO):
+    config: dict[str, Any] = Field(default_factory=dict)
+    rounds: list[dict[str, Any]] = Field(default_factory=list)
+    trials: list[dict[str, Any]] = Field(default_factory=list)
+    bestTrial: dict[str, Any] | None = None
+    wfaFolds: list[dict[str, Any]] = Field(default_factory=list)
+    worstTrades: list[dict[str, Any]] = Field(default_factory=list)
+    aiDecisions: list[dict[str, Any]] = Field(default_factory=list)
+    holdoutAudit: dict[str, Any] | None = None
+    activeS1Params: dict[str, Any] = Field(default_factory=dict)
+    lockedRiskInvariants: dict[str, Any] = Field(default_factory=dict)
+
+
+class CancelOptimizerSessionResponse(CamelModel):
+    canceled: bool
+    sessionId: str
+
+
+class StrategyProfileDTO(CamelModel):
+    profileId: str
+    strategy: str
+    version: int = 1
+    status: str
+    integrityOk: bool | None = None
+    sessionId: str = ""
+    trialId: str = ""
+    datasetFingerprint: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    oosBaseline: dict[str, Any] = Field(default_factory=dict)
+    holdoutSummary: dict[str, Any] = Field(default_factory=dict)
+    sha256: str = ""
+    createdAtTs: int = 0
+    activatedAtTs: int | None = None
+
+
+class UnsealHoldoutResponseDTO(CamelModel):
+    sessionId: str
+    passed: bool
+    rejectReasons: list[str] = Field(default_factory=list)
+    holdoutMetrics: dict[str, Any] = Field(default_factory=dict)
+    holdoutStress: dict[str, Any] = Field(default_factory=dict)
+    holdoutEquity: list[dict[str, Any]] = Field(default_factory=list)
+    profile: StrategyProfileDTO | None = None
+
+
+class ActivateProfileResponseDTO(CamelModel):
+    profile: StrategyProfileDTO
+    engineSynced: bool = True
+    syncWarning: str = ""
+
+
+class DriftStatusDTO(CamelModel):
+    level: str = "NORMAL"
+    riskScale: float = 1.0
+    strategy: str = "s1_donchian"
+    mode: str = "PAPER"
+    triggers: list[str] = Field(default_factory=list)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    baseline: dict[str, Any] = Field(default_factory=dict)
+    updatedAtTs: int = 0
+    l2StreakLosses: int | None = None
+    resetAtTs: int | None = None
+
+
+class AgentChatContextDTO(CamelModel):
+    route: str | None = Field(default=None, max_length=120)
+    sessionId: str | None = Field(default=None, max_length=80)
+    activeSessionId: str | None = Field(default=None, max_length=80)
+    symbol: str | None = Field(default=None, max_length=32)
+    linkedSessionIds: list[str] | None = Field(default=None, max_length=20)
+
+    @model_validator(mode="after")
+    def _validate_size(self) -> AgentChatContextDTO:
+        import json as _json
+
+        dumped = self.model_dump(exclude_none=True)
+        if len(_json.dumps(dumped, ensure_ascii=False).encode("utf-8")) > 1024:
+            raise ValueError("context 序列化体积不能超过 1024 字节")
+        return self
+
+
+class CreateAgentThreadRequest(CamelModel):
+    title: str = Field(default="新量化对话", max_length=60)
+    context: AgentChatContextDTO = Field(default_factory=AgentChatContextDTO)
+
+
+class PatchAgentThreadRequest(CamelModel):
+    title: str | None = Field(default=None, max_length=60)
+    context: AgentChatContextDTO | None = None
+
+
+class LinkSessionRequest(CamelModel):
+    sessionId: str = Field(..., min_length=1, max_length=80)
+    appendCard: bool = True
+    cardType: str = Field(default="session_linked", max_length=40)
+    summary: str = Field(default="", max_length=200)
+
+
+class AgentChatRequest(CamelModel):
+    threadId: str | None = Field(default=None, max_length=80)
+    message: str = Field(..., min_length=1, max_length=4000)
+    context: AgentChatContextDTO = Field(default_factory=AgentChatContextDTO)
+
+
+class AgentChatThreadDTO(CamelModel):
+    threadId: str
+    title: str
+    context: dict[str, Any] = Field(default_factory=dict)
+    createdAtTs: int = 0
+    updatedAtTs: int = 0
+
+
+class AgentChatMessageDTO(CamelModel):
+    id: int
+    threadId: str
+    role: str
+    content: str
+    toolCalls: list[dict[str, Any]] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    model: str = ""
+    createdAtTs: int = 0
+
+
+class LinkSessionResponseDTO(CamelModel):
+    thread: AgentChatThreadDTO | None = None
+    cardMessage: AgentChatMessageDTO | None = None
+
+
+class DeleteThreadResponseDTO(CamelModel):
+    deleted: bool
+    threadId: str
+
+
+class AgentChatReplyDTO(CamelModel):
+    threadId: str
+    userMessage: AgentChatMessageDTO
+    assistantMessage: AgentChatMessageDTO

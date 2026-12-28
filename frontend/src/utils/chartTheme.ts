@@ -14,6 +14,9 @@ export interface ChartTheme {
   warn: string;
   accent: string;
   accentSoft: string;
+  ma25: string;
+  heatDownMid: string;
+  heatUpMid: string;
   fontMono: string;
 }
 
@@ -31,6 +34,9 @@ const FALLBACK_THEME: ChartTheme = {
   warn: "#f0b90b",
   accent: "#2962ff",
   accentSoft: "#7fa4ff",
+  ma25: "#a855f7",
+  heatDownMid: "#3b1d24",
+  heatUpMid: "#0e3325",
   fontMono: '"JetBrains Mono Variable", "JetBrains Mono", "Consolas", monospace',
 };
 
@@ -59,6 +65,9 @@ export function getChartTheme(): ChartTheme {
     warn: readCssVar(style, "--color-warn", FALLBACK_THEME.warn),
     accent: readCssVar(style, "--color-accent", FALLBACK_THEME.accent),
     accentSoft: readCssVar(style, "--color-accent-soft", FALLBACK_THEME.accentSoft),
+    ma25: readCssVar(style, "--color-ma25", FALLBACK_THEME.ma25),
+    heatDownMid: readCssVar(style, "--color-heat-down-mid", FALLBACK_THEME.heatDownMid),
+    heatUpMid: readCssVar(style, "--color-heat-up-mid", FALLBACK_THEME.heatUpMid),
     fontMono: readCssVar(style, "--font-mono", FALLBACK_THEME.fontMono),
   };
 }

@@ -1,47 +1,169 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import { cn } from "@/utils/cn";
 
+type Block =
+  | { kind: "code"; lang: string; code: string }
+  | { kind: "text"; lines: string[] };
+
+function isWordOrAsterisk(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_*]/.test(ch);
+}
+
+function findSafeItalicClose(text: string, fromIdx: number): number {
+  for (let i = fromIdx; i < text.length; i += 1) {
+    if (text[i] === "*" && text[i - 1] !== "*" && text[i + 1] !== "*") {
+      const prev = text[i - 1];
+      const next = text[i + 1];
+      if (prev && !/\s/.test(prev) && !isWordOrAsterisk(next)) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
 function renderInline(text: string): ReactNode[] {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*)/g);
-  return parts.map((seg, i) => {
-    if (seg.startsWith("**") && seg.endsWith("**") && seg.length > 4) {
-      return (
-        <strong key={i} className="font-semibold text-ink">
-          {seg.slice(2, -2)}
-        </strong>
-      );
+  const out: ReactNode[] = [];
+  let i = 0;
+  let buf = "";
+  let keyIdx = 0;
+
+  const flush = () => {
+    if (buf) {
+      out.push(<Fragment key={`t${keyIdx++}`}>{buf}</Fragment>);
+      buf = "";
     }
-    if (seg.startsWith("`") && seg.endsWith("`") && seg.length > 2) {
-      return (
-        <code
-          key={i}
-          className="rounded border border-line/60 bg-canvas px-1.5 py-0.5 font-mono text-[11.5px] text-accent-soft"
-        >
-          {seg.slice(1, -1)}
-        </code>
-      );
+  };
+
+  while (i < text.length) {
+    // 1) 行内代码
+    if (text[i] === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flush();
+        out.push(
+          <code
+            key={`c${keyIdx++}`}
+            className="break-all rounded border border-line/60 bg-canvas px-1.5 py-0.5 font-mono text-[11.5px] text-accent-soft"
+          >
+            {text.slice(i + 1, end)}
+          </code>
+        );
+        i = end + 1;
+        continue;
+      }
     }
-    if (seg.startsWith("*") && seg.endsWith("*") && seg.length > 2 && !seg.startsWith("**")) {
-      return (
-        <em key={i} className="italic text-ink/90">
-          {seg.slice(1, -1)}
-        </em>
-      );
+
+    // 2) 安全白名单链接（仅允许 http / https）
+    if (text[i] === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const label = text.slice(i + 1, closeBracket);
+          const url = text.slice(closeBracket + 2, closeParen).trim();
+          if (/^https?:\/\//i.test(url)) {
+            flush();
+            out.push(
+              <a
+                key={`a${keyIdx++}`}
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="break-all text-accent-soft underline underline-offset-2 hover:text-ink"
+              >
+                {renderInline(label)}
+              </a>
+            );
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
     }
-    return <Fragment key={i}>{seg}</Fragment>;
-  });
+
+    // 3) 加粗（递归解析内部行内代码等）
+    if (text.startsWith("**", i)) {
+      const end = text.indexOf("**", i + 2);
+      if (end > i + 2) {
+        flush();
+        out.push(
+          <strong key={`b${keyIdx++}`} className="font-semibold text-ink">
+            {renderInline(text.slice(i + 2, end))}
+          </strong>
+        );
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 4) 删除线
+    if (text.startsWith("~~", i)) {
+      const end = text.indexOf("~~", i + 2);
+      if (end > i + 2) {
+        flush();
+        out.push(
+          <del key={`d${keyIdx++}`} className="text-muted line-through">
+            {renderInline(text.slice(i + 2, end))}
+          </del>
+        );
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 5) 斜体（收紧起止边界，保留量化公式中的乘号如 2 * ATR * 1.5 或 2*ATR*1.5）
+    if (text[i] === "*" && text[i + 1] !== "*") {
+      const prev = text[i - 1];
+      const next = text[i + 1];
+      if (!isWordOrAsterisk(prev) && next && !/\s/.test(next)) {
+        const end = findSafeItalicClose(text, i + 2);
+        if (end > i + 1) {
+          flush();
+          out.push(
+            <em key={`e${keyIdx++}`} className="italic text-ink/90">
+              {renderInline(text.slice(i + 1, end))}
+            </em>
+          );
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+
+    buf += text[i];
+    i += 1;
+  }
+
+  flush();
+  return out;
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopy = () => {
     void navigator.clipboard
       ?.writeText(code)
       .then(() => {
         setCopied(true);
-        window.setTimeout(() => setCopied(false), 1500);
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+        }
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          setCopied(false);
+        }, 1500);
       })
       .catch(() => undefined);
   };
@@ -66,9 +188,89 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
+function parseBlocks(content: string): Block[] {
+  const lines = content.split(/\r?\n/);
+  const blocks: Block[] = [];
+  let textBuf: string[] = [];
+  let inCode = false;
+  let codeLang = "";
+  let codeBuf: string[] = [];
+
+  const flushText = () => {
+    if (textBuf.length > 0) {
+      blocks.push({ kind: "text", lines: textBuf });
+      textBuf = [];
+    }
+  };
+
+  const flushCode = () => {
+    blocks.push({ kind: "code", lang: codeLang, code: codeBuf.join("\n") });
+    inCode = false;
+    codeLang = "";
+    codeBuf = [];
+  };
+
+  for (const line of lines) {
+    if (!inCode) {
+      const openMatch = line.match(/^\s*```([a-zA-Z0-9_+-]*)\s*$/);
+      if (openMatch) {
+        flushText();
+        inCode = true;
+        codeLang = openMatch[1] ?? "";
+        codeBuf = [];
+        continue;
+      }
+      textBuf.push(line);
+    } else {
+      if (/^\s*```\s*$/.test(line)) {
+        flushCode();
+        continue;
+      }
+      codeBuf.push(line);
+    }
+  }
+
+  if (inCode) {
+    // 流式输出尚未收到闭合围栏时直接作为代码块渲染，避免跳动
+    flushCode();
+  } else {
+    flushText();
+  }
+
+  return blocks;
+}
+
 function parseTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((c) => c.trim());
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  const cells: string[] = [];
+  let cur = "";
+  let inCode = false;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function isSeparatorLine(line: string): boolean {
@@ -84,8 +286,7 @@ function looksNumericCell(raw: string): boolean {
   return /^[+-]?[\d,]+(\.\d+)?(%|x|U|USDT|B|K|M|天|折|笔|h)?(\s*\/\s*.*)?$/i.test(plain);
 }
 
-function renderTextSegment(segment: string, keyPrefix: string): ReactNode[] {
-  const lines = segment.split("\n");
+function renderTextLines(lines: string[], keyPrefix: string): ReactNode[] {
   const out: ReactNode[] = [];
   let i = 0;
 
@@ -159,7 +360,7 @@ function renderTextSegment(segment: string, keyPrefix: string): ReactNode[] {
                       <td
                         key={ci}
                         className={cn(
-                          "px-3 py-1.5 align-top text-ink/95",
+                          "break-words px-3 py-1.5 align-top text-ink/95",
                           isNum && "num whitespace-nowrap text-right",
                           aligns[ci] === "center" && "text-center"
                         )}
@@ -187,7 +388,7 @@ function renderTextSegment(segment: string, keyPrefix: string): ReactNode[] {
       out.push(
         <blockquote
           key={`${keyPrefix}-bq-${i}`}
-          className="border-l-2 border-accent/60 bg-accent/5 px-2.5 py-1 text-muted"
+          className="break-words border-l-2 border-accent/60 bg-accent/5 px-2.5 py-1 text-muted"
         >
           {renderInline(trimmed.slice(2))}
         </blockquote>
@@ -196,6 +397,15 @@ function renderTextSegment(segment: string, keyPrefix: string): ReactNode[] {
       continue;
     }
 
+    if (trimmed.startsWith("#### ")) {
+      out.push(
+        <div key={`${keyPrefix}-h4-${i}`} className="pt-1 text-[12px] font-semibold text-ink/90">
+          {renderInline(trimmed.slice(5))}
+        </div>
+      );
+      i += 1;
+      continue;
+    }
     if (trimmed.startsWith("### ")) {
       out.push(
         <div key={`${keyPrefix}-h3-${i}`} className="pt-1.5 text-[12.5px] font-semibold text-accent-soft">
@@ -228,7 +438,9 @@ function renderTextSegment(segment: string, keyPrefix: string): ReactNode[] {
       out.push(
         <div key={`${keyPrefix}-ul-${i}`} className="flex gap-2 pl-1">
           <span className="mt-0.5 text-muted">•</span>
-          <div className="min-w-0 flex-1">{renderInline(trimmed.replace(/^[-*]\s+/, ""))}</div>
+          <div className="min-w-0 flex-1 break-words">
+            {renderInline(trimmed.replace(/^[-*]\s+/, ""))}
+          </div>
         </div>
       );
       i += 1;
@@ -240,7 +452,7 @@ function renderTextSegment(segment: string, keyPrefix: string): ReactNode[] {
       out.push(
         <div key={`${keyPrefix}-ol-${i}`} className="flex gap-2 pl-1">
           <span className="num shrink-0 text-muted">{olMatch[1]}</span>
-          <div className="min-w-0 flex-1">{renderInline(olMatch[2])}</div>
+          <div className="min-w-0 flex-1 break-words">{renderInline(olMatch[2])}</div>
         </div>
       );
       i += 1;
@@ -265,18 +477,18 @@ export function MarkdownRenderer({
   content: string;
   className?: string;
 }) {
-  const blocks = content.split(/```([\s\S]*?)```/g);
+  const blocks = parseBlocks(content);
   return (
     <div className={cn("space-y-1.5 text-[13px] leading-relaxed text-ink/95", className)}>
-      {blocks.map((blk, bIdx) => {
-        if (bIdx % 2 === 1) {
-          const langMatch = blk.match(/^([a-zA-Z0-9_-]+)\r?\n([\s\S]*)$/);
-          const lang = langMatch ? langMatch[1] : "";
-          const code = langMatch ? langMatch[2] : blk.replace(/^\r?\n/, "");
-          return <CodeBlock key={bIdx} lang={lang} code={code.replace(/\n$/, "")} />;
-        }
-        return <div key={bIdx} className="space-y-1">{renderTextSegment(blk, `b${bIdx}`)}</div>;
-      })}
+      {blocks.map((blk, bIdx) =>
+        blk.kind === "code" ? (
+          <CodeBlock key={bIdx} lang={blk.lang} code={blk.code} />
+        ) : (
+          <div key={bIdx} className="space-y-1">
+            {renderTextLines(blk.lines, `b${bIdx}`)}
+          </div>
+        )
+      )}
     </div>
   );
 }

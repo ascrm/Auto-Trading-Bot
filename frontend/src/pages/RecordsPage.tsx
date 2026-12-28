@@ -51,6 +51,7 @@ import {
   normalizeBinanceSymbol,
   pnlColorClass,
 } from "@/utils/format";
+import { toDec } from "@/utils/math";
 
 type PrimaryTab = "closed_pnl" | "fills" | "fees_transfers";
 type FeeSubTab = "funding" | "transfers";
@@ -64,7 +65,7 @@ function calcDateRange(
   const now = new Date();
   if (preset === "today") {
     return {
-      startTs: new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(),
+      startTs: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
     };
   }
   if (preset === "7d") return { startTs: Date.now() - 7 * 86_400_000 };
@@ -269,10 +270,12 @@ export function RecordsPage() {
   const total = listQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const todayEquityPct =
-    summary && summary.totalEquity > 0
-      ? (summary.todayPnl / summary.totalEquity) * 100
+    summary && toDec(summary.totalEquity).gt(0)
+      ? toDec(summary.todayPnl).div(toDec(summary.totalEquity)).mul(100).toNumber()
       : null;
-  const totalCost = summary ? summary.totalFees - summary.totalFundingFees : 0;
+  const totalCost = summary
+    ? toDec(summary.totalFees).minus(toDec(summary.totalFundingFees)).toNumber()
+    : 0;
   const scrollResetKey = `${apiTab}-${effectiveSymbol ?? ""}-${effectiveSide ?? ""}-${effectiveStrategy ?? ""}-${startTs ?? ""}-${endTs ?? ""}-${effectiveQuery ?? ""}-${page}`;
 
   const closedColumns = useMemo<ColumnDef<ClosedPnlRecord, unknown>[]>(
@@ -619,7 +622,8 @@ export function RecordsPage() {
         exportItems = collected;
       }
 
-      const stamp = new Date().toISOString().slice(0, 10);
+      const nowDate = new Date();
+      const stamp = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}-${String(nowDate.getDate()).padStart(2, "0")}`;
       if (apiTab === "fills") {
         const rows = (exportItems as FillRecord[]).map((r) => [
           formatFullTime(r.ts_ms),
@@ -706,7 +710,7 @@ export function RecordsPage() {
   const items = listQuery.data?.items ?? [];
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2.5 overflow-hidden bg-canvas p-3">
+    <main className="flex h-full min-h-0 flex-col gap-2.5 overflow-hidden bg-canvas p-3">
       {/* 顶部单行 4 格资产 KPI */}
       <div className="grid shrink-0 grid-cols-2 gap-2 lg:grid-cols-4">
         <div className="flex flex-col justify-start rounded-md border border-line/70 bg-panel px-3 py-2.5">
@@ -829,7 +833,7 @@ export function RecordsPage() {
               value={range}
               onValueChange={(v) => patchParams({ range: v })}
               options={[
-                { value: "today", label: "今日" },
+                { value: "today", label: "今日(UTC)" },
                 { value: "7d", label: "7D" },
                 { value: "30d", label: "30D" },
                 { value: "all", label: "全部" },
@@ -1079,6 +1083,6 @@ export function RecordsPage() {
           </div>
         </div>
       </div>
-    </div>
+    </main>
   );
 }

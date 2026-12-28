@@ -514,12 +514,14 @@ function TerminalChartSection({
 function PositionRow({
   pos,
   isLocked,
+  isHalted,
   onClose,
   onReverse,
   onEditProtection,
 }: {
   pos: Position;
   isLocked: boolean;
+  isHalted: boolean;
   onClose: (pos: Position) => void;
   onReverse: (pos: Position) => void;
   onEditProtection: (pos: Position) => void;
@@ -551,41 +553,64 @@ function PositionRow({
 
   return (
     <tr className="group border-b border-line/60 hover:bg-hover/60">
-      <td className="whitespace-nowrap px-3 py-2">
-        <div className="flex items-center gap-1.5">
+      <td className="whitespace-nowrap px-2 py-1.5">
+        <div className="flex items-center gap-1">
           <span className="font-mono font-medium">{pos.symbol}</span>
-          <Badge variant={pos.side === "LONG" ? "up" : "down"}>
+          <Badge variant={pos.side === "LONG" ? "up" : "down"} className="px-1.5 py-0 text-[10px]">
             {pos.side === "LONG" ? "多" : "空"} {pos.leverage}x
           </Badge>
         </div>
       </td>
-      <td className="whitespace-nowrap px-3 py-2 text-right num">{formatQty(pos.quantity, 4)}</td>
-      <td className="whitespace-nowrap px-3 py-2 text-right num">{formatPrice(pos.entryPrice)}</td>
-      <td className={`whitespace-nowrap px-3 py-2 text-right num rounded-sm ${markFlash}`}>{formatPrice(pos.markPrice)}</td>
-      <td className="whitespace-nowrap px-3 py-2 text-right num text-warn">{formatPrice(pos.liquidationPrice)}</td>
-      <td className="whitespace-nowrap px-3 py-2 text-right num">{formatUsdt(pos.margin)}</td>
-      <td className={`whitespace-nowrap px-3 py-2 text-right num font-medium rounded-sm ${pnlColorClass(pos.unrealizedPnl)} ${pnlFlash}`}>
-        {formatSignedUsdt(pos.unrealizedPnl)} ({formatPct(pos.roePct)})
+      <td className="whitespace-nowrap px-2 py-1.5 text-right num">{formatQty(pos.quantity, 4)}</td>
+      <td className="whitespace-nowrap px-2 py-1.5 text-right num leading-tight">
+        <div className="text-[11px] text-muted">{formatPrice(pos.entryPrice)}</div>
+        <div className={`rounded-sm text-ink ${markFlash}`}>{formatPrice(pos.markPrice)}</div>
       </td>
-      <td className="whitespace-nowrap px-3 py-2 text-right num text-xs text-muted">
-        {pos.stopLoss ? formatPrice(pos.stopLoss) : "--"} / {pos.takeProfit ? formatPrice(pos.takeProfit) : "--"}
+      <td className="whitespace-nowrap px-2 py-1.5 text-right num text-warn">{formatPrice(pos.liquidationPrice)}</td>
+      <td className="whitespace-nowrap px-2 py-1.5 text-right num">{formatUsdt(pos.margin)}</td>
+      <td className={`whitespace-nowrap px-2 py-1.5 text-right num font-medium leading-tight rounded-sm ${pnlColorClass(pos.unrealizedPnl)} ${pnlFlash}`}>
+        <div>{formatSignedUsdt(pos.unrealizedPnl)}</div>
+        <div className="text-[10.5px]">({formatPct(pos.roePct)})</div>
       </td>
-      <td className="sticky right-0 whitespace-nowrap bg-panel px-3 py-2 text-right shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.45)] group-hover:bg-hover">
+      <td className="whitespace-nowrap px-2 py-1.5 text-right num text-[11px] text-muted leading-tight">
+        <div>{pos.stopLoss ? formatPrice(pos.stopLoss) : "--"}</div>
+        <div>{pos.takeProfit ? formatPrice(pos.takeProfit) : "--"}</div>
+      </td>
+      <td className="sticky right-0 whitespace-nowrap bg-panel px-2 py-1.5 text-right shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.45)] group-hover:bg-hover">
         <div className="inline-flex items-center gap-1">
-          <Button variant="ghost" size="xs" onClick={() => onEditProtection(pos)}>
-            <SlidersHorizontal className="h-3 w-3" /> 止盈止损
+          <Button
+            variant="ghost"
+            size="xs"
+            className="h-6 px-1.5 text-[11px]"
+            title="修改止盈止损"
+            onClick={() => onEditProtection(pos)}
+          >
+            <SlidersHorizontal className="h-3 w-3" /> SL/TP
           </Button>
           <Button
             variant="outline"
             size="xs"
+            className="h-6 px-1.5 text-[11px]"
             disabled={isLocked}
-            title={isLocked ? "行情或引擎异常，暂不可反手开新仓" : "平仓并同量反向开仓"}
+            title={
+              isHalted
+                ? "系统已熔断，禁止反手开新仓"
+                : isLocked
+                  ? "行情或引擎异常，暂不可反手开新仓"
+                  : "平仓并同量反向开仓"
+            }
             onClick={() => onReverse(pos)}
           >
             反手
           </Button>
-          <Button variant="danger" size="xs" onClick={() => onClose(pos)}>
-            市价平仓
+          <Button
+            variant="danger"
+            size="xs"
+            className="h-6 px-1.5 text-[11px]"
+            title="市价平仓"
+            onClick={() => onClose(pos)}
+          >
+            平仓
           </Button>
         </div>
       </td>
@@ -595,10 +620,12 @@ function PositionRow({
 
 function AccountLedgerPanel({
   isLocked,
+  isHalted,
   onConfirmAction,
   onEditProtection,
 }: {
   isLocked: boolean;
+  isHalted: boolean;
   onConfirmAction: (action: PendingConfirm) => void;
   onEditProtection: (pos: Position) => void;
 }) {
@@ -645,24 +672,23 @@ function AccountLedgerPanel({
       </div>
 
       <TabsContent value="positions" className="flex-1 min-h-0 overflow-auto">
-        <table className="w-full min-w-max text-left text-[13px]">
-          <thead className="sticky top-0 z-10 bg-elevated text-xs text-muted border-b border-line">
+        <table className="w-full min-w-max text-left text-xs">
+          <thead className="sticky top-0 z-10 bg-elevated text-[11px] text-muted border-b border-line">
             <tr>
-              <th className="whitespace-nowrap px-3 py-2 font-medium">合约 / 方向</th>
-              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">数量</th>
-              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">开仓均价</th>
-              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">标记价格</th>
-              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">强平价</th>
-              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">保证金</th>
-              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">未实现盈亏 (ROE)</th>
-              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">止损 / 止盈</th>
-              <th className="sticky right-0 z-20 whitespace-nowrap bg-elevated px-3 py-2 text-right font-medium shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.45)]">操作</th>
+              <th className="whitespace-nowrap px-2 py-2 font-medium">合约 / 方向</th>
+              <th className="whitespace-nowrap px-2 py-2 text-right font-medium">数量</th>
+              <th className="whitespace-nowrap px-2 py-2 text-right font-medium">均价 / 标记价</th>
+              <th className="whitespace-nowrap px-2 py-2 text-right font-medium">强平价</th>
+              <th className="whitespace-nowrap px-2 py-2 text-right font-medium">保证金</th>
+              <th className="whitespace-nowrap px-2 py-2 text-right font-medium">未实现盈亏 (ROE)</th>
+              <th className="whitespace-nowrap px-2 py-2 text-right font-medium">止损 / 止盈</th>
+              <th className="sticky right-0 z-20 whitespace-nowrap bg-elevated px-2 py-2 text-right font-medium shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.45)]">操作</th>
             </tr>
           </thead>
           <tbody>
             {positions.length === 0 ? (
               <tr>
-                <td colSpan={9} className="py-10 text-center text-muted">
+                <td colSpan={8} className="py-10 text-center text-muted">
                   当前空仓，等待策略信号或右侧手动下单
                 </td>
               </tr>
@@ -672,6 +698,7 @@ function AccountLedgerPanel({
                   key={`${pos.symbol}:${pos.side}`}
                   pos={pos}
                   isLocked={isLocked}
+                  isHalted={isHalted}
                   onClose={(p) => onConfirmAction({ kind: "CLOSE", pos: p })}
                   onReverse={(p) => onConfirmAction({ kind: "REVERSE", pos: p })}
                   onEditProtection={onEditProtection}
@@ -857,14 +884,15 @@ function StrategyControlPane({ isLocked }: { isLocked: boolean }) {
   const strategies = useTradingStore((s) => s.strategies);
   const killSwitch = useTradingStore((s) => s.killSwitchState);
   const anyRunning = strategies.some((s) => s.running);
+  const isHalted = killSwitch.systemHalted || killSwitch.dailyBreakerActive;
 
   return (
     <div className="flex flex-1 flex-col gap-3">
       <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-canvas/70 px-2.5 py-2">
         <div className="flex items-center gap-2 text-xs">
           <span className="text-muted">状态</span>
-          <Badge variant={killSwitch.systemHalted ? "down" : anyRunning ? "up" : "muted"}>
-            {killSwitch.systemHalted ? "风控熔断" : anyRunning ? "运行中" : "已暂停"}
+          <Badge variant={isHalted ? "down" : anyRunning ? "up" : "muted"}>
+            {isHalted ? "风控熔断" : anyRunning ? "运行中" : "已暂停"}
           </Badge>
         </div>
         <Button
@@ -881,11 +909,14 @@ function StrategyControlPane({ isLocked }: { isLocked: boolean }) {
         </Button>
       </div>
 
-      {killSwitch.systemHalted ? (
+      {isHalted ? (
         <div className="space-y-2 rounded-md border border-down/40 bg-down/10 p-2.5 text-xs text-down">
           <div className="flex items-center gap-1.5">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-            <span>{killSwitch.haltReason || "系统已触发熔断锁死"}</span>
+            <span>
+              {killSwitch.haltReason ||
+                (killSwitch.dailyBreakerActive ? "单日亏损熔断已触发" : "系统已触发熔断锁死")}
+            </span>
           </div>
           <Button
             variant="sell"
@@ -965,6 +996,7 @@ function OrderEntryPane({
   fatFingerUsd,
   maxSingleOrderUsdt,
   isLocked,
+  isHalted,
 }: {
   activeSymbol: string;
   activeMarket: MarketType;
@@ -974,6 +1006,7 @@ function OrderEntryPane({
   fatFingerUsd: number;
   maxSingleOrderUsdt: number;
   isLocked: boolean;
+  isHalted: boolean;
 }) {
   const tickerLast = useMarketStore((s) => s.tickers[tickerKey(activeMarket, activeSymbol)]?.last);
   const availableBalance = useTradingStore((s) => s.balance.availableBalance);
@@ -984,6 +1017,8 @@ function OrderEntryPane({
   const [tpslEnabled, setTpslEnabled] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pendingFatFinger, setPendingFatFinger] = useState<{
+    symbol: string;
+    market: MarketType;
     values: OrderFormValues;
     notionalText: string;
   } | null>(null);
@@ -999,6 +1034,20 @@ function OrderEntryPane({
       slPrice: "",
     },
   });
+
+  // 切换交易对时清空价格、数量、TP/SL 并关闭大额确认框，防止串币误下单
+  useEffect(() => {
+    form.reset({
+      side: form.getValues("side"),
+      type: form.getValues("type"),
+      price: "",
+      quantity: "",
+      tpPrice: "",
+      slPrice: "",
+    });
+    setSizePct(0);
+    setPendingFatFinger(null);
+  }, [activeSymbol, activeMarket, form]);
 
   const watchSide = form.watch("side");
   const watchType = form.watch("type");
@@ -1034,13 +1083,17 @@ function OrderEntryPane({
     form.setValue("quantity", qty.toString(), { shouldValidate: true });
   };
 
-  const executeOrder = async (values: OrderFormValues) => {
+  const executeOrder = async (
+    values: OrderFormValues,
+    targetSymbol: string = activeSymbol,
+    targetMarket: MarketType = activeMarket
+  ) => {
     setSubmitting(true);
     try {
       await placeOrder({
         clientOrderId: makeClientOrderId(),
-        symbol: activeSymbol,
-        market: activeMarket,
+        symbol: targetSymbol,
+        market: targetMarket,
         side: values.side,
         type: values.type,
         quantity: toDec(values.quantity).toNumber(),
@@ -1053,7 +1106,7 @@ function OrderEntryPane({
         slPrice:
           tpslEnabled && toDec(values.slPrice).gt(0) ? toDec(values.slPrice).toNumber() : undefined,
       });
-      toast.success(`已提交 ${activeSymbol} ${values.side === "LONG" ? "开多" : "开空"} 委托`);
+      toast.success(`已提交 ${targetSymbol} ${values.side === "LONG" ? "开多" : "开空"} 委托`);
       form.setValue("quantity", "");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "下单失败");
@@ -1065,6 +1118,10 @@ function OrderEntryPane({
   const onSubmitOrder = form.handleSubmit(async (values) => {
     if (isSpot) {
       toast.error("现货标的暂不支持快捷下单，请切换至永续合约");
+      return;
+    }
+    if (isHalted) {
+      toast.error("系统已熔断，禁止开仓下单");
       return;
     }
     if (isLocked) {
@@ -1128,10 +1185,15 @@ function OrderEntryPane({
     }
 
     if (fatFingerUsd > 0 && notional.gt(fatFingerUsd)) {
-      setPendingFatFinger({ values, notionalText: formatUsdt(notional.toNumber()) });
+      setPendingFatFinger({
+        symbol: activeSymbol,
+        market: activeMarket,
+        values,
+        notionalText: formatUsdt(notional.toNumber()),
+      });
       return;
     }
-    await executeOrder(values);
+    await executeOrder(values, activeSymbol, activeMarket);
   });
 
   return (
@@ -1297,7 +1359,8 @@ function OrderEntryPane({
           variant={isSpot || isLocked ? "secondary" : watchSide === "LONG" ? "buy" : "sell"}
           className={cn(
             "w-full",
-            isLocked && "border-warn/45 bg-warn/15 text-warn opacity-100",
+            isHalted && "border-down/55 bg-down/15 text-down opacity-100",
+            !isHalted && isLocked && "border-warn/45 bg-warn/15 text-warn opacity-100",
             isSpot && !isLocked && "border-line-strong bg-elevated text-ink/75 opacity-100"
           )}
           disabled={isSpot || isLocked}
@@ -1305,6 +1368,11 @@ function OrderEntryPane({
         >
           {isSpot ? (
             "现货暂不支持下单"
+          ) : isHalted ? (
+            <>
+              <Lock className="h-3.5 w-3.5" />
+              系统已熔断，禁止开仓
+            </>
           ) : isLocked ? (
             <>
               <Lock className="h-3.5 w-3.5" />
@@ -1339,7 +1407,7 @@ function OrderEntryPane({
           {pendingFatFinger ? (
             <div className="mb-3 rounded border border-line bg-canvas p-3 text-sm space-y-1">
               <div className="num">
-                标的：<strong className="text-ink">{activeSymbol}</strong> · 方向：
+                标的：<strong className="text-ink">{pendingFatFinger.symbol}</strong> · 方向：
                 <strong className={pendingFatFinger.values.side === "LONG" ? "text-up" : "text-down"}>
                   {pendingFatFinger.values.side === "LONG" ? "开多" : "开空"}
                 </strong>
@@ -1358,9 +1426,9 @@ function OrderEntryPane({
               variant={pendingFatFinger?.values.side === "LONG" ? "buy" : "sell"}
               disabled={submitting}
               onClick={() => {
-                const payload = pendingFatFinger?.values;
+                const pending = pendingFatFinger;
                 setPendingFatFinger(null);
-                if (payload) void executeOrder(payload);
+                if (pending) void executeOrder(pending.values, pending.symbol, pending.market);
               }}
             >
               确认提交委托
@@ -1385,6 +1453,8 @@ export function TerminalPage() {
   const symbolPickerOpen = useSystemStore((s) => s.symbolPickerOpen);
   const setSymbolPickerOpen = useSystemStore((s) => s.setSymbolPickerOpen);
   const openOrdersCount = useTradingStore((s) => s.openOrders.length);
+  const systemHalted = useTradingStore((s) => s.killSwitchState.systemHalted);
+  const dailyBreakerActive = useTradingStore((s) => s.killSwitchState.dailyBreakerActive);
   const applySnapshot = useTradingStore((s) => s.applySnapshot);
 
   const [pickerInitialView, setPickerInitialView] = useState<"browse" | "manage">("browse");
@@ -1399,6 +1469,24 @@ export function TerminalPage() {
   const [editTp, setEditTp] = useState("");
   const [editError, setEditError] = useState("");
   const [editBusy, setEditBusy] = useState(false);
+
+  const liveEditingPosMark = useTradingStore((s) => {
+    if (!editingPos) return undefined;
+    return s.positions.find(
+      (p) => p.symbol === editingPos.symbol && p.side === editingPos.side
+    )?.markPrice;
+  });
+  const liveEditingTickerLast = useMarketStore((s) => {
+    if (!editingPos) return undefined;
+    return s.tickers[tickerKey("futures", editingPos.symbol)]?.last;
+  });
+  const editingMarkPrice = editingPos
+    ? liveEditingPosMark && liveEditingPosMark > 0
+      ? liveEditingPosMark
+      : liveEditingTickerLast && liveEditingTickerLast > 0
+        ? liveEditingTickerLast
+        : editingPos.markPrice
+    : 0;
 
   // 响应从回测页空态跳转过来的 ?picker=open（兼容旧参数 ?watchlist=open）
   useEffect(() => {
@@ -1440,7 +1528,9 @@ export function TerminalPage() {
     setIndicators({ ...DEFAULT_INDICATORS });
   }, []);
 
-  const isLocked = isUpstreamDegraded(wsStatus, health, mockMode);
+  const isConnectionLocked = isUpstreamDegraded(wsStatus, health, mockMode);
+  const isHalted = systemHalted || dailyBreakerActive;
+  const isOrderLocked = isConnectionLocked || isHalted;
 
   const settingsQuery = useQuery({
     queryKey: ["settings"],
@@ -1499,7 +1589,21 @@ export function TerminalPage() {
       toast.error(msg);
       return;
     }
-    const refPx = toDec(editingPos.markPrice > 0 ? editingPos.markPrice : editingPos.entryPrice);
+    const livePosMark = useTradingStore
+      .getState()
+      .positions.find(
+        (p) => p.symbol === editingPos.symbol && p.side === editingPos.side
+      )?.markPrice;
+    const liveTickerLast = useMarketStore.getState().tickers[
+      tickerKey("futures", editingPos.symbol)
+    ]?.last;
+    const freshestMark =
+      livePosMark && livePosMark > 0
+        ? livePosMark
+        : liveTickerLast && liveTickerLast > 0
+          ? liveTickerLast
+          : editingPos.markPrice;
+    const refPx = toDec(freshestMark > 0 ? freshestMark : editingPos.entryPrice);
     if (refPx.gt(0)) {
       if (editingPos.side === "LONG") {
         if (slDec.gt(0) && slDec.gte(refPx)) {
@@ -1566,7 +1670,12 @@ export function TerminalPage() {
   const handleConfirmAction = async () => {
     if (!confirmAction) return;
     if (confirmAction.kind === "REVERSE") {
-      if (isLocked) {
+      if (isHalted) {
+        toast.error("系统已熔断，禁止反手开新仓");
+        setConfirmAction(null);
+        return;
+      }
+      if (isConnectionLocked) {
         toast.error("行情或引擎状态异常，禁止反手开新仓");
         setConfirmAction(null);
         return;
@@ -1646,7 +1755,8 @@ export function TerminalPage() {
 
             <Panel defaultSize={32} minSize={18} className="min-h-0">
               <AccountLedgerPanel
-                isLocked={isLocked}
+                isLocked={isOrderLocked}
+                isHalted={isHalted}
                 onConfirmAction={setConfirmAction}
                 onEditProtection={handleOpenEditProtection}
               />
@@ -1680,7 +1790,7 @@ export function TerminalPage() {
             />
 
             {rightTab === "strategy" ? (
-              <StrategyControlPane isLocked={isLocked} />
+              <StrategyControlPane isLocked={isOrderLocked} />
             ) : (
               <OrderEntryPane
                 activeSymbol={activeSymbol}
@@ -1690,7 +1800,8 @@ export function TerminalPage() {
                 feeRate={feeRate}
                 fatFingerUsd={fatFingerUsd}
                 maxSingleOrderUsdt={maxSingleOrderUsdt}
-                isLocked={isLocked}
+                isLocked={isOrderLocked}
+                isHalted={isHalted}
               />
             )}
           </div>
@@ -1726,7 +1837,7 @@ export function TerminalPage() {
             {editingPos ? (
               <div className="rounded border border-line bg-canvas px-3 py-2 text-xs text-muted num">
                 开仓均价：<strong className="text-ink">{formatPrice(editingPos.entryPrice)}</strong> · 当前标记价：
-                <strong className="text-ink">{formatPrice(editingPos.markPrice)}</strong>
+                <strong className="text-ink">{formatPrice(editingMarkPrice)}</strong>
               </div>
             ) : null}
             <FormField label="止损价 SL">
@@ -1784,7 +1895,7 @@ export function TerminalPage() {
       >
         <DialogContent
           preventClose={confirmBusy}
-          className={isLocked || reverseFatFinger || reverseExceedsMax ? "border-warn/50" : undefined}
+          className={isOrderLocked || reverseFatFinger || reverseExceedsMax ? "border-warn/50" : undefined}
         >
           <DialogHeader>
             <DialogTitle>
@@ -1823,7 +1934,12 @@ export function TerminalPage() {
               ) : null}
             </div>
           ) : null}
-          {isLocked ? (
+          {isHalted && confirmAction?.kind === "REVERSE" ? (
+            <div className="mb-3 rounded border border-down/40 bg-down/10 p-2.5 text-xs text-down">
+              系统当前处于熔断状态，禁止执行反手开新仓。
+            </div>
+          ) : null}
+          {isConnectionLocked ? (
             <div className="mb-3 rounded border border-warn/40 bg-warn/10 p-2.5 text-xs text-warn">
               注意：当前行情流或引擎状态异常，指令将通过 REST 应急提交，可能存在成交滑点与状态回报延迟。
             </div>
@@ -1834,7 +1950,7 @@ export function TerminalPage() {
             </Button>
             <Button
               variant={confirmAction?.kind === "CANCEL" || confirmAction?.kind === "CANCEL_ALL" ? "warn" : "sell"}
-              disabled={confirmAction?.kind === "REVERSE" && reverseExceedsMax}
+              disabled={confirmAction?.kind === "REVERSE" && (reverseExceedsMax || isOrderLocked)}
               loading={confirmBusy}
               onClick={handleConfirmAction}
             >

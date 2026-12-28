@@ -446,14 +446,42 @@ function ensureMockStore(): void {
   }
 }
 
+let mockProfileSeq = 1;
+let mockActiveProfileId = "";
+let mockActiveS1Params: Record<string, number> = { ...MOCK_ACTIVE_S1_PARAMS };
+let mockDriftState: DriftStatus = {
+  level: "NORMAL",
+  riskScale: 1.0,
+  strategy: "s1_donchian",
+  mode: "PAPER",
+  triggers: [],
+  metrics: {
+    sampleTrades: 12,
+    rolling20WinRatePct: 41.7,
+    rolling15Pf: 1.32,
+    rolling20Pf: 1.32,
+    rolling20AvgR: 0.19,
+    consecutiveLosses: 2,
+    avgSlippageRate: 0.0009,
+    pageHinkleyScore: 1.12,
+    strategyDrawdownPct: 4.8,
+    negativeExpPValue: 0.68,
+    baselinePf: 1.25,
+    baselineMaxConsecLosses: 8,
+    baselineSlippageRate: 0.001,
+  },
+  baseline: { expectancyR: 0.17, profitFactor: 1.25, maxConsecutiveLosses: 8, assumedSlippageRate: 0.001 },
+  updatedAtTs: Date.now(),
+};
+
 export function getMockOptimizerMeta(): OptimizerMetaResponse {
   return {
     strategy: "s1_donchian",
     tunableParamSpecs: { ...MOCK_TUNABLE_SPECS },
     lockedRiskInvariants: { ...MOCK_LOCKED_RISK },
-    activeS1ProfileId: "",
-    activeS1ProfileStatus: "DEFAULT",
-    activeS1Params: { ...MOCK_ACTIVE_S1_PARAMS },
+    activeS1ProfileId: mockActiveProfileId,
+    activeS1ProfileStatus: mockActiveProfileId ? "ACTIVE" : "DEFAULT",
+    activeS1Params: { ...mockActiveS1Params },
     defaultPool: ["ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "SUIUSDT"],
   };
 }
@@ -516,7 +544,7 @@ export function cancelMockOptimizerSession(sessionId: string): { canceled: boole
 export function createMockOptimizerSession(req: CreateOptimizerSessionRequest): { sessionId: string; status: string } {
   ensureMockStore();
   const createdTs = Date.now();
-  const newId = `opt_mock_${new Date(createdTs).toISOString().replace(/[-:T.Z]/g, "").slice(0, 14)}`;
+  const newId = `opt_mock_${new Date(createdTs).toISOString().replace(/\D/g, "").slice(0, 14)}`;
   const maxRounds = req.maxRounds || 3;
   const created: OptimizerSessionDetail = {
     ...mockDetail,
@@ -603,18 +631,20 @@ export function createMockOptimizerSession(req: CreateOptimizerSessionRequest): 
   return { sessionId: newId, status: "RUNNING" };
 }
 
-export function unsealMockHoldout(): UnsealHoldoutResponse {
+export function unsealMockHoldout(sessionId?: string): UnsealHoldoutResponse {
+  ensureMockStore();
+  const target = (sessionId ? mockSessionDetails.get(sessionId) : undefined) ?? mockDetail;
   const hoMetrics = { totalReturnPct: 8.6, annualizedReturnPct: 21.4, maxDrawdownPct: 9.2, profitFactor: 1.29, sharpeRatio: 1.18, winRatePct: 38.9, closedTrades: 42 };
   const hoStress = { doubleSlippageReturnPct: 4.8, doubleSlippageProfitFactor: 1.13, withoutTop5PctTradesReturnPct: 2.9, withoutTop5PctProfitFactor: 1.07 };
   const profile: StrategyProfile = {
-    profileId: "s1_donchian_20261227_demo01",
+    profileId: `s1_donchian_${Date.now()}_demo${String(mockProfileSeq++).padStart(2, "0")}`,
     strategy: "s1_donchian",
     version: 1,
     status: "CANDIDATE",
     integrityOk: true,
-    sessionId: mockDetail.sessionId,
-    trialId: mockDetail.bestTrialId,
-    datasetFingerprint: mockDetail.datasetFingerprint,
+    sessionId: target.sessionId,
+    trialId: target.bestTrialId,
+    datasetFingerprint: target.datasetFingerprint,
     params: { dc_entry_period: 24, adx_threshold: 22, init_sl_atr_mult: 2.25, trailing_atr_mult: 3.0, ema_period: 200 },
     oosBaseline: { expectancyR: 0.17, stdR: 1.18, profitFactor: 1.25, winRatePct: 37.8, maxConsecutiveLosses: 8, oosMaxDrawdownPct: 13.8, assumedSlippageRate: 0.001 },
     holdoutSummary: { metrics: hoMetrics, stress: hoStress },
@@ -624,62 +654,78 @@ export function unsealMockHoldout(): UnsealHoldoutResponse {
   };
   mockProfiles = [profile, ...mockProfiles];
   const updated: OptimizerSessionDetail = {
-    ...mockDetail,
+    ...target,
     status: "PROMOTED",
     promotedProfileId: profile.profileId,
-    holdoutAudit: mockDetail.holdoutAudit
+    holdoutAudit: target.holdoutAudit
       ? {
-          ...mockDetail.holdoutAudit,
+          ...target.holdoutAudit,
           status: "CONSUMED",
           passed: true,
-          candidateTrialId: mockDetail.bestTrialId,
-          candidateParams: mockDetail.bestTrial?.params ?? {},
+          candidateTrialId: target.bestTrialId,
+          candidateParams: target.bestTrial?.params ?? {},
           holdoutMetrics: hoMetrics,
           holdoutStress: hoStress,
           unsealedAtTs: Date.now(),
         }
       : null,
   };
-  mockDetail = updated;
   mockSessionDetails.set(updated.sessionId, updated);
+  if (mockDetail.sessionId === updated.sessionId) {
+    mockDetail = updated;
+  }
   return {
-    sessionId: mockDetail.sessionId,
+    sessionId: updated.sessionId,
     passed: true,
     rejectReasons: [],
     holdoutMetrics: hoMetrics,
     holdoutStress: hoStress,
-    holdoutEquity: mockDetail.bestTrial?.equityCurve ?? [],
+    holdoutEquity: updated.bestTrial?.equityCurve ?? [],
     profile,
   };
 }
 
 export function getMockStrategyProfiles(): StrategyProfile[] {
-  return mockProfiles;
+  return mockProfiles.map((p) => ({ ...p }));
+}
+
+export function activateMockStrategyProfile(
+  profileId: string
+): { profile: StrategyProfile; engineSynced: boolean; syncWarning: string } {
+  const found = mockProfiles.find((p) => p.profileId === profileId);
+  if (!found) throw new Error("未找到 Mock 参数包");
+  const activatedAtTs = Date.now();
+  mockProfiles = mockProfiles.map((p) => {
+    if (p.profileId === profileId) {
+      return { ...p, status: "ACTIVE", activatedAtTs };
+    }
+    if (p.status === "ACTIVE") {
+      return { ...p, status: "CANDIDATE" };
+    }
+    return p;
+  });
+  mockActiveProfileId = profileId;
+  mockActiveS1Params = { ...found.params };
+  const activated: StrategyProfile = { ...found, status: "ACTIVE", activatedAtTs };
+  return { profile: activated, engineSynced: true, syncWarning: "" };
 }
 
 export function getMockDriftStatus(): DriftStatus {
   return {
+    ...mockDriftState,
+    triggers: [...mockDriftState.triggers],
+    metrics: { ...mockDriftState.metrics },
+    baseline: { ...mockDriftState.baseline },
+  };
+}
+
+export function resetMockDriftStatus(): DriftStatus {
+  mockDriftState = {
+    ...mockDriftState,
     level: "NORMAL",
     riskScale: 1.0,
-    strategy: "s1_donchian",
-    mode: "PAPER",
     triggers: [],
-    metrics: {
-      sampleTrades: 12,
-      rolling20WinRatePct: 41.7,
-      rolling15Pf: 1.32,
-      rolling20Pf: 1.32,
-      rolling20AvgR: 0.19,
-      consecutiveLosses: 2,
-      avgSlippageRate: 0.0009,
-      pageHinkleyScore: 1.12,
-      strategyDrawdownPct: 4.8,
-      negativeExpPValue: 0.68,
-      baselinePf: 1.25,
-      baselineMaxConsecLosses: 8,
-      baselineSlippageRate: 0.001,
-    },
-    baseline: { expectancyR: 0.17, profitFactor: 1.25, maxConsecutiveLosses: 8, assumedSlippageRate: 0.001 },
     updatedAtTs: Date.now(),
   };
+  return getMockDriftStatus();
 }

@@ -27,12 +27,21 @@ import {
 import { formatPrice, formatVolume, getPricePrecision } from "@/utils/format";
 import {
   calcBollingerBands,
+  calcBollingerTail,
   calcDonchian,
-  calcEMA,
-  calcMACD,
+  calcDonchianTail,
+  calcEMAWithState,
+  calcMACDWithState,
   calcSMA,
+  calcSMATail,
+  stepEmaState,
+  stepMacdState,
   toUtcSec,
+  type EmaLiveState,
+  type MacdLiveState,
 } from "@/utils/indicators";
+
+const MAX_LIVE_BARS = 1000;
 
 export interface ChartPriceLine {
   price: number;
@@ -85,6 +94,7 @@ interface KLineChartProps {
   priceLines?: ChartPriceLine[];
   markers?: SignalMarker[];
   live?: boolean;
+  fitTriggerKey?: string;
   onChartReady?: (handle: KLineChartHandle | null) => void;
 }
 
@@ -133,6 +143,7 @@ export function KLineChart({
   priceLines = [],
   markers = [],
   live = false,
+  fitTriggerKey,
   onChartReady,
 }: KLineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -146,6 +157,8 @@ export function KLineChart({
   const overlaySeriesRef = useRef<OverlaySeriesMap>({});
   const macdSeriesRef = useRef<MacdSeriesGroup | null>(null);
   const activePriceLinesRef = useRef<IPriceLine[]>([]);
+  const ema200StateRef = useRef<EmaLiveState | null>(null);
+  const macdStateRef = useRef<MacdLiveState | null>(null);
   const barsRef = useRef<KLineBar[]>([]);
   const barsBySecRef = useRef<Map<number, KLineBar>>(new Map());
   const latestBarRef = useRef<KLineBar | null>(null);
@@ -323,6 +336,8 @@ export function KLineChart({
       onChartReadyRef.current?.(null);
       overlaySeriesRef.current = {};
       macdSeriesRef.current = null;
+      ema200StateRef.current = null;
+      macdStateRef.current = null;
       activePriceLinesRef.current = [];
       markerApiRef.current = null;
       candleSeriesRef.current = null;
@@ -372,12 +387,12 @@ export function KLineChart({
       }))
     );
 
-    const fitKey = `${market ?? "any"}:${symbol.replace("/", "").toUpperCase()}:${interval}`;
+    const fitKey = `${market ?? "any"}:${symbol.replace("/", "").toUpperCase()}:${interval}:${fitTriggerKey ?? ""}`;
     if (bars.length > 0 && lastFitTargetRef.current !== fitKey) {
       lastFitTargetRef.current = fitKey;
       chart.timeScale().fitContent();
     }
-  }, [bars, symbol, market, interval, renderLegend, applyPricePrecision]);
+  }, [bars, symbol, market, interval, fitTriggerKey, renderLegend, applyPricePrecision]);
 
   // 2) 成交量显隐切换（不重建 K 线与副图）
   useEffect(() => {
@@ -426,22 +441,28 @@ export function KLineChart({
       return s;
     };
 
+    const srcBars = barsRef.current.length > 0 ? barsRef.current : bars;
+
     if (indicators.ma) {
-      nextOverlays.ma7 = addLine(calcSMA(bars, 7), theme.warn, 1);
-      nextOverlays.ma25 = addLine(calcSMA(bars, 25), "#a855f7", 1);
-      nextOverlays.ma99 = addLine(calcSMA(bars, 99), theme.accent, 1);
+      nextOverlays.ma7 = addLine(calcSMA(srcBars, 7), theme.warn, 1);
+      nextOverlays.ma25 = addLine(calcSMA(srcBars, 25), theme.ma25, 1);
+      nextOverlays.ma99 = addLine(calcSMA(srcBars, 99), theme.accent, 1);
     }
     if (indicators.ema200) {
-      nextOverlays.ema200 = addLine(calcEMA(bars, 200), theme.warn, 2);
+      const ema = calcEMAWithState(srcBars, 200);
+      ema200StateRef.current = ema.state;
+      nextOverlays.ema200 = addLine(ema.data, theme.warn, 2);
+    } else {
+      ema200StateRef.current = null;
     }
     if (indicators.boll) {
-      const bb = calcBollingerBands(bars, 20, 2);
+      const bb = calcBollingerBands(srcBars, 20, 2);
       nextOverlays.bbUpper = addLine(bb.upper, theme.accentSoft, 1, LineStyle.Dashed);
       nextOverlays.bbMiddle = addLine(bb.middle, theme.textSecondary, 1);
       nextOverlays.bbLower = addLine(bb.lower, theme.accentSoft, 1, LineStyle.Dashed);
     }
     if (indicators.dc20) {
-      const dc = calcDonchian(bars, 20);
+      const dc = calcDonchian(srcBars, 20);
       nextOverlays.dcHigh = addLine(dc.high, theme.up, 1, LineStyle.Dotted);
       nextOverlays.dcLow = addLine(dc.low, theme.down, 1, LineStyle.Dotted);
     }
@@ -455,7 +476,9 @@ export function KLineChart({
     const theme = themeRef.current;
 
     if (indicators.macd) {
-      const macd = calcMACD(bars);
+      const srcBars = barsRef.current.length > 0 ? barsRef.current : bars;
+      const macd = calcMACDWithState(srcBars);
+      macdStateRef.current = macd.state;
       if (macdSeriesRef.current) {
         macdSeriesRef.current.hist.setData(macd.hist);
         macdSeriesRef.current.dif.setData(macd.dif);
@@ -500,6 +523,7 @@ export function KLineChart({
       return;
     }
 
+    macdStateRef.current = null;
     if (macdSeriesRef.current) {
       const { hist, dif, dea } = macdSeriesRef.current;
       macdSeriesRef.current = null;
@@ -599,6 +623,10 @@ export function KLineChart({
         workingBars[workingBars.length - 1] = evt.bar;
       } else {
         workingBars.push(evt.bar);
+        if (workingBars.length > MAX_LIVE_BARS) {
+          const dropped = workingBars.shift();
+          if (dropped) barsBySecRef.current.delete(toUtcSec(dropped.ts));
+        }
       }
 
       barsBySecRef.current.set(t, evt.bar);
@@ -625,39 +653,56 @@ export function KLineChart({
 
         const overlays = overlaySeriesRef.current;
         if (overlays.ma7) {
-          const d = calcSMA(workingBars, 7);
-          if (d.length > 0) overlays.ma7.update(d[d.length - 1]);
+          const pt = calcSMATail(workingBars, 7);
+          if (pt) overlays.ma7.update(pt);
         }
         if (overlays.ma25) {
-          const d = calcSMA(workingBars, 25);
-          if (d.length > 0) overlays.ma25.update(d[d.length - 1]);
+          const pt = calcSMATail(workingBars, 25);
+          if (pt) overlays.ma25.update(pt);
         }
         if (overlays.ma99) {
-          const d = calcSMA(workingBars, 99);
-          if (d.length > 0) overlays.ma99.update(d[d.length - 1]);
+          const pt = calcSMATail(workingBars, 99);
+          if (pt) overlays.ma99.update(pt);
         }
         if (overlays.ema200) {
-          const d = calcEMA(workingBars, 200);
-          if (d.length > 0) overlays.ema200.update(d[d.length - 1]);
+          if (ema200StateRef.current) {
+            overlays.ema200.update(stepEmaState(ema200StateRef.current, t, evt.bar.close, 200));
+          } else if (workingBars.length >= 200) {
+            const ema = calcEMAWithState(workingBars, 200);
+            ema200StateRef.current = ema.state;
+            overlays.ema200.setData(ema.data);
+          }
         }
         if (overlays.bbUpper || overlays.bbMiddle || overlays.bbLower) {
-          const bb = calcBollingerBands(workingBars, 20, 2);
-          if (overlays.bbUpper && bb.upper.length > 0) overlays.bbUpper.update(bb.upper[bb.upper.length - 1]);
-          if (overlays.bbMiddle && bb.middle.length > 0) overlays.bbMiddle.update(bb.middle[bb.middle.length - 1]);
-          if (overlays.bbLower && bb.lower.length > 0) overlays.bbLower.update(bb.lower[bb.lower.length - 1]);
+          const bb = calcBollingerTail(workingBars, 20, 2);
+          if (bb) {
+            if (overlays.bbUpper) overlays.bbUpper.update(bb.upper);
+            if (overlays.bbMiddle) overlays.bbMiddle.update(bb.middle);
+            if (overlays.bbLower) overlays.bbLower.update(bb.lower);
+          }
         }
         if (overlays.dcHigh || overlays.dcLow) {
-          const dc = calcDonchian(workingBars, 20);
-          if (overlays.dcHigh && dc.high.length > 0) overlays.dcHigh.update(dc.high[dc.high.length - 1]);
-          if (overlays.dcLow && dc.low.length > 0) overlays.dcLow.update(dc.low[dc.low.length - 1]);
+          const dc = calcDonchianTail(workingBars, 20);
+          if (dc) {
+            if (overlays.dcHigh) overlays.dcHigh.update(dc.high);
+            if (overlays.dcLow) overlays.dcLow.update(dc.low);
+          }
         }
 
         const macdGroup = macdSeriesRef.current;
         if (macdGroup && indicatorsRef.current.macd) {
-          const macd = calcMACD(workingBars);
-          if (macd.hist.length > 0) macdGroup.hist.update(macd.hist[macd.hist.length - 1]);
-          if (macd.dif.length > 0) macdGroup.dif.update(macd.dif[macd.dif.length - 1]);
-          if (macd.dea.length > 0) macdGroup.dea.update(macd.dea[macd.dea.length - 1]);
+          if (macdStateRef.current) {
+            const step = stepMacdState(macdStateRef.current, t, evt.bar.close);
+            macdGroup.hist.update(step.hist);
+            macdGroup.dif.update(step.dif);
+            macdGroup.dea.update(step.dea);
+          } else if (workingBars.length >= 35) {
+            const macd = calcMACDWithState(workingBars);
+            macdStateRef.current = macd.state;
+            macdGroup.hist.setData(macd.hist);
+            macdGroup.dif.setData(macd.dif);
+            macdGroup.dea.setData(macd.dea);
+          }
         }
       } catch {
         // 忽略图表切换瞬间的乱序时间戳异常

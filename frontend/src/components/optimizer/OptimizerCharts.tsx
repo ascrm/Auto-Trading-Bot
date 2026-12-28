@@ -24,7 +24,7 @@ import type {
   OptimizerTrial,
 } from "@/types/optimizer";
 import { getChartTheme } from "@/utils/chartTheme";
-import { escapeHtml } from "@/utils/format";
+import { escapeHtml, formatTime } from "@/utils/format";
 
 echarts.use([
   BarChart,
@@ -107,6 +107,10 @@ export function WfaEvolutionCharts({
       return peak > 0 ? Number((-((peak - pt.equity) / peak) * 100).toFixed(2)) : 0;
     });
 
+    const xLabels = curve.map((c) =>
+      Number.isFinite(c.ts) && c.ts > 0 ? formatTime(c.ts) : c.time.slice(5, 16)
+    );
+
     chart.setOption(
       {
         backgroundColor: "transparent",
@@ -117,20 +121,20 @@ export function WfaEvolutionCharts({
           textStyle: { color: theme.textPrimary, fontSize: 12 },
         },
         grid: [
-          { left: 56, right: 20, top: 28, height: "54%" },
-          { left: 56, right: 20, top: "70%", height: "18%" },
+          { left: 60, right: 20, top: 28, height: "46%" },
+          { left: 60, right: 20, top: "71%", height: "19%" },
         ],
         xAxis: [
           {
             type: "category",
-            data: curve.map((c) => c.time.slice(5, 16)),
+            data: xLabels,
             axisLabel: { show: false },
             axisLine: { lineStyle: { color: theme.borderBase } },
           },
           {
             type: "category",
             gridIndex: 1,
-            data: curve.map((c) => c.time.slice(5, 16)),
+            data: xLabels,
             axisLabel: { color: theme.textSecondary, fontSize: 10 },
             axisLine: { lineStyle: { color: theme.borderBase } },
           },
@@ -138,7 +142,7 @@ export function WfaEvolutionCharts({
         yAxis: [
           {
             type: "value",
-            name: "OOS 净值(U)",
+            name: "OOS 净值 (USDT)",
             scale: true,
             nameTextStyle: { color: theme.textSecondary, fontSize: 11 },
             axisLabel: { color: theme.textSecondary, fontSize: 11 },
@@ -148,6 +152,8 @@ export function WfaEvolutionCharts({
             type: "value",
             gridIndex: 1,
             name: "回撤%",
+            nameGap: 6,
+            splitNumber: 2,
             max: 0,
             nameTextStyle: { color: theme.textSecondary, fontSize: 10 },
             axisLabel: { color: theme.textSecondary, fontSize: 10 },
@@ -208,7 +214,7 @@ export function WfaEvolutionCharts({
         grid: { left: 52, right: 52, top: 34, bottom: 32 },
         xAxis: {
           type: "category",
-          data: rounds.map((r) => `R${r.roundIndex}`),
+          data: rounds.map((r) => `R${r.roundIndex + 1}`),
           axisLabel: { color: theme.textSecondary, fontSize: 11 },
           axisLine: { lineStyle: { color: theme.borderBase } },
         },
@@ -416,7 +422,7 @@ export function PlateauHeatmapCharts({
           itemWidth: 10,
           itemHeight: 150,
           textStyle: { color: theme.textSecondary, fontSize: 10 },
-          inRange: { color: [theme.down, "#3b1d24", theme.bgElevated, "#0e3325", theme.up] },
+          inRange: { color: [theme.down, theme.heatDownMid, theme.bgElevated, theme.heatUpMid, theme.up] },
         },
         series: [
           {
@@ -585,6 +591,18 @@ export function AttributionCharts({
     const chart = regChart.inst.current;
     if (!chart) return;
     const theme = getChartTheme();
+    if (!regimes.length) {
+      chart.clear();
+      chart.setOption({
+        title: {
+          text: "暂无行情状态归因数据",
+          left: "center",
+          top: "middle",
+          textStyle: { color: theme.textSecondary, fontSize: 13, fontWeight: "normal" },
+        },
+      });
+      return;
+    }
     const labelMap: Record<string, string> = {
       UPTREND: "单边上涨",
       DOWNTREND: "单边下跌",
@@ -599,7 +617,7 @@ export function AttributionCharts({
           borderColor: theme.borderBase,
           textStyle: { color: theme.textPrimary, fontSize: 12 },
         },
-        grid: { left: 52, right: 44, top: 32, bottom: 28 },
+        grid: { left: 56, right: 44, top: 32, bottom: 28 },
         xAxis: {
           type: "category",
           data: regimes.map((r) => labelMap[r.regime] ?? r.regime),
@@ -608,7 +626,7 @@ export function AttributionCharts({
         yAxis: [
           {
             type: "value",
-            name: "净盈亏(U)",
+            name: "净盈亏 (USDT)",
             nameTextStyle: { color: theme.textSecondary, fontSize: 11 },
             axisLabel: { color: theme.textSecondary, fontSize: 11 },
             splitLine: { lineStyle: { color: theme.borderSubtle } },
@@ -624,7 +642,7 @@ export function AttributionCharts({
         ],
         series: [
           {
-            name: "净盈亏(USDT)",
+            name: "净盈亏 (USDT)",
             type: "bar",
             barMaxWidth: 32,
             data: regimes.map((r) => ({
@@ -650,6 +668,18 @@ export function AttributionCharts({
     const chart = symChart.inst.current;
     if (!chart) return;
     const theme = getChartTheme();
+    if (!symbols.length) {
+      chart.clear();
+      chart.setOption({
+        title: {
+          text: "暂无跨币种分布数据",
+          left: "center",
+          top: "middle",
+          textStyle: { color: theme.textSecondary, fontSize: 13, fontWeight: "normal" },
+        },
+      });
+      return;
+    }
     chart.setOption(
       {
         backgroundColor: "transparent",
@@ -674,7 +704,7 @@ export function AttributionCharts({
         },
         series: [
           {
-            name: "净盈亏(U)",
+            name: "净盈亏 (USDT)",
             type: "bar",
             data: symbols.map((s) => ({
               value: Number(s.netPnlUsdt.toFixed(2)),
@@ -691,15 +721,25 @@ export function AttributionCharts({
     const chart = costChart.inst.current;
     if (!chart) return;
     const theme = getChartTheme();
-    const items = cost
-      ? [
-          { name: "毛盈亏", val: cost.grossPnlUsdt, color: theme.accentSoft },
-          { name: "手续费", val: -Math.abs(cost.feeUsdt), color: theme.down },
-          { name: "滑点损耗", val: -Math.abs(cost.slippageUsdt), color: theme.warn },
-          { name: "资金费率净额", val: cost.fundingNetUsdt, color: cost.fundingNetUsdt >= 0 ? theme.up : theme.down },
-          { name: "净盈亏", val: cost.netPnlUsdt, color: cost.netPnlUsdt >= 0 ? theme.up : theme.down },
-        ]
-      : [];
+    if (!cost) {
+      chart.clear();
+      chart.setOption({
+        title: {
+          text: "暂无摩擦成本拆解数据",
+          left: "center",
+          top: "middle",
+          textStyle: { color: theme.textSecondary, fontSize: 13, fontWeight: "normal" },
+        },
+      });
+      return;
+    }
+    const items = [
+      { name: "毛盈亏", val: cost.grossPnlUsdt, color: theme.accentSoft },
+      { name: "手续费", val: -Math.abs(cost.feeUsdt), color: theme.down },
+      { name: "滑点损耗", val: -Math.abs(cost.slippageUsdt), color: theme.warn },
+      { name: "资金费率净额", val: cost.fundingNetUsdt, color: cost.fundingNetUsdt >= 0 ? theme.up : theme.down },
+      { name: "净盈亏", val: cost.netPnlUsdt, color: cost.netPnlUsdt >= 0 ? theme.up : theme.down },
+    ];
     chart.setOption(
       {
         backgroundColor: "transparent",

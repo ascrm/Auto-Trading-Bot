@@ -52,7 +52,9 @@ def _parse_ticker_channel(channel: str) -> tuple[str, str] | None:
 class _ClientState:
     ws: WebSocket
     subs: set[str] = field(default_factory=set)
-    queue: asyncio.Queue[str] = field(default_factory=lambda: asyncio.Queue(maxsize=256))
+    priority_queue: asyncio.Queue[str] = field(default_factory=lambda: asyncio.Queue(maxsize=256))
+    market_queue: asyncio.Queue[str] = field(default_factory=lambda: asyncio.Queue(maxsize=256))
+    wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     writer_task: asyncio.Task[Any] | None = None
 
 
@@ -100,23 +102,33 @@ class WebSocketHub:
         self._clients.clear()
 
     def _enqueue_client(self, state: _ClientState, payload_text: str, *, droppable: bool = True) -> None:
-        if state.queue.full():
-            if not droppable:
-                return
+        target_q = state.market_queue if droppable else state.priority_queue
+        if target_q.full():
+            # 满队时淘汰队首旧消息并保留最新消息，严禁丢弃当前风控告警/账户快照/心跳
             try:
-                state.queue.get_nowait()
+                target_q.get_nowait()
             except asyncio.QueueEmpty:
                 pass
         try:
-            state.queue.put_nowait(payload_text)
+            target_q.put_nowait(payload_text)
         except asyncio.QueueFull:
             pass
+        state.wakeup.set()
 
     async def _client_writer_loop(self, state: _ClientState) -> None:
         ws = state.ws
         try:
             while True:
-                text = await state.queue.get()
+                if not state.priority_queue.empty():
+                    text = state.priority_queue.get_nowait()
+                elif not state.market_queue.empty():
+                    text = state.market_queue.get_nowait()
+                else:
+                    state.wakeup.clear()
+                    if not state.priority_queue.empty() or not state.market_queue.empty():
+                        continue
+                    await state.wakeup.wait()
+                    continue
                 await asyncio.wait_for(ws.send_text(text), timeout=2.0)
         except asyncio.CancelledError:
             raise

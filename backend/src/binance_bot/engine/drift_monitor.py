@@ -8,7 +8,9 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from binance_bot.bus.base import PUB_RISK, SNAP_DRIFT, BusAdapter
+import aiosqlite
+
+from binance_bot.bus.base import PUB_LOG, PUB_RISK, SNAP_DRIFT, BusAdapter
 from binance_bot.data.repository import TradingRepository
 from binance_bot.logging_setup import get_logger
 
@@ -51,6 +53,7 @@ class PerformanceDriftMonitor:
             "baseline": self.baseline,
             "updatedAtTs": int(time.time() * 1000),
             "l2StreakLosses": 0,
+            "resetAtTs": 0,
         }
 
     def _state_key(self) -> str:
@@ -85,7 +88,8 @@ class PerformanceDriftMonitor:
         await self.bus.set_snapshot(SNAP_DRIFT, self.state)
 
     async def reset(self) -> dict[str, Any]:
-        """人工复盘确认后重置 L2/L3 降仓与停策略状态。"""
+        """人工复盘确认后重置 L2/L3 降仓与停策略状态，并记录统计水位防止立即回弹。"""
+        now_ms = int(time.time() * 1000)
         self.state = {
             "level": "NORMAL",
             "riskScale": 1.0,
@@ -94,8 +98,9 @@ class PerformanceDriftMonitor:
             "triggers": [],
             "metrics": self.state.get("metrics") or {},
             "baseline": self.baseline,
-            "updatedAtTs": int(time.time() * 1000),
+            "updatedAtTs": now_ms,
             "l2StreakLosses": 0,
+            "resetAtTs": now_ms,
         }
         await self._persist()
         return dict(self.state)
@@ -114,15 +119,16 @@ class PerformanceDriftMonitor:
     async def evaluate_once(self) -> dict[str, Any]:
         """查询真实 closed_pnl / fills，执行三级退化判定。"""
         conn = self.repo._require_conn()
+        reset_at_ts = int(self.state.get("resetAtTs") or 0)
         cur = await conn.execute(
             """
             SELECT net_pnl, gross_pnl, fee_total, entry_price, exit_price, quantity, close_ts_ms
             FROM closed_pnl
-            WHERE mode = ? AND strategy = ?
+            WHERE mode = ? AND strategy = ? AND close_ts_ms > ?
             ORDER BY close_ts_ms DESC, id DESC
             LIMIT 40
             """,
-            (self.mode, self.strategy),
+            (self.mode, self.strategy, reset_at_ts),
         )
         rows = [dict(r) for r in await cur.fetchall()]
         # 转为正序便于计算连亏与单侧 Page-Hinkley 统计量
@@ -164,35 +170,41 @@ class PerformanceDriftMonitor:
             r_approx.append(float(x["net_pnl"]) / est_r_usdt)
 
         # 单侧 Page-Hinkley 漂移检测（捕捉缓慢 Alpha 衰减）
-        delta = b_exp_r - 0.5 * b_std_r
+        delta = max(0.0, b_exp_r - 0.15)
         ph_sum = 0.0
         ph_max = 0.0
         for rv in r_approx:
             ph_sum = max(0.0, ph_sum + (delta - rv))
             ph_max = max(ph_max, ph_sum)
 
-        # 近似策略累计净值回撤（按相对峰值百分比估测，以 500U 起始做基准参考）
+        # 使用当前模式真实账户净值作为回撤分母，避免 500U 硬编码误停大资金账户
+        latest_eq_snap = await self.repo.get_latest_equity_snapshot(self.mode)
+        saved_risk = await self.repo.get_state(f"risk_state:{self.mode}")
+        peak_eq_state = float(saved_risk.get("peak_equity") or 0.0) if isinstance(saved_risk, dict) else 0.0
+        latest_eq = float(latest_eq_snap["totalEquity"]) if latest_eq_snap else 0.0
+        total_win_pnl = sum(float(x["net_pnl"]) for x in chrono)
+        eq_candidates = [v for v in (latest_eq - total_win_pnl, peak_eq_state, latest_eq) if v > 0]
+        eq_base = max(100.0, *eq_candidates) if eq_candidates else 500.0
         cum_pnl = 0.0
         peak_pnl = 0.0
         strat_dd_pct = 0.0
-        eq_base = 500.0
         for x in chrono:
             cum_pnl += float(x["net_pnl"])
             peak_pnl = max(peak_pnl, cum_pnl)
             denom = max(eq_base, eq_base + peak_pnl)
             strat_dd_pct = max(strat_dd_pct, (peak_pnl - cum_pnl) / denom * 100.0)
 
-        # 真实滑点估算（若订单表存在参考价则对比 fills 成交均价）
+        # 真实滑点估算（对比 fills 成交均价与 orders.signal_price 参考价）
         slip_cur = await conn.execute(
             """
-            SELECT f.price AS fill_price, o.price AS ref_price
+            SELECT f.price AS fill_price, o.signal_price AS ref_price
             FROM fills f
             LEFT JOIN orders o ON o.client_order_id = f.client_order_id
-            WHERE f.mode = ? AND f.strategy = ? AND o.order_type = 'MARKET' AND o.price > 0
+            WHERE f.mode = ? AND f.strategy = ? AND o.order_type = 'MARKET' AND o.signal_price > 0 AND f.ts_ms > ?
             ORDER BY f.ts_ms DESC, f.id DESC
             LIMIT 10
             """,
-            (self.mode, self.strategy),
+            (self.mode, self.strategy, reset_at_ts),
         )
         slip_samples: list[float] = []
         for srow in await slip_cur.fetchall():
@@ -254,7 +266,7 @@ class PerformanceDriftMonitor:
             l2_triggers.append(f"近 20 笔 PF={pf_20:.2f} < 0.70")
         if consec_losses >= math.ceil(1.4 * b_mcl):
             l2_triggers.append(f"当前连亏 {consec_losses} 笔 >= 降仓线 {math.ceil(1.4 * b_mcl)} 笔")
-        if ph_max >= 4.5:
+        if len(r_approx) >= 10 and ph_max >= 4.5:
             l2_triggers.append(f"Page-Hinkley 负向漂移累计 {ph_max:.2f} >= 4.5")
         if strat_dd_pct > 12.0:
             l2_triggers.append(f"策略累计回撤 {strat_dd_pct:.2f}% > 12.0%")
@@ -299,7 +311,17 @@ class PerformanceDriftMonitor:
             elif new_level == "WARN":
                 await self._emit_alert("DRIFT_L1_WARN", "WARN", f"[{self.strategy}] L1 退化预警：{summary}")
             else:
-                await self._emit_alert("DRIFT_RECOVERED", "INFO", f"[{self.strategy}] 退化预警已自动解除")
+                await self.bus.publish(
+                    PUB_LOG,
+                    {
+                        "id": f"drift-rec-{int(time.time() * 1000)}",
+                        "ts": int(time.time() * 1000),
+                        "level": "INFO",
+                        "category": "drift",
+                        "symbol": "",
+                        "message": f"[{self.strategy}] 退化预警已自动解除",
+                    },
+                )
 
         return dict(self.state)
 
@@ -309,6 +331,6 @@ class PerformanceDriftMonitor:
                 await self.evaluate_once()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, aiosqlite.Error) as exc:
                 self._logger.warning("drift_monitor_error", error=str(exc))
             await asyncio.sleep(300.0)

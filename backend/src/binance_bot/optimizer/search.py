@@ -72,7 +72,7 @@ def build_s1_params(overrides: dict[str, int | float] | None = None) -> S1Params
             continue
         raw = float(overrides[k])
         clamped = max(float(spec["hardMin"]), min(float(spec["hardMax"]), raw))
-        allowed[k] = int(round(clamped)) if spec["isInt"] else round(clamped, 6)
+        allowed[k] = round(clamped) if spec["isInt"] else round(clamped, 6)
     return S1Params(**allowed)
 
 
@@ -101,10 +101,10 @@ def _discrete_values(spec: dict[str, Any]) -> list[int | float]:
         v = lo + idx * step
         if v > hi + 1e-9:
             break
-        vals.append(int(round(v)) if is_int else round(v, 6))
+        vals.append(round(v) if is_int else round(v, 6))
         idx += 1
     if not vals:
-        vals.append(int(round(lo)) if is_int else round(lo, 6))
+        vals.append(round(lo) if is_int else round(lo, 6))
     return vals
 
 
@@ -130,7 +130,7 @@ def sample_candidates(
     target = min(max(1, int(n_trials)), max_combos)
 
     try:
-        import optuna  # type: ignore[import-not-found]
+        import optuna
 
         optuna.logging.set_verbosity(optuna.logging.WARNING)
         sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True)
@@ -205,26 +205,26 @@ def sample_candidates(
         rng.shuffle(order)
         buckets[n] = order
     for i in range(target):
-        cand: dict[str, int | float] = {}
+        lhs_cand: dict[str, int | float] = {}
         for n in names:
             vals = domain[n]
             frac = (buckets[n][i] + rng.random()) / float(target)
-            idx = min(len(vals) - 1, int(math.floor(frac * len(vals))))
-            cand[n] = vals[idx]
-        key = _param_key(cand, names)
+            idx = min(len(vals) - 1, math.floor(frac * len(vals)))
+            lhs_cand[n] = vals[idx]
+        key = _param_key(lhs_cand, names)
         if key not in seen:
             seen.add(key)
-            out.append(cand)
+            out.append(lhs_cand)
 
     # 若发生去重缩减则随机补齐
     for _ in range(target * 6):
         if len(out) >= target:
             break
-        cand = {n: rng.choice(domain[n]) for n in names}
-        key = _param_key(cand, names)
+        rand_cand = {n: rng.choice(domain[n]) for n in names}
+        key = _param_key(rand_cand, names)
         if key not in seen:
             seen.add(key)
-            out.append(cand)
+            out.append(rand_cand)
     return out
 
 
@@ -236,7 +236,7 @@ def _snap_to_step(val: float, *, hard_min: float, hard_max: float, step: float, 
     clamped = max(hard_min, min(hard_max, val))
     snapped = hard_min + round((clamped - hard_min) / step) * step
     snapped = max(hard_min, min(hard_max, snapped))
-    return int(round(snapped)) if is_int else round(snapped, 4)
+    return round(snapped) if is_int else round(snapped, 4)
 
 
 def apply_search_space_override(
@@ -248,7 +248,7 @@ def apply_search_space_override(
     if not override:
         return space, []
     if not isinstance(override, dict):
-        raise ValueError("searchSpaceOverride 必须为对象映射")
+        raise TypeError("searchSpaceOverride 必须为对象映射")
 
     diffs: list[dict[str, Any]] = []
     for key, raw_range in override.items():

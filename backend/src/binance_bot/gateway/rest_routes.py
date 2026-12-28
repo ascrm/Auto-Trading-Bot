@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from typing import Any, Literal
 
 import aiohttp
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import StreamingResponse
 
-from binance_bot.bus.base import SNAP_ACCOUNT, SNAP_DRIFT, SNAP_HEALTH
+from binance_bot.bus.base import SNAP_ACCOUNT, SNAP_HEALTH
 from binance_bot.config.schemas import (
     BacktestResultDTO,
     BacktestRunRequest,
@@ -30,13 +28,17 @@ from binance_bot.config.schemas import (
     SettingsResponse,
     SettingsUpdateRequest,
     StrategyControlRequest,
+    SyncS2ArchiveRequest,
+    SyncS2ArchiveResponse,
     TestConnectionResponse,
+    TestLlmResponse,
     TradingSnapshotDTO,
     UpdateProtectionRequest,
     WatchlistStateResponse,
     WatchlistStateUpdateRequest,
 )
 from binance_bot.config.settings import (
+    ALLOWED_MODES,
     flatten_watchlist_groups,
     is_masked_secret,
     load_config,
@@ -48,6 +50,7 @@ from binance_bot.config.settings import (
     to_binance_symbol,
     update_env_file,
     validate_config,
+    validate_http_url,
     validate_watchlist,
     validate_watchlist_groups,
     validate_watchlist_tags,
@@ -57,46 +60,33 @@ from binance_bot.engine.notifier import AlertNotifier
 from binance_bot.execution.binance_broker import BinanceBroker
 from binance_bot.execution.binance_rest import BinanceRestClient
 from binance_bot.execution.rate_limiter import BinanceRateLimiter
-from binance_bot.logging_setup import get_logger
-from binance_bot.optimizer.chat_agent import QuantChatAgent
+from binance_bot.gateway.route_deps import ApiError
+from binance_bot.gateway.route_deps import load_cfg as _load_cfg
+from binance_bot.gateway.route_deps import load_env as _load_env
+from binance_bot.gateway.route_deps import repo_or_none as _repo_or_none
+from binance_bot.gateway.route_deps import send_engine_cmd as _send_engine_cmd
+from binance_bot.gateway.route_deps import state_of as _state
+from binance_bot.gateway.routes_agent import agent_router
+from binance_bot.gateway.routes_optimizer import optimizer_router
+from binance_bot.logging_setup import get_logger, redact_text
 from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
-from binance_bot.optimizer.vault import HoldoutVaultError, RiskInvariantGuard
 
 router = APIRouter(prefix="/api/v1")
+router.include_router(optimizer_router)
+router.include_router(agent_router)
 _logger = get_logger("gateway.rest_routes")
+_bg_cleanup_tasks: set[asyncio.Task[Any]] = set()
 
 
-class ApiError(Exception):
-    """统一业务异常，序列化为 {code, message, detail}。"""
-
-    def __init__(
-        self, status_code: int, code: str, message: str, detail: dict[str, Any] | None = None
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.code = code
-        self.message = message
-        self.detail = detail or {}
-
-
-def _state(request: Request) -> Any:
-    return request.app.state
-
-
-def _repo_or_none(request: Request | None) -> Any:
-    if request is None:
-        return None
-    app = getattr(request, "app", None)
-    state = getattr(app, "state", None)
-    return getattr(state, "repo", None)
-
-
-async def _load_cfg(request: Request | None = None) -> Any:
-    fallback = await asyncio.to_thread(load_config)
-    repo = _repo_or_none(request)
-    if repo is not None:
-        return await repo.ensure_bot_config_seeded(fallback)
-    return fallback
+async def _close_rest_later(rest: BinanceRestClient, delay_sec: float = 5.0) -> None:
+    try:
+        await asyncio.sleep(delay_sec)
+        await rest.close()
+    except asyncio.CancelledError:
+        await rest.close()
+        raise
+    except (OSError, RuntimeError) as exc:
+        _logger.debug("delayed_rest_close_failed", error=str(exc))
 
 
 async def _resolve_watchlist_state(
@@ -121,8 +111,18 @@ async def _resolve_watchlist_state(
     }
 
 
-async def _load_env() -> Any:
-    return await asyncio.to_thread(load_env_settings)
+__all__ = [
+    "ApiError",
+    "_load_cfg",
+    "_load_env",
+    "get_health",
+    "get_watchlist",
+    "router",
+    "run_backtest",
+    "save_config",
+    "update_settings",
+    "update_watchlist",
+]
 
 
 @router.get("/system/health", response_model=HealthResponse)
@@ -325,18 +325,6 @@ async def get_trading_snapshot(request: Request) -> dict[str, Any]:
     }
 
 
-async def _send_engine_cmd(
-    request: Request, action: str, payload: dict[str, Any] | None = None, timeout: float = 8.0
-) -> dict[str, Any]:
-    try:
-        reply = await _state(request).bus.send_command(action, payload, timeout=timeout)
-    except TimeoutError as exc:
-        raise ApiError(504, "ENGINE_TIMEOUT", str(exc)) from exc
-    if not reply.ok:
-        raise ApiError(400, reply.error_code or "ENGINE_REJECTED", reply.error_message or "引擎拒绝请求")
-    return reply.data
-
-
 @router.post("/trading/orders", response_model=PlaceOrderResponseDTO)
 async def place_order(body: PlaceOrderRequest, request: Request) -> dict[str, Any]:
     return await _send_engine_cmd(request, "PLACE_ORDER", body.model_dump())
@@ -537,12 +525,20 @@ async def records_summary(
     cfg = await _load_cfg(request)
     eff_mode = (mode or cfg.mode).upper()
     snap = await st.bus.get_snapshot(SNAP_ACCOUNT)
-    if snap and snap.get("balance"):
+    if snap and str(snap.get("mode") or "").upper() == eff_mode and snap.get("balance"):
         total_eq = float(snap["balance"].get("totalEquity") or 0.0)
         avail = float(snap["balance"].get("availableBalance") or 0.0)
     else:
-        total_eq = cfg.paper_initial_usdt
-        avail = cfg.paper_initial_usdt
+        latest = await st.repo.get_latest_equity_snapshot(eff_mode)
+        if latest is not None:
+            total_eq = float(latest["totalEquity"])
+            avail = float(latest["availableBalance"])
+        elif eff_mode == "PAPER":
+            total_eq = cfg.paper_initial_usdt
+            avail = cfg.paper_initial_usdt
+        else:
+            total_eq = 0.0
+            avail = 0.0
     return await st.repo.get_records_summary(
         total_equity=total_eq, available_balance=avail, mode=eff_mode
     )
@@ -640,6 +636,7 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
     )
 
     merged = current_cfg.model_dump(mode="json")
+    raw_config_mode = body.config.get("mode") if body.config else None
     if body.config:
         merged.update(body.config)
     if repo is not None and not wl_keys_provided:
@@ -647,24 +644,52 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
         merged["watchlist"] = current_wl["items"]
         merged["watchlist_tags"] = current_wl["tags"]
         merged["watchlist_groups"] = current_wl["groups"]
-    if body.mode:
-        if body.mode == "LIVE" and current_cfg.mode != "LIVE":
-            if (body.confirmLiveText or "").strip().upper() != "LIVE":
-                raise ApiError(400, "LIVE_CONFIRM_REQUIRED", "切换实盘模式须输入确认词 LIVE")
-            eff_api_key = (
-                (body.apiKey or "").strip() if _should_update_secret(body.apiKey) else env.binance_api_key.strip()
-            )
-            eff_api_secret = (
-                (body.apiSecret or "").strip()
-                if _should_update_secret(body.apiSecret)
-                else env.binance_api_secret.strip()
-            )
-            if not eff_api_key or not eff_api_secret:
-                raise ApiError(400, "LIVE_CREDENTIALS_REQUIRED", "切换实盘前必须先配置有效的实盘 API Key 和 Secret")
-            cur_snap = await _state(request).bus.get_snapshot(SNAP_ACCOUNT)
-            if cur_snap and cur_snap.get("positions"):
-                raise ApiError(400, "OPEN_POSITIONS_EXIST", "当前模式仍有未平仓位，请先全部平仓后再切换实盘")
-        merged["mode"] = body.mode
+
+    # 统一解析目标运行模式，禁止 body.config.mode 绕过实盘三重守卫
+    target_mode = str(body.mode or raw_config_mode or current_cfg.mode).strip().upper()
+    if target_mode not in ALLOWED_MODES:
+        raise ApiError(400, "INVALID_MODE", f"不支持的运行模式: {target_mode}")
+    if target_mode == "LIVE" and current_cfg.mode != "LIVE":
+        if (body.confirmLiveText or "").strip().upper() != "LIVE":
+            raise ApiError(400, "LIVE_CONFIRM_REQUIRED", "切换实盘模式须输入确认词 LIVE")
+        eff_api_key = (
+            (body.apiKey or "").strip() if _should_update_secret(body.apiKey) else env.binance_api_key.strip()
+        )
+        eff_api_secret = (
+            (body.apiSecret or "").strip()
+            if _should_update_secret(body.apiSecret)
+            else env.binance_api_secret.strip()
+        )
+        if not eff_api_key or not eff_api_secret:
+            raise ApiError(400, "LIVE_CREDENTIALS_REQUIRED", "切换实盘前必须先配置有效的实盘 API Key 和 Secret")
+        cur_snap = await _state(request).bus.get_snapshot(SNAP_ACCOUNT)
+        has_open_pos = bool(cur_snap and cur_snap.get("positions"))
+        if not has_open_pos and repo is not None:
+            has_open_pos = bool(await repo.get_positions(current_cfg.mode))
+        if has_open_pos:
+            raise ApiError(400, "OPEN_POSITIONS_EXIST", "当前模式仍有未平仓位，请先全部平仓后再切换实盘")
+    merged["mode"] = target_mode
+
+    # 禁止通过 PUT /settings 直接写入未经完整性验签的 active_s1_profile_id
+    if body.config and "active_s1_profile_id" in body.config:
+        req_pid = str(body.config.get("active_s1_profile_id") or "").strip()
+        if req_pid and req_pid != str(current_cfg.active_s1_profile_id or "").strip():
+            if repo is None:
+                raise ApiError(400, "PROFILE_VERIFY_UNAVAILABLE", "当前环境无法校验策略参数包签名")
+            try:
+                await StrategyProfileStore(repo).load_and_verify_profile(req_pid)
+            except FileNotFoundError as exc:
+                raise ApiError(404, "PROFILE_NOT_FOUND", str(exc)) from exc
+            except ProfileTamperedError as exc:
+                raise ApiError(403, "PROFILE_TAMPERED", str(exc)) from exc
+            except ValueError as exc:
+                raise ApiError(400, "INVALID_PROFILE_ID", str(exc)) from exc
+
+    if body.optLlmBaseUrl is not None:
+        try:
+            validate_http_url(body.optLlmBaseUrl, "OPT_LLM_BASE_URL")
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_LLM_URL", str(exc)) from exc
 
     try:
         new_cfg = validate_config(merged)
@@ -704,8 +729,8 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
         env_updates["OPT_LLM_MODEL"] = body.optLlmModel.strip()
     if body.optLlmTimeoutSec is not None:
         env_updates["OPT_LLM_TIMEOUT_SEC"] = str(int(body.optLlmTimeoutSec))
-    if body.mode:
-        env_updates["RUN_MODE"] = body.mode
+    if body.mode or target_mode != current_cfg.mode:
+        env_updates["RUN_MODE"] = target_mode
 
     if env_updates:
         await asyncio.to_thread(update_env_file, env_updates)
@@ -728,7 +753,9 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> dict
         st.backtest_manager.rest = new_rest
     if hasattr(st, "optimizer_manager") and st.optimizer_manager is not None:
         st.optimizer_manager.rest = new_rest
-    await old_rest.close()
+    cleanup_task = asyncio.create_task(_close_rest_later(old_rest, 5.0), name="rest-delayed-close")
+    _bg_cleanup_tasks.add(cleanup_task)
+    cleanup_task.add_done_callback(_bg_cleanup_tasks.discard)
 
     webhook_to_push = env_updates.get("NOTIFY_WEBHOOK_URL", env.notify_webhook_url)
     engine_synced = True
@@ -809,11 +836,14 @@ async def test_connection(request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/market/sync-s2-archive")
-async def sync_s2_archive(body: dict[str, Any], request: Request) -> dict[str, Any]:
+@router.post("/market/sync-s2-archive", response_model=SyncS2ArchiveResponse)
+async def sync_s2_archive(body: SyncS2ArchiveRequest, request: Request) -> dict[str, Any]:
     st = _state(request)
-    symbol = to_binance_symbol(str(body.get("symbol") or ""))
-    days = max(7, min(int(body.get("days") or 90), 180))
+    try:
+        symbol = to_binance_symbol(body.symbol)
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_SYMBOL", str(exc)) from exc
+    days = body.days
     now_ms = int(time.time() * 1000)
     start_ms = now_ms - days * 86_400_000
     env = await _load_env()
@@ -828,312 +858,67 @@ async def sync_s2_archive(body: dict[str, Any], request: Request) -> dict[str, A
     }
 
 
-@router.post("/settings/test-llm")
+@router.post("/settings/test-llm", response_model=TestLlmResponse)
 async def test_llm_connection() -> dict[str, Any]:
     env = await _load_env()
-    base_url = env.opt_llm_base_url.strip().rstrip("/")
+    raw_base_url = env.opt_llm_base_url.strip().rstrip("/")
+    masked_base_url = mask_url_credentials(raw_base_url)
     api_key = env.opt_llm_api_key.strip()
     model = env.opt_llm_model.strip() or "deepseek-chat"
-    if not base_url or not api_key:
+    if not raw_base_url or not api_key:
         return {
             "ok": False,
-            "baseUrl": base_url,
+            "baseUrl": masked_base_url,
             "model": model,
             "rttMs": None,
             "message": "尚未保存 OPT_LLM_BASE_URL 或 OPT_LLM_API_KEY",
         }
-    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    try:
+        safe_base = validate_http_url(raw_base_url, "OPT_LLM_BASE_URL").rstrip("/")
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "baseUrl": masked_base_url,
+            "model": model,
+            "rttMs": None,
+            "message": str(exc),
+        }
+    url = safe_base if safe_base.endswith("/chat/completions") else f"{safe_base}/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": "Reply OK"}],
         "max_tokens": 8,
     }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    proxy = env.effective_proxy or None
     t0 = time.monotonic()
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-            async with session.post(url, headers=headers, json=payload) as resp:
-                rtt_ms = round((time.monotonic() - t0) * 1000.0, 1)
-                text = await resp.text()
-                if resp.status >= 400:
-                    return {
-                        "ok": False,
-                        "baseUrl": base_url,
-                        "model": model,
-                        "rttMs": rtt_ms,
-                        "message": f"HTTP {resp.status}: {text[:180]}",
-                    }
+        async with (
+            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session,
+            session.post(url, headers=headers, json=payload, proxy=proxy) as resp,
+        ):
+            rtt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            text = await resp.text()
+            if resp.status >= 400:
                 return {
-                    "ok": True,
-                    "baseUrl": base_url,
+                    "ok": False,
+                    "baseUrl": masked_base_url,
                     "model": model,
                     "rttMs": rtt_ms,
-                    "message": f"连接成功，模型 {model} 响应正常（{rtt_ms}ms）",
+                    "message": f"HTTP {resp.status}: {redact_text(text)[:180]}",
                 }
+            return {
+                "ok": True,
+                "baseUrl": masked_base_url,
+                "model": model,
+                "rttMs": rtt_ms,
+                "message": f"连接成功，模型 {model} 响应正常（{rtt_ms}ms）",
+            }
     except (aiohttp.ClientError, TimeoutError, OSError) as exc:
         return {
             "ok": False,
-            "baseUrl": base_url,
+            "baseUrl": masked_base_url,
             "model": model,
             "rttMs": None,
-            "message": f"请求失败: {exc}",
+            "message": f"请求失败: {redact_text(str(exc))[:180]}",
         }
-
-
-@router.post("/optimizer/sessions")
-async def create_optimizer_session(body: dict[str, Any], request: Request) -> dict[str, Any]:
-    st = _state(request)
-    cfg = await _load_cfg(request)
-    try:
-        return await st.optimizer_manager.start_session(body, cfg)
-    except ValueError as exc:
-        raise ApiError(400, "INVALID_OPTIMIZER_PARAMS", str(exc)) from exc
-    except (RuntimeError, OSError) as exc:
-        raise ApiError(500, "OPTIMIZER_START_FAILED", f"启动优化会话失败: {exc}") from exc
-
-
-@router.get("/optimizer/meta")
-async def get_optimizer_meta(request: Request) -> dict[str, Any]:
-    st = _state(request)
-    cfg = await _load_cfg(request)
-    return await st.optimizer_manager.get_meta(cfg)
-
-
-@router.get("/optimizer/sessions")
-async def list_optimizer_sessions(
-    request: Request, limit: int = Query(30, ge=1, le=100)
-) -> list[dict[str, Any]]:
-    mgr = _state(request).optimizer_manager
-    rows = await mgr.ledger.list_sessions(limit=limit)
-    for row in rows:
-        row["liveProgress"] = mgr.get_live_progress(str(row["sessionId"]))
-    return rows
-
-
-@router.get("/optimizer/sessions/{session_id}")
-async def get_optimizer_session_detail(session_id: str, request: Request) -> dict[str, Any]:
-    st = _state(request)
-    mgr = st.optimizer_manager
-    detail = await mgr.ledger.get_session_detail(session_id)
-    if detail is None:
-        raise ApiError(404, "SESSION_NOT_FOUND", f"未找到优化会话: {session_id}")
-    cfg = await _load_cfg(request)
-    active_params, _ = await mgr.resolve_active_s1_params(cfg)
-    detail["liveProgress"] = mgr.get_live_progress(session_id)
-    detail["activeS1Params"] = active_params
-    detail["lockedRiskInvariants"] = RiskInvariantGuard.locked_dict()
-    return detail
-
-
-@router.post("/optimizer/sessions/{session_id}/cancel")
-async def cancel_optimizer_session(session_id: str, request: Request) -> dict[str, Any]:
-    ok = await _state(request).optimizer_manager.cancel_session(session_id)
-    return {"canceled": ok, "sessionId": session_id}
-
-
-@router.post("/optimizer/sessions/{session_id}/unseal-holdout")
-async def unseal_optimizer_holdout(session_id: str, request: Request) -> dict[str, Any]:
-    st = _state(request)
-    cfg = await _load_cfg(request)
-    try:
-        return await st.optimizer_manager.unseal_holdout(session_id, cfg)
-    except HoldoutVaultError as exc:
-        raise ApiError(403, "HOLDOUT_VAULT_LOCKED", str(exc)) from exc
-    except ValueError as exc:
-        raise ApiError(400, "INVALID_UNSEAL_REQUEST", str(exc)) from exc
-    except (RuntimeError, OSError) as exc:
-        raise ApiError(500, "HOLDOUT_UNSEAL_FAILED", f"盲测解封失败: {exc}") from exc
-
-
-@router.get("/optimizer/profiles")
-async def list_strategy_profiles(request: Request) -> list[dict[str, Any]]:
-    st = _state(request)
-    cfg = await _load_cfg(request)
-    store = StrategyProfileStore(st.repo)
-    return await store.list_profiles(cfg.active_s1_profile_id)
-
-
-@router.post("/optimizer/profiles/{profile_id}/activate")
-async def activate_strategy_profile(profile_id: str, request: Request) -> dict[str, Any]:
-    st = _state(request)
-    store = StrategyProfileStore(st.repo)
-    try:
-        doc = await store.mark_profile_active(profile_id)
-    except FileNotFoundError as exc:
-        raise ApiError(404, "PROFILE_NOT_FOUND", str(exc)) from exc
-    except ProfileTamperedError as exc:
-        raise ApiError(403, "PROFILE_TAMPERED", str(exc)) from exc
-    except ValueError as exc:
-        raise ApiError(400, "INVALID_PROFILE_ID", str(exc)) from exc
-
-    cfg = await _load_cfg(request)
-    updated = cfg.model_copy(update={"active_s1_profile_id": profile_id})
-    await st.repo.save_bot_config(updated, source="activate_profile")
-
-    engine_synced = True
-    sync_warning = ""
-    try:
-        reply = await _state(request).bus.send_command(
-            "ACTIVATE_PROFILE", {"profileId": profile_id}, timeout=6.0
-        )
-        if not reply.ok:
-            engine_synced = False
-            sync_warning = reply.error_message
-    except (TimeoutError, OSError, RuntimeError) as exc:
-        engine_synced = False
-        sync_warning = f"参数包已写入配置，但未实时通知交易引擎: {exc}"
-
-    return {
-        "profile": doc,
-        "engineSynced": engine_synced,
-        "syncWarning": sync_warning,
-    }
-
-
-@router.get("/optimizer/drift")
-async def get_drift_status(request: Request) -> dict[str, Any]:
-    st = _state(request)
-    snap = await st.bus.get_snapshot(SNAP_DRIFT)
-    if snap is not None:
-        return snap
-    cfg = await _load_cfg(request)
-    saved = await st.repo.get_state(f"drift_state:{cfg.mode.upper()}:s1_donchian")
-    if isinstance(saved, dict):
-        return saved
-    return {
-        "level": "NORMAL",
-        "riskScale": 1.0,
-        "strategy": "s1_donchian",
-        "mode": cfg.mode.upper(),
-        "triggers": [],
-        "metrics": {},
-        "baseline": {},
-        "updatedAtTs": int(time.time() * 1000),
-    }
-
-
-@router.post("/optimizer/drift/reset")
-async def reset_drift_status(request: Request) -> dict[str, Any]:
-    return await _send_engine_cmd(request, "RESET_DRIFT", {}, timeout=8.0)
-
-
-@router.get("/agent/threads")
-async def list_agent_threads(request: Request, limit: int = Query(30, ge=1, le=100)) -> list[dict[str, Any]]:
-    return await _state(request).repo.list_chat_threads(limit=limit)
-
-
-@router.post("/agent/threads")
-async def create_agent_thread(body: dict[str, Any], request: Request) -> dict[str, Any]:
-    import uuid as _uuid
-
-    tid = f"chat_{int(time.time())}_{_uuid.uuid4().hex[:6]}"
-    title = str(body.get("title") or "新量化对话").strip()[:60] or "新量化对话"
-    ctx = body.get("context") if isinstance(body.get("context"), dict) else {}
-    return await _state(request).repo.create_chat_thread(thread_id=tid, title=title, context=ctx)
-
-
-@router.patch("/agent/threads/{thread_id}")
-async def patch_agent_thread(thread_id: str, body: dict[str, Any], request: Request) -> dict[str, Any]:
-    repo = _state(request).repo
-    existing = await repo.get_chat_thread(thread_id)
-    if existing is None:
-        raise ApiError(404, "THREAD_NOT_FOUND", f"未找到对话线程: {thread_id}")
-    title = str(body["title"]).strip()[:60] if "title" in body and body["title"] is not None else None
-    if title == "":
-        raise ApiError(400, "INVALID_TITLE", "对话标题不能为空")
-    ctx: dict[str, Any] | None = None
-    if "context" in body and isinstance(body.get("context"), dict):
-        ctx = {**(existing.get("context") or {}), **body["context"]}
-    await repo.touch_chat_thread(thread_id, title=title, context=ctx)
-    updated = await repo.get_chat_thread(thread_id)
-    return updated or existing
-
-
-@router.post("/agent/threads/{thread_id}/link-session")
-async def link_session_to_agent_thread(
-    thread_id: str, body: dict[str, Any], request: Request
-) -> dict[str, Any]:
-    st = _state(request)
-    session_id = str(body.get("sessionId") or "").strip()
-    if not session_id:
-        raise ApiError(400, "INVALID_SESSION_ID", "缺少 sessionId")
-    if await st.repo.get_chat_thread(thread_id) is None:
-        raise ApiError(404, "THREAD_NOT_FOUND", f"未找到对话线程: {thread_id}")
-    if await st.optimizer_manager.ledger.get_session_detail(session_id) is None:
-        raise ApiError(404, "SESSION_NOT_FOUND", f"未找到优化会话: {session_id}")
-    append_card = bool(body.get("appendCard", True))
-    card_type = str(body.get("cardType") or "session_linked").strip() or "session_linked"
-    summary = str(body.get("summary") or "").strip()
-    return await st.repo.link_session_to_chat_thread(
-        thread_id,
-        session_id,
-        append_card=append_card,
-        card_type=card_type,
-        summary=summary,
-    )
-
-
-@router.get("/agent/threads/{thread_id}/messages")
-async def list_agent_messages(
-    thread_id: str, request: Request, limit: int = Query(80, ge=1, le=200)
-) -> list[dict[str, Any]]:
-    repo = _state(request).repo
-    if await repo.get_chat_thread(thread_id) is None:
-        raise ApiError(404, "THREAD_NOT_FOUND", f"未找到对话线程: {thread_id}")
-    return await repo.list_chat_messages(thread_id, limit=limit)
-
-
-@router.delete("/agent/threads/{thread_id}")
-async def delete_agent_thread(thread_id: str, request: Request) -> dict[str, Any]:
-    ok = await _state(request).repo.delete_chat_thread(thread_id)
-    return {"deleted": ok, "threadId": thread_id}
-
-
-@router.post("/agent/chat")
-async def post_agent_chat(body: dict[str, Any], request: Request) -> dict[str, Any]:
-    message = str(body.get("message") or "").strip()
-    if not message:
-        raise ApiError(400, "EMPTY_MESSAGE", "消息内容不能为空")
-    if len(message) > 4000:
-        raise ApiError(400, "MESSAGE_TOO_LONG", "单条消息长度不能超过 4000 字符")
-    thread_id = str(body.get("threadId") or "").strip() or None
-    context = body.get("context") if isinstance(body.get("context"), dict) else {}
-    st = _state(request)
-    agent = QuantChatAgent(st.repo, st.bus)
-    try:
-        return await agent.chat(thread_id=thread_id, message=message, context=context)
-    except ValueError as exc:
-        raise ApiError(400, "INVALID_CHAT_REQUEST", str(exc)) from exc
-
-
-@router.post("/agent/chat/stream")
-async def post_agent_chat_stream(body: dict[str, Any], request: Request) -> StreamingResponse:
-    message = str(body.get("message") or "").strip()
-    if not message:
-        raise ApiError(400, "EMPTY_MESSAGE", "消息内容不能为空")
-    if len(message) > 4000:
-        raise ApiError(400, "MESSAGE_TOO_LONG", "单条消息长度不能超过 4000 字符")
-    thread_id = str(body.get("threadId") or "").strip() or None
-    context = body.get("context") if isinstance(body.get("context"), dict) else {}
-    st = _state(request)
-    agent = QuantChatAgent(st.repo, st.bus)
-
-    async def event_gen():
-        async for evt_name, evt_data in agent.stream_chat(
-            thread_id=thread_id,
-            message=message,
-            context=context,
-            is_disconnected=request.is_disconnected,
-        ):
-            payload = json.dumps(evt_data, ensure_ascii=False, default=str)
-            yield f"event: {evt_name}\ndata: {payload}\n\n"
-
-    return StreamingResponse(
-        event_gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )

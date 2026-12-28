@@ -51,7 +51,7 @@ import { useTradingStore } from "@/stores/useTradingStore";
 import type { SettingsResponse, TestConnectionResponse, TestLlmResponse } from "@/types/ledger";
 import type { TradingMode } from "@/types/trading";
 import { cn } from "@/utils/cn";
-import { formatFullTime } from "@/utils/format";
+import { formatFullTime, formatStreamState, formatWsStatus } from "@/utils/format";
 import { toDec } from "@/utils/math";
 
 type SectionId = "account" | "strategy_risk" | "notify";
@@ -229,10 +229,10 @@ function buildFormValues(data: SettingsResponse): SettingsFormValues {
     slippage_rate_pct: Number(toDec(c.slippage_rate).mul(100).toFixed(4)),
     enable_s1_donchian: c.enable_s1_donchian,
     s1_enable_short: c.s1_enable_short,
-    s1_min_quote_volume_m: Number((c.s1_min_quote_volume / 1_000_000).toFixed(2)),
+    s1_min_quote_volume_m: Number(toDec(c.s1_min_quote_volume).div(1_000_000).toFixed(2)),
     enable_s2a_squeeze_long: c.enable_s2a_squeeze_long,
     enable_s2b_exhaustion_short: c.enable_s2b_exhaustion_short,
-    s2_min_quote_volume_m: Number((c.s2_min_quote_volume / 1_000_000).toFixed(2)),
+    s2_min_quote_volume_m: Number(toDec(c.s2_min_quote_volume).div(1_000_000).toFixed(2)),
     include_watchlist_in_scan: c.include_watchlist_in_scan,
     s1_pool_text: (c.s1_pool ?? []).join(","),
     poll_interval_sec: c.poll_interval_sec,
@@ -457,10 +457,10 @@ export function SettingsPage() {
           slippage_rate: toDec(values.slippage_rate_pct).div(100).toNumber(),
           enable_s1_donchian: values.enable_s1_donchian,
           s1_enable_short: values.s1_enable_short,
-          s1_min_quote_volume: Math.round(values.s1_min_quote_volume_m * 1_000_000),
+          s1_min_quote_volume: toDec(values.s1_min_quote_volume_m).mul(1_000_000).toDecimalPlaces(0).toNumber(),
           enable_s2a_squeeze_long: values.enable_s2a_squeeze_long,
           enable_s2b_exhaustion_short: values.enable_s2b_exhaustion_short,
-          s2_min_quote_volume: Math.round(values.s2_min_quote_volume_m * 1_000_000),
+          s2_min_quote_volume: toDec(values.s2_min_quote_volume_m).mul(1_000_000).toDecimalPlaces(0).toNumber(),
           include_watchlist_in_scan: values.include_watchlist_in_scan,
           s1_pool: s1Pool,
           poll_interval_sec: values.poll_interval_sec,
@@ -951,7 +951,7 @@ export function SettingsPage() {
 
                   {!advancedConnOpen ? (
                     <p className="num mt-1 pl-5 text-xs text-muted">
-                      代理 {watchProxy.trim() || "未配置"} · WS {wsStatus} ·{" "}
+                      代理 {watchProxy.trim() || "未配置"} · WS {formatWsStatus(wsStatus)} ·{" "}
                       {mockMode ? "Mock 离线演示" : "真实后端模式"}
                     </p>
                   ) : (
@@ -1163,14 +1163,14 @@ export function SettingsPage() {
                                     : "down"
                               }
                             >
-                              {wsStatus}
+                              {formatWsStatus(wsStatus)}
                             </Badge>
                           </div>
                           <div className="space-y-1">
                             <div className="text-xs text-muted">后端引擎心跳</div>
                             <div className="flex items-center gap-2">
                               <Badge variant={health?.engineAlive ? "up" : "down"}>
-                                {health?.engineAlive ? "ALIVE" : "OFFLINE"}
+                                {health?.engineAlive ? "在线" : "离线"}
                               </Badge>
                               <span className="num text-xs text-muted">
                                 {formatFullTime(health?.lastEngineHeartbeatTs)}
@@ -1180,8 +1180,7 @@ export function SettingsPage() {
                           <div className="space-y-1">
                             <div className="text-xs text-muted">行情流 / 私有流</div>
                             <div className="num text-xs text-ink">
-                              Spot: {health?.wsSpot ?? "--"} · Fut: {health?.wsFutures ?? "--"} ·
-                              Priv: {health?.wsPrivate ?? "--"}
+                              现货：{formatStreamState(health?.wsSpot)} · 永续：{formatStreamState(health?.wsFutures)} · 私有：{formatStreamState(health?.wsPrivate)}
                             </div>
                           </div>
                         </div>
@@ -1205,7 +1204,7 @@ export function SettingsPage() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-xs font-semibold text-muted">策略运行开关</h3>
                     <span className="num text-[11px] text-muted">
-                      当前 S1 参数包：{settingsQuery.data?.config?.active_s1_profile_id || "默认 S1Params"}
+                      当前 S1 参数包：{settingsQuery.data?.config?.active_s1_profile_id || "默认 S1 参数"}
                     </span>
                   </div>
                   <div className="divide-y divide-line-subtle">

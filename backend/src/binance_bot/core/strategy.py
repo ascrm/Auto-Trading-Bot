@@ -903,7 +903,7 @@ def evaluate_position_exit(
                         reason=f"2B 触发追踪止盈 (回撤 {callback_pct:.1f}%)",
                     )
 
-        max_hold_ms = int(round(max(0.0, p.s2b_max_hold_hours) * 3_600_000))
+        max_hold_ms = round(max(0.0, p.s2b_max_hold_hours) * 3_600_000)
         if max_hold_ms > 0 and hold_ms >= max_hold_ms and pnl_pct < p.s2b_time_stop_min_profit_pct:
             return PositionExitDecision(
                 action="CLOSE_ALL",
@@ -953,7 +953,7 @@ def evaluate_position_exit(
                     reason=f"2A 盈利 {pnl_pct:+.2f}% 且 OI 回落 {oi_drop*100:.1f}%，主动止盈",
                 )
 
-        max_hold_ms = int(round(max(0.0, p.s2a_max_hold_hours) * 3_600_000))
+        max_hold_ms = round(max(0.0, p.s2a_max_hold_hours) * 3_600_000)
         if max_hold_ms > 0 and hold_ms >= max_hold_ms and pnl_pct < p.s2a_time_stop_min_profit_pct:
             return PositionExitDecision(
                 action="CLOSE_ALL",

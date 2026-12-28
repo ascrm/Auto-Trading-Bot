@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 from dataclasses import asdict
@@ -31,6 +34,44 @@ def _canonical_hash(profile_body: dict[str, Any]) -> str:
     }
     encoded = json.dumps(unsigned, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _canonical_bytes(profile_body: dict[str, Any]) -> bytes:
+    unsigned = {
+        k: v
+        for k, v in profile_body.items()
+        if k not in ("sha256", "status", "activatedAtTs")
+    }
+    return json.dumps(unsigned, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _sign_profile(profile_body: dict[str, Any], secret: bytes) -> str:
+    digest = hmac.new(secret, _canonical_bytes(profile_body), hashlib.sha256).hexdigest()
+    return f"hmac:{digest}"
+
+
+def _verify_profile_sig(profile_body: dict[str, Any], stored_sig: str, secret: bytes) -> bool:
+    if not stored_sig:
+        return False
+    if stored_sig.startswith("hmac:"):
+        expected = _sign_profile(profile_body, secret)
+        return hmac.compare_digest(stored_sig, expected)
+    # 兼容历史无前缀 SHA256 参数包记录
+    return hmac.compare_digest(stored_sig, _canonical_hash(profile_body))
+
+
+def _load_or_create_hmac_secret(secret_path: Path) -> bytes:
+    env_secret = (os.getenv("PROFILE_SIGNING_SECRET") or "").strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
+    if secret_path.exists():
+        raw = secret_path.read_text(encoding="utf-8").strip()
+        if raw:
+            return raw.encode("utf-8")
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    generated = secrets.token_hex(32)
+    secret_path.write_text(generated, encoding="utf-8")
+    return generated.encode("utf-8")
 
 
 def _loads(raw: Any, default: Any) -> Any:
@@ -71,6 +112,13 @@ class StrategyProfileStore:
         self.repo = repo
         self.legacy_dir = legacy_dir or STRATEGY_PROFILES_DIR
         self._legacy_imported = False
+        self._hmac_secret: bytes | None = None
+
+    async def _get_hmac_secret(self) -> bytes:
+        if self._hmac_secret is None:
+            key_path = self.repo.db_path.parent / ".profile_hmac.key"
+            self._hmac_secret = await asyncio.to_thread(_load_or_create_hmac_secret, key_path)
+        return self._hmac_secret
 
     @staticmethod
     def _validate_id(profile_id: str) -> str:
@@ -81,19 +129,28 @@ class StrategyProfileStore:
 
     async def _import_legacy_json_once(self) -> None:
         """首次访问时把遗留的 data/strategy_profiles/*.json 单向幂等导入 SQLite。"""
-        if self._legacy_imported or not self.legacy_dir.exists():
+        if self._legacy_imported:
             return
         self._legacy_imported = True
-        files = sorted(self.legacy_dir.glob("*.json"))
-        if not files:
-            return
-        async with self.repo._write_scope() as conn:
-            for path in files:
+
+        def _read_legacy_files() -> list[tuple[str, dict[str, Any]]]:
+            if not self.legacy_dir.exists():
+                return []
+            loaded: list[tuple[str, dict[str, Any]]] = []
+            for path in sorted(self.legacy_dir.glob("*.json")):
                 try:
                     raw = json.loads(path.read_text(encoding="utf-8"))
                     pid = self._validate_id(str(raw.get("profileId") or path.stem))
                 except (OSError, ValueError, TypeError):
                     continue
+                loaded.append((pid, raw))
+            return loaded
+
+        records = await asyncio.to_thread(_read_legacy_files)
+        if not records:
+            return
+        async with self.repo._write_scope() as conn:
+            for pid, raw in records:
                 await conn.execute(
                     """
                     INSERT OR IGNORE INTO strategy_profiles (
@@ -160,7 +217,8 @@ class StrategyProfileStore:
             "createdAtTs": ts,
             "activatedAtTs": None,
         }
-        body["sha256"] = _canonical_hash(body)
+        secret = await self._get_hmac_secret()
+        body["sha256"] = _sign_profile(body, secret)
         async with self.repo._write_scope() as conn:
             await conn.execute(
                 """
@@ -202,15 +260,16 @@ class StrategyProfileStore:
             raise FileNotFoundError(f"未找到策略参数包: {pid}")
         data = _row_to_profile(row)
         expected = str(data.get("sha256") or "")
-        actual = _canonical_hash(data)
-        if not expected or expected != actual:
+        secret = await self._get_hmac_secret()
+        if not _verify_profile_sig(data, expected, secret):
             raise ProfileTamperedError(
-                f"参数包 {pid} SHA256 校验不匹配（预期 {expected[:12]}...，实际 {actual[:12]}...）"
+                f"参数包 {pid} 完整性签名校验不匹配（预期 {expected[:12]}...）"
             )
         return data
 
     async def list_profiles(self, active_profile_id: str | None = None) -> list[dict[str, Any]]:
         await self._import_legacy_json_once()
+        secret = await self._get_hmac_secret()
         conn = self.repo._require_conn()
         cur = await conn.execute(
             "SELECT * FROM strategy_profiles ORDER BY created_at_ms DESC"
@@ -220,8 +279,7 @@ class StrategyProfileStore:
             raw = _row_to_profile(row)
             pid = str(raw["profileId"])
             expected = str(raw.get("sha256") or "")
-            actual = _canonical_hash(raw)
-            integrity_ok = bool(expected) and expected == actual
+            integrity_ok = _verify_profile_sig(raw, expected, secret)
             status = (
                 "TAMPERED"
                 if not integrity_ok
@@ -234,7 +292,12 @@ class StrategyProfileStore:
         data = await self.load_and_verify_profile(profile_id)
         ts = int(time.time() * 1000)
         pid = data["profileId"]
+        strategy = str(data.get("strategy") or "s1_donchian")
         async with self.repo._write_scope() as conn:
+            await conn.execute(
+                "UPDATE strategy_profiles SET status = 'CANDIDATE' WHERE strategy = ? AND status = 'ACTIVE' AND profile_id != ?",
+                (strategy, pid),
+            )
             await conn.execute(
                 "UPDATE strategy_profiles SET status = 'ACTIVE', activated_at_ms = ? WHERE profile_id = ?",
                 (ts, pid),
@@ -246,8 +309,12 @@ class StrategyProfileStore:
     async def export_profile_json(self, profile_id: str, dest: Path) -> Path:
         """按需导出已验签的参数包 JSON 快照（不在日常流程自动落盘）。"""
         data = await self.load_and_verify_profile(profile_id)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, dest)
+
+        def _write() -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, dest)
+
+        await asyncio.to_thread(_write)
         return dest

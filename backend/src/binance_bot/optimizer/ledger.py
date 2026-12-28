@@ -9,7 +9,7 @@ from typing import Any
 
 from binance_bot.config.settings import OPT_ARTIFACTS_DIR
 from binance_bot.data.repository import TradingRepository
-from binance_bot.optimizer.vault import check_holdout_overlap
+from binance_bot.optimizer.vault import HoldoutVaultError, check_holdout_overlap
 
 
 def _now_ms() -> int:
@@ -337,7 +337,11 @@ class OptimizationLedger:
     ) -> None:
         conn = self._conn()
         cur = await conn.execute(
-            "SELECT dataset_fingerprint, status, dev_end_ms, holdout_end_ms FROM opt_holdout_audits WHERE strategy = ? AND status = 'CONSUMED'",
+            """
+            SELECT dataset_fingerprint, status, dev_end_ms, holdout_end_ms
+            FROM opt_holdout_audits
+            WHERE strategy = ? AND status IN ('CONSUMED', 'UNSEALING', 'CONSUMED_ERROR')
+            """,
             (strategy,),
         )
         for row in await cur.fetchall():
@@ -347,9 +351,42 @@ class OptimizationLedger:
                     f"该盲测时间区间与已消费的历史盲测 {str(row['dataset_fingerprint'])[:10]} 重叠率达 {overlap*100:.0f}%（>50%），拒绝重复建封以防间接过拟合"
                 )
         async with self.repo._write_scope() as conn_w:
+            ex_cur = await conn_w.execute(
+                """
+                SELECT a.session_id, a.status, s.status AS session_status
+                FROM opt_holdout_audits a
+                LEFT JOIN opt_sessions s ON s.session_id = a.session_id
+                WHERE a.dataset_fingerprint = ?
+                """,
+                (dataset_fingerprint,),
+            )
+            existing = await ex_cur.fetchone()
+            if existing is not None:
+                if str(existing["status"]) != "SEALED":
+                    raise ValueError(f"数据集指纹 {dataset_fingerprint[:10]} 盲测锁箱已消耗，拒绝重复建封")
+                prev_status = str(existing["session_status"] or "")
+                if prev_status not in ("FAILED", "CANCELED"):
+                    raise ValueError(f"数据集指纹 {dataset_fingerprint[:10]} 已绑定进行中或已完成会话，请勿重复建封")
+                await conn_w.execute(
+                    """
+                    UPDATE opt_holdout_audits
+                    SET session_id = ?, symbols_json = ?, dev_end_ms = ?, holdout_end_ms = ?, created_at_ms = ?
+                    WHERE dataset_fingerprint = ? AND status = 'SEALED'
+                    """,
+                    (
+                        session_id,
+                        json.dumps(symbols, ensure_ascii=False),
+                        int(dev_end_ms),
+                        int(holdout_end_ms),
+                        _now_ms(),
+                        dataset_fingerprint,
+                    ),
+                )
+                return
+
             await conn_w.execute(
                 """
-                INSERT OR IGNORE INTO opt_holdout_audits (
+                INSERT INTO opt_holdout_audits (
                     dataset_fingerprint, session_id, strategy, symbols_json,
                     dev_end_ms, holdout_end_ms, status, created_at_ms
                 )
@@ -364,6 +401,35 @@ class OptimizationLedger:
                     int(holdout_end_ms),
                     _now_ms(),
                 ),
+            )
+
+    async def begin_unseal_holdout_audit(self, dataset_fingerprint: str) -> None:
+        """原子将 SEALED 锁箱占锁为 UNSEALING，消除并发双解封 TOCTOU 竞态。"""
+        now = _now_ms()
+        async with self.repo._write_scope() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE opt_holdout_audits
+                SET status = 'UNSEALING', unsealed_at_ms = ?
+                WHERE dataset_fingerprint = ? AND status = 'SEALED'
+                """,
+                (now, dataset_fingerprint),
+            )
+            if cur.rowcount == 0:
+                raise HoldoutVaultError("盲测锁箱已被消费、正在解封或不可用，严禁二次解封")
+
+    async def fail_unseal_holdout_audit(self, dataset_fingerprint: str, error_message: str) -> None:
+        """解封仿真异常/中断时永久封标 CONSUMED_ERROR，严禁回滚为 SEALED。"""
+        async with self.repo._write_scope() as conn:
+            await conn.execute(
+                """
+                UPDATE opt_holdout_audits
+                SET status = 'CONSUMED_ERROR',
+                    passed = 0,
+                    reject_reasons_json = ?
+                WHERE dataset_fingerprint = ? AND status = 'UNSEALING'
+                """,
+                (json.dumps([f"解封执行异常: {error_message[:200]}"], ensure_ascii=False), dataset_fingerprint),
             )
 
     async def get_holdout_audit(self, dataset_fingerprint: str) -> dict[str, Any] | None:
@@ -420,7 +486,7 @@ class OptimizationLedger:
                     passed = ?,
                     reject_reasons_json = ?,
                     unsealed_at_ms = ?
-                WHERE dataset_fingerprint = ? AND status = 'SEALED'
+                WHERE dataset_fingerprint = ? AND status IN ('SEALED', 'UNSEALING')
                 """,
                 (
                     candidate_trial_id,
@@ -673,6 +739,57 @@ class OptimizationLedger:
             "bestTrial": best_trial,
             "wfaFolds": wfa_folds,
             "worstTrades": worst_trades,
+            "aiDecisions": ai_decisions,
+            "holdoutAudit": holdout_audit,
+        }
+
+    async def get_session_audit_summary(self, session_id: str) -> dict[str, Any] | None:
+        """轻量级会话审计摘要查询（不加载 60 个 Trial 大 JSON 列表，供只读 Chat Agent 使用）。"""
+        conn = self._conn()
+        cur = await conn.execute("SELECT * FROM opt_sessions WHERE session_id = ?", (session_id,))
+        r = await cur.fetchone()
+        if r is None:
+            return None
+
+        fp = str(r["dataset_fingerprint"])
+        best_trial_id = str(r["best_trial_id"])
+        rounds = await self.get_round_history(session_id)
+        best_trial = await self.get_trial(session_id, best_trial_id) if best_trial_id else None
+        wfa_folds = await self.get_wfa_folds(best_trial_id) if best_trial_id else []
+        ai_cur = await conn.execute(
+            """
+            SELECT round_index, attempt, status, parsed_decision_json, validation_errors_json
+            FROM opt_ai_decisions
+            WHERE session_id = ?
+            ORDER BY round_index ASC, attempt ASC
+            """,
+            (session_id,),
+        )
+        ai_decisions = [
+            {
+                "roundIndex": int(a["round_index"]),
+                "attempt": int(a["attempt"]),
+                "status": str(a["status"]),
+                "parsedDecision": _loads(a["parsed_decision_json"], {}),
+                "validationErrors": _loads(a["validation_errors_json"], []),
+            }
+            for a in await ai_cur.fetchall()
+        ]
+        holdout_audit = await self.get_holdout_audit(fp)
+        return {
+            "sessionId": str(r["session_id"]),
+            "strategy": str(r["strategy"]),
+            "timeframe": str(r["timeframe"]),
+            "symbols": _loads(r["symbols_json"], []),
+            "status": str(r["status"]),
+            "currentRound": int(r["current_round"]),
+            "maxRounds": int(r["max_rounds"]),
+            "bestTrialId": best_trial_id,
+            "bestScore": float(r["best_score"]) if r["best_score"] is not None else None,
+            "gateResult": _loads(r["gate_result_json"], {}),
+            "rounds": rounds,
+            "bestTrial": best_trial,
+            "wfaFolds": wfa_folds,
             "aiDecisions": ai_decisions,
             "holdoutAudit": holdout_audit,
         }

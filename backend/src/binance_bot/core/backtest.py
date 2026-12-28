@@ -1,6 +1,7 @@
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 
 from binance_bot.config import BotConfig
 from binance_bot.core.risk import calc_position_sizing, check_funding_rate_filter, evaluate_drawdown_guards
@@ -15,7 +16,7 @@ from binance_bot.core.strategy import (
     evaluate_s2a_entry,
     evaluate_s2b_entry,
 )
-
+from binance_bot.execution.base import floor_step, round_tick
 
 _STEP_MS_MAP = {
     "1m": 60_000,
@@ -186,6 +187,7 @@ def simulate_s1_backtest(
     execution_model: str = "close",
     eval_start_ts: int | None = None,
     regime_labels: list[str] | None = None,
+    symbol_rules: Any | None = None,
 ) -> dict:
     """策略一历史回测：与实盘共用唐奇安指标、以损定仓、滑点手续费、资金费率与两级回撤风控。"""
     if initial_usdt < 10.0:
@@ -222,7 +224,7 @@ def simulate_s1_backtest(
         if is_spot
         else cfg
     )
-    cooldown_ms = int(round(max(0.0, p.cooldown_hours) * 3_600_000))
+    cooldown_ms = round(max(0.0, p.cooldown_hours) * 3_600_000)
 
     ind = compute_chart_indicators(
         candles,
@@ -251,8 +253,10 @@ def simulate_s1_backtest(
         "peak_equity": cash,
         "daily_start_equity": cash,
         "daily_utc_date": "",
+        "daily_breaker_active": False,
         "system_halted": False,
         "halt_reason": "",
+        "kill_switch_triggered": False,
     }
     cooldowns: dict[str, int] = {}
     peak_equity = cash
@@ -306,6 +310,17 @@ def simulate_s1_backtest(
         if not ok:
             return False
         qty = notional / fill_price
+        if symbol_rules is not None:
+            fill_price = float(round_tick(fill_price, symbol_rules.tick_size))
+            if fill_price <= 0:
+                return False
+            qty = float(floor_step(qty, symbol_rules.step_size))
+            min_qty = float(symbol_rules.min_qty)
+            min_notional = max(float(symbol_rules.min_notional), 10.0)
+            if qty < min_qty or qty * fill_price < min_notional:
+                return False
+            notional = qty * fill_price
+            margin = notional / float(max(1, int(eff_cfg.leverage)))
         fee = notional * fee_rate
         entry_slip = abs(fill_price - raw_price) * qty
         cash -= fee
@@ -378,7 +393,7 @@ def simulate_s1_backtest(
         net_pnl_with_funding = net_pnl + funding_trade
         total_fees += fee
         total_slippage_loss += exit_slip
-        closed_pnls.append(net_pnl)
+        closed_pnls.append(net_pnl_with_funding)
         side_label = "CLOSE_LONG" if pos["side"] == "LONG" else "CLOSE_SHORT"
         trades.append(
             {
@@ -389,7 +404,7 @@ def simulate_s1_backtest(
                 "amount": qty,
                 "cost": gross,
                 "fee": fee,
-                "pnl": net_pnl,
+                "pnl": net_pnl_with_funding,
                 "reason": reason,
             }
         )
@@ -446,8 +461,8 @@ def simulate_s1_backtest(
             pending_signal = None
             if (
                 pos is None
-                and not risk_state["system_halted"]
-                and not risk_state["daily_breaker_active"]
+                and not risk_state.get("system_halted")
+                and not risk_state.get("daily_breaker_active")
                 and ts >= int(cooldowns.get(f"s1:{symbol}:{ps['side']}") or 0)
             ):
                 ok_fund = True
@@ -523,8 +538,8 @@ def simulate_s1_backtest(
 
         if (
             pos is None
-            and not risk_state["system_halted"]
-            and not risk_state["daily_breaker_active"]
+            and not risk_state.get("system_halted")
+            and not risk_state.get("daily_breaker_active")
         ):
             sig = evaluate_s1_entry(
                 symbol,
@@ -654,7 +669,7 @@ def simulate_s2_backtest(
     if len(candles_15m) < start_idx + min_eval_bars:
         raise ValueError(f"策略二回测至少需要 {start_idx + min_eval_bars} 根 {timeframe} 历史 K 线")
 
-    s2b_cooldown_ms = int(round(max(0.0, p.s2b_cooldown_hours) * 3_600_000))
+    s2b_cooldown_ms = round(max(0.0, p.s2b_cooldown_hours) * 3_600_000)
     oi_sorted = sorted(oi_hist, key=lambda x: int(x["ts"]))
     ratio_sorted = sorted(taker_ratio_hist, key=lambda x: int(x["ts"]))
     fund_sorted = sorted(funding_hist, key=lambda x: int(x["ts"]))
@@ -666,8 +681,10 @@ def simulate_s2_backtest(
         "peak_equity": cash,
         "daily_start_equity": cash,
         "daily_utc_date": "",
+        "daily_breaker_active": False,
         "system_halted": False,
         "halt_reason": "",
+        "kill_switch_triggered": False,
     }
     cooldowns: dict[str, int] = {}
     peak_equity = cash
@@ -681,8 +698,10 @@ def simulate_s2_backtest(
 
     oi_ptr = 0
     oi_vals: list[float] = []
+    oi_ts: list[int] = []
     ratio_ptr = 0
     ratio_vals: list[float] = []
+    ratio_ts: list[int] = []
     fund_ptr = 0
     cur_funding_rate = 0.0
 
@@ -762,9 +781,11 @@ def simulate_s2_backtest(
 
         while oi_ptr < len(oi_sorted) and int(oi_sorted[oi_ptr]["ts"]) <= bar_close_ts:
             oi_vals.append(float(oi_sorted[oi_ptr]["value"]))
+            oi_ts.append(int(oi_sorted[oi_ptr]["ts"]))
             oi_ptr += 1
         while ratio_ptr < len(ratio_sorted) and int(ratio_sorted[ratio_ptr]["ts"]) <= bar_close_ts:
             ratio_vals.append(float(ratio_sorted[ratio_ptr]["ratio"]))
+            ratio_ts.append(int(ratio_sorted[ratio_ptr]["ts"]))
             ratio_ptr += 1
         while fund_ptr < len(fund_sorted) and int(fund_sorted[fund_ptr]["ts"]) <= bar_close_ts:
             cur_funding_rate = float(fund_sorted[fund_ptr]["rate"])
@@ -860,8 +881,8 @@ def simulate_s2_backtest(
 
         if (
             pos is None
-            and not risk_state["system_halted"]
-            and not risk_state["daily_breaker_active"]
+            and not risk_state.get("system_halted")
+            and not risk_state.get("daily_breaker_active")
         ):
             sig = None
             if run_2a:
@@ -873,6 +894,8 @@ def simulate_s2_backtest(
                     cur_funding_rate,
                     bar_idx=i,
                     atr_series=atr_series,
+                    oi_timestamps=oi_ts,
+                    ratio_timestamps=ratio_ts,
                     params=p,
                     bar_step_ms=step_ms,
                 )
@@ -898,6 +921,8 @@ def simulate_s2_backtest(
                     bar_idx=i,
                     atr_series=atr_series,
                     min_quote_volume=p.min_quote_volume_24h,
+                    oi_timestamps=oi_ts,
+                    ratio_timestamps=ratio_ts,
                     params=p,
                     bar_step_ms=step_ms,
                 )

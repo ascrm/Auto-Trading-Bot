@@ -7,8 +7,9 @@ import re
 from typing import Any
 
 import aiohttp
+from pydantic import ValidationError
 
-from binance_bot.config.settings import EnvSettings
+from binance_bot.config.settings import EnvSettings, validate_http_url
 from binance_bot.logging_setup import get_logger
 from binance_bot.optimizer.ai_schemas import AIOptimizationDecision
 from binance_bot.optimizer.ledger import OptimizationLedger
@@ -52,6 +53,7 @@ class AIOptimizerAdvisor:
         self.api_key = env.opt_llm_api_key.strip()
         self.model = env.opt_llm_model.strip() or "gpt-4o-mini"
         self.timeout_sec = max(15, int(env.opt_llm_timeout_sec or 60))
+        self.proxy = env.effective_proxy or None
         self.ledger = ledger
         self._logger = get_logger("optimizer.ai_advisor")
 
@@ -66,7 +68,8 @@ class AIOptimizerAdvisor:
         *,
         use_tools: bool,
     ) -> dict[str, Any]:
-        url = self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
+        base_url = validate_http_url(self.base_url, "OPT_LLM_BASE_URL").rstrip("/")
+        url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -83,7 +86,7 @@ class AIOptimizerAdvisor:
         else:
             payload["response_format"] = {"type": "json_object"}
 
-        async with session.post(url, headers=headers, json=payload) as resp:
+        async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as resp:
             body_text = await resp.text()
             if resp.status >= 400:
                 raise RuntimeError(f"AI 接口 HTTP {resp.status}: {body_text[:280]}")
@@ -121,7 +124,7 @@ class AIOptimizerAdvisor:
             for _ in range(4):
                 try:
                     resp = await self._post_chat(http, messages, use_tools=True)
-                except Exception as exc:
+                except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
                     msg = f"AI 接口调用异常: {exc}"
                     await self.ledger.save_ai_decision(
                         session_id=session_id,
@@ -175,7 +178,7 @@ class AIOptimizerAdvisor:
                     try:
                         resp = await self._post_chat(http, messages, use_tools=False)
                         raw_text = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-                    except Exception as exc:
+                    except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
                         err = f"AI 重试调用失败: {exc}"
                         await self.ledger.save_ai_decision(
                             session_id=session_id,
@@ -191,7 +194,7 @@ class AIOptimizerAdvisor:
 
                 try:
                     parsed = AIOptimizationDecision.model_validate_json(_extract_json_object(raw_text))
-                except Exception as exc:
+                except (ValidationError, ValueError, TypeError) as exc:
                     val_errs = [f"JSON Schema 解析失败: {exc}"]
                     await self.ledger.save_ai_decision(
                         session_id=session_id,

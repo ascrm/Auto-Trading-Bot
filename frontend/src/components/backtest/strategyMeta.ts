@@ -3,7 +3,7 @@ import type { S1BacktestParams, S2BacktestParams } from "@/types/backtest";
 export type BacktestStrategyId = "s1_donchian" | "s2_oi_funding";
 
 export type S1RangeMode = "7d" | "30d" | "90d" | "custom" | "limit";
-export type S2RangeMode = "3" | "7" | "14" | "28" | "custom";
+export type S2RangeMode = "3" | "7" | "14" | "28" | "60" | "90" | "180" | "custom";
 
 export const DEFAULT_RISK_PARAMS = {
   initialUsdt: 500,

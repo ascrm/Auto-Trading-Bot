@@ -305,7 +305,7 @@ export function SyncedEquityChart({
         lineWidth: 1,
         invertFilledArea: true,
         priceLineVisible: false,
-        lastValueVisible: true,
+        lastValueVisible: false,
         priceFormat: {
           type: "custom",
           minMove: 0.01,
@@ -316,8 +316,8 @@ export function SyncedEquityChart({
     );
 
     const panes = chart.panes();
-    panes[0]?.setStretchFactor(0.68);
-    panes[1]?.setStretchFactor(0.32);
+    panes[0]?.setStretchFactor(0.65);
+    panes[1]?.setStretchFactor(0.35);
 
     chartRef.current = chart;
     equitySeriesRef.current = equitySeries;

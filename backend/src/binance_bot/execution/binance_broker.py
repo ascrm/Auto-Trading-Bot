@@ -69,15 +69,16 @@ class BinanceBroker:
         self._cached_snap_mono: float = 0.0
         self._snapshot_ttl_sec: float = 5.0
         self._time_offset_ms: int = 0
-        self._sync_filled_cids: set[str] = set()
         self._pruned_meta: dict[str, tuple[float, dict[str, Any]]] = {}
         self._logger = get_logger("execution.binance_broker")
 
     def invalidate_cache(self) -> None:
         self._cached_snap_mono = 0.0
 
-    def is_sync_filled(self, client_order_id: str) -> bool:
-        return client_order_id in self._sync_filled_cids
+    def update_leverage(self, leverage: int) -> None:
+        """热更新默认杠杆并清空保证金初始化缓存，确保下次下单重新下发杠杆。"""
+        self.leverage = max(1, int(leverage))
+        self._margin_ready.clear()
 
     def get_recent_meta(self, symbol: str) -> dict[str, Any] | None:
         """获取近期被快照清理的持仓元数据（10 分钟内有效），供私有流异步落账使用。"""
@@ -337,7 +338,11 @@ class BinanceBroker:
             side=req.side,
             order_type=order_type,
             price=check_px,
+            signal_price=check_px,
             quantity=qty,
+            sl_price=req.sl_price or ZERO,
+            tp_price=req.tp_price or ZERO,
+            meta=req.meta,
             status=OrderState.PENDING.value,
             reduce_only=req.reduce_only,
             strategy=req.strategy,
@@ -415,37 +420,37 @@ class BinanceBroker:
 
         avg_price = D(raw.get("avgPrice") or raw.get("price") or check_px)
         ex_id = str(raw.get("orderId") or "")
+        # 按订单数据库 filled_qty 水位差计算同步新增成交量，避免与并发 WS 私有流重复落账
+        cur_order = await self.repo.get_order_by_client_id(req.client_order_id)
+        prev_filled = D(cur_order["filled_qty"]) if cur_order else ZERO
+        sync_delta = max(ZERO, filled_qty - prev_filled)
         await self.repo.update_order_status(
             req.client_order_id,
             status=state.value,
             exchange_order_id=ex_id,
             price=avg_price,
-            filled_qty=filled_qty,
+            filled_qty=max(prev_filled, filled_qty),
         )
         self.invalidate_cache()
 
         est_fee = ZERO
-        if filled_qty > ZERO and state in (OrderState.FILLED, OrderState.PARTIAL):
-            if len(self._sync_filled_cids) > 500:
-                self._sync_filled_cids.clear()
-            self._sync_filled_cids.add(req.client_order_id)
-
+        if sync_delta > ZERO and state in (OrderState.FILLED, OrderState.PARTIAL):
             now_ms = int(time.time() * 1000)
-            notional = quantize_usdt(avg_price * filled_qty)
+            notional = quantize_usdt(avg_price * sync_delta)
             est_fee = quantize_usdt(notional * TAKER_EST_FEE_RATE)
             pos_side = "LONG" if api_side == "BUY" else "SHORT"
 
             if not req.reduce_only:
                 prot = ProtectionResult(ok=True)
-                if req.sl_price:
+                if req.sl_price or req.tp_price:
                     prot = await self.set_protection_orders(
                         raw_sym,
                         pos_side,
                         filled_qty,
-                        D(req.sl_price),
+                        D(req.sl_price) if req.sl_price else None,
                         D(req.tp_price) if req.tp_price else None,
                     )
-                    if not prot.ok:
+                    if req.sl_price and not prot.ok:
                         self._logger.error(
                             "protection_failed_emergency_close",
                             symbol=raw_sym,
@@ -458,7 +463,7 @@ class BinanceBroker:
                             symbol=raw_sym,
                             side=f"OPEN_{pos_side}",
                             price=avg_price,
-                            quantity=filled_qty,
+                            quantity=sync_delta,
                             quote_amount=notional,
                             fee=est_fee,
                             role="TAKER",
@@ -483,19 +488,26 @@ class BinanceBroker:
                             message=f"止损保护单失败已紧急平仓: {prot.message}",
                             raw=raw,
                         )
+                    if req.tp_price and not prot.take_profit_order_id:
+                        self._logger.warning(
+                            "tp_protection_not_attached",
+                            symbol=raw_sym,
+                            client_order_id=req.client_order_id,
+                            error=prot.message,
+                        )
 
                 extra = req.meta or {}
-                sl_val = D(req.sl_price) if req.sl_price else ZERO
-                tp_val = D(req.tp_price) if req.tp_price else ZERO
+                sl_val = D(req.sl_price) if req.sl_price and prot.stop_order_id else ZERO
+                tp_val = D(req.tp_price) if req.tp_price and prot.take_profit_order_id else ZERO
                 async with self.repo.transaction():
                     meta_map = await self._load_pos_meta()
                     prev_meta = meta_map.get(raw_sym)
                     if prev_meta and str(prev_meta.get("side") or "").upper() == pos_side:
                         prev_qty = D(prev_meta.get("qty"))
                         prev_entry = D(prev_meta.get("entry_price") or avg_price)
-                        total_qty = prev_qty + filled_qty
+                        total_qty = prev_qty + sync_delta
                         merged_entry = (
-                            quantize_usdt((prev_entry * prev_qty + avg_price * filled_qty) / total_qty)
+                            quantize_usdt((prev_entry * prev_qty + avg_price * sync_delta) / total_qty)
                             if total_qty > ZERO
                             else avg_price
                         )
@@ -518,7 +530,7 @@ class BinanceBroker:
                             "side": pos_side,
                             "strategy": req.strategy,
                             "entry_price": str(avg_price),
-                            "qty": str(filled_qty),
+                            "qty": str(sync_delta),
                             "stop_loss": str(sl_val),
                             "init_stop_loss": str(sl_val),
                             "take_profit": str(tp_val),
@@ -541,7 +553,7 @@ class BinanceBroker:
                         symbol=raw_sym,
                         side=f"OPEN_{pos_side}",
                         price=avg_price,
-                        quantity=filled_qty,
+                        quantity=sync_delta,
                         quote_amount=notional,
                         fee=est_fee,
                         role="TAKER",
@@ -551,11 +563,12 @@ class BinanceBroker:
                     )
             else:
                 close_pos_side = "LONG" if api_side == "SELL" else "SHORT"
+                actual_ratio = ONE
                 async with self.repo.transaction():
                     meta_map = await self._load_pos_meta()
                     pos_meta = meta_map.get(raw_sym) or self.get_recent_meta(raw_sym) or {}
-                    prev_qty = D(pos_meta.get("qty") or filled_qty)
-                    actual_ratio = min(ONE, filled_qty / prev_qty) if prev_qty > ZERO else ONE
+                    prev_qty = D(pos_meta.get("qty") or sync_delta)
+                    actual_ratio = min(ONE, sync_delta / prev_qty) if prev_qty > ZERO else ONE
                     fill_side = (
                         f"CLOSE_{close_pos_side}"
                         if actual_ratio >= Decimal("0.999")
@@ -567,7 +580,7 @@ class BinanceBroker:
                         symbol=raw_sym,
                         side=fill_side,
                         price=avg_price,
-                        quantity=filled_qty,
+                        quantity=sync_delta,
                         quote_amount=notional,
                         fee=est_fee,
                         role="TAKER",
@@ -577,15 +590,15 @@ class BinanceBroker:
                     )
                     entry_px = D(pos_meta.get("entry_price") or avg_price)
                     gross_pnl = quantize_usdt(
-                        (avg_price - entry_px) * filled_qty
+                        (avg_price - entry_px) * sync_delta
                         if close_pos_side == "LONG"
-                        else (entry_px - avg_price) * filled_qty
+                        else (entry_px - avg_price) * sync_delta
                     )
                     entry_fee_part = quantize_usdt(D(pos_meta.get("entry_fee_share")) * actual_ratio)
                     fee_total = quantize_usdt(est_fee + entry_fee_part)
                     net_pnl = quantize_usdt(gross_pnl - fee_total)
                     lev = max(1, int(req.leverage or self.leverage))
-                    margin_est = quantize_usdt((entry_px * filled_qty) / Decimal(lev))
+                    margin_est = quantize_usdt((entry_px * sync_delta) / Decimal(lev))
                     ret_pct = (net_pnl / margin_est * Decimal(100)) if margin_est > ZERO else ZERO
                     await self.repo.add_closed_pnl(
                         symbol=raw_sym,
@@ -595,7 +608,7 @@ class BinanceBroker:
                         close_ts_ms=now_ms,
                         entry_price=entry_px,
                         exit_price=avg_price,
-                        quantity=filled_qty,
+                        quantity=sync_delta,
                         gross_pnl=gross_pnl,
                         fee_total=fee_total,
                         net_pnl=net_pnl,
@@ -603,6 +616,25 @@ class BinanceBroker:
                         close_reason=req.reason or "平仓",
                         mode=self.mode,
                     )
+                    if raw_sym in meta_map:
+                        if actual_ratio >= Decimal("0.999"):
+                            popped = meta_map.pop(raw_sym, None)
+                            if popped:
+                                self._pruned_meta[raw_sym] = (time.monotonic(), popped)
+                        else:
+                            meta_map[raw_sym] = {
+                                **meta_map[raw_sym],
+                                "qty": str(max(ZERO, prev_qty - sync_delta)),
+                                "entry_fee_share": str(
+                                    max(ZERO, quantize_usdt(D(meta_map[raw_sym].get("entry_fee_share")) - entry_fee_part))
+                                ),
+                            }
+                        await self._save_pos_meta(meta_map)
+                if actual_ratio >= Decimal("0.999"):
+                    try:
+                        await self.cancel_all_algo_orders(raw_sym)
+                    except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+                        self._logger.warning("cleanup_algo_after_reduce_only_failed", symbol=raw_sym, error=str(exc))
 
         return ExecutionResult(
             ok=True,
@@ -646,6 +678,61 @@ class BinanceBroker:
         new_algo_id = ""
         trigger_px: Decimal | None = None
 
+        async def _submit_algo_with_recheck(
+            algo_order_type: str,
+            trigger_price: Decimal,
+            cid_prefix: str,
+        ) -> tuple[str, str]:
+            fixed_cid = gen_client_order_id("prot", cid_prefix)
+            last_err = ""
+            for attempt in range(3):
+                try:
+                    resp = await self._signed_request(
+                        "POST",
+                        "/fapi/v1/algoOrder",
+                        {
+                            "algoType": "CONDITIONAL",
+                            "symbol": raw_sym,
+                            "side": close_side,
+                            "type": algo_order_type,
+                            "triggerPrice": str(trigger_price),
+                            "quantity": str(qty),
+                            "workingType": "MARK_PRICE",
+                            "reduceOnly": "true",
+                            "clientAlgoId": fixed_cid,
+                        },
+                        priority="high",
+                    )
+                    return str(resp.get("algoId") or resp.get("clientAlgoId") or ""), ""
+                except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+                    last_err = str(exc)
+                    # 超时或重复 clientAlgoId (-4116) 前先反查挂单，防止误触发紧急平仓
+                    try:
+                        open_algos = await self.get_open_algo_orders(raw_sym)
+                        for existing_algo in open_algos:
+                            if str(existing_algo.get("clientAlgoId") or "") == fixed_cid:
+                                found_id = str(existing_algo.get("algoId") or fixed_cid)
+                                self._logger.info(
+                                    "algo_recheck_confirmed_open",
+                                    symbol=raw_sym,
+                                    type=algo_order_type,
+                                    client_algo_id=fixed_cid,
+                                    algo_id=found_id,
+                                )
+                                return found_id, ""
+                    except (aiohttp.ClientError, TimeoutError, RuntimeError) as chk_exc:
+                        self._logger.debug("algo_recheck_failed", symbol=raw_sym, error=str(chk_exc))
+                    self._logger.warning(
+                        "algo_order_retry",
+                        symbol=raw_sym,
+                        type=algo_order_type,
+                        attempt=attempt + 1,
+                        error=last_err,
+                    )
+                    if attempt < 2:
+                        await asyncio.sleep(0.5 * (attempt + 1))
+            return "", last_err
+
         if stop_loss is not None:
             sl_dec = D(stop_loss)
             if sl_dec <= ZERO:
@@ -658,34 +745,7 @@ class BinanceBroker:
                 updates["stop_order_id"] = ""
             else:
                 trigger_px = round_tick(sl_dec, rules.tick_size)
-                # 固定 clientAlgoId，重试时防止产生重复孤儿止损单
-                fixed_sl_cid = gen_client_order_id("prot", "sl")
-                last_err = ""
-                for attempt in range(3):
-                    try:
-                        resp = await self._signed_request(
-                            "POST",
-                            "/fapi/v1/algoOrder",
-                            {
-                                "algoType": "CONDITIONAL",
-                                "symbol": raw_sym,
-                                "side": close_side,
-                                "type": "STOP_MARKET",
-                                "triggerPrice": str(trigger_px),
-                                "quantity": str(qty),
-                                "workingType": "MARK_PRICE",
-                                "reduceOnly": "true",
-                                "clientAlgoId": fixed_sl_cid,
-                            },
-                            priority="high",
-                        )
-                        new_algo_id = str(resp.get("algoId") or resp.get("clientAlgoId") or "")
-                        break
-                    except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
-                        last_err = str(exc)
-                        self._logger.warning("algo_sl_retry", symbol=raw_sym, attempt=attempt + 1, error=last_err)
-                        await asyncio.sleep(0.5 * (attempt + 1))
-
+                new_algo_id, last_err = await _submit_algo_with_recheck("STOP_MARKET", trigger_px, "sl")
                 if not new_algo_id:
                     return ProtectionResult(ok=False, message=last_err or "挂止损 Algo 单失败")
 
@@ -715,31 +775,12 @@ class BinanceBroker:
                 updates["take_profit_order_id"] = ""
             else:
                 tp_px = round_tick(tp_dec, rules.tick_size)
-                fixed_tp_cid = gen_client_order_id("prot", "tp")
-                try:
-                    tp_resp = await self._signed_request(
-                        "POST",
-                        "/fapi/v1/algoOrder",
-                        {
-                            "algoType": "CONDITIONAL",
-                            "symbol": raw_sym,
-                            "side": close_side,
-                            "type": "TAKE_PROFIT_MARKET",
-                            "triggerPrice": str(tp_px),
-                            "quantity": str(qty),
-                            "workingType": "MARK_PRICE",
-                            "reduceOnly": "true",
-                            "clientAlgoId": fixed_tp_cid,
-                        },
-                        priority="high",
-                    )
-                    tp_id = str(tp_resp.get("algoId") or "")
-                except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
-                    self._logger.warning("algo_tp_failed", symbol=raw_sym, error=str(exc))
+                tp_id, tp_err = await _submit_algo_with_recheck("TAKE_PROFIT_MARKET", tp_px, "tp")
+                if not tp_id:
+                    self._logger.warning("algo_tp_failed", symbol=raw_sym, error=tp_err)
                     if stop_loss is None:
-                        return ProtectionResult(ok=False, message=f"挂止盈 Algo 单失败: {exc}")
-
-                if tp_id:
+                        return ProtectionResult(ok=False, message=f"挂止盈 Algo 单失败: {tp_err}")
+                else:
                     if old_tp_order_id and old_tp_order_id != tp_id:
                         try:
                             await self.cancel_algo_order(raw_sym, old_tp_order_id)

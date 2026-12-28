@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Play, SlidersHorizontal, Sparkles } from "lucide-react";
 import { toast } from "sonner";
@@ -19,6 +20,8 @@ export function OptimizerProposalCard({
   onLaunched?: (sessionId: string) => void;
 }) {
   const queryClient = useQueryClient();
+  const location = useLocation();
+  const navigate = useNavigate();
   const submittedSessionId = useOptimizerStore(
     (s) => s.submittedProposals[proposal.proposalId]
   );
@@ -27,9 +30,11 @@ export function OptimizerProposalCard({
   const openCreateModal = useOptimizerStore((s) => s.openCreateModal);
   const openReportDrawer = useOptimizerStore((s) => s.openReportDrawer);
   const [submitting, setSubmitting] = useState(false);
+  const launchLockRef = useRef(false);
 
   const handleLaunch = async () => {
-    if (submitting || submittedSessionId) return;
+    if (launchLockRef.current || submitting || submittedSessionId) return;
+    launchLockRef.current = true;
     setSubmitting(true);
     try {
       const res = await startOptimizerSession({
@@ -60,6 +65,7 @@ export function OptimizerProposalCard({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "启动优化会话失败");
     } finally {
+      launchLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -82,6 +88,9 @@ export function OptimizerProposalCard({
       initialUsdt: proposal.initialUsdt,
       searchSpaceOverride: proposal.searchSpaceOverride,
     });
+    if (!location.pathname.startsWith("/optimizer")) {
+      navigate("/optimizer");
+    }
   };
 
   const diffs = proposal.spaceDiffs ?? [];
@@ -185,7 +194,12 @@ export function OptimizerProposalCard({
                 size="xs"
                 variant="secondary"
                 className="border-up/40 text-up"
-                onClick={() => openReportDrawer("wfa", submittedSessionId)}
+                onClick={() => {
+                  openReportDrawer("wfa", submittedSessionId);
+                  if (!location.pathname.startsWith("/optimizer")) {
+                    navigate("/optimizer");
+                  }
+                }}
               >
                 <CheckCircle2 className="h-3.5 w-3.5" /> 已启动 · 查看详情
               </Button>
