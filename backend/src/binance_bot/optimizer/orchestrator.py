@@ -6,6 +6,7 @@ import asyncio
 import threading
 import time
 import uuid
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,6 +14,7 @@ import aiohttp
 
 from binance_bot.bus.base import PUB_OPTIMIZER, BusAdapter
 from binance_bot.config.settings import BotConfig, load_config, load_env_settings, to_binance_symbol
+from binance_bot.core.strategy import S1Params
 from binance_bot.data.market_store import TIMEFRAME_MS, MarketDataStore
 from binance_bot.data.repository import TradingRepository
 from binance_bot.execution.binance_rest import BinanceRestClient
@@ -26,7 +28,7 @@ from binance_bot.optimizer.portfolio_sim import (
     run_wfa_evaluation,
     simulate_s1_portfolio,
 )
-from binance_bot.optimizer.profiles import StrategyProfileStore
+from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
 from binance_bot.optimizer.scoring import (
     PromotionGate,
     compute_plateau_score,
@@ -36,6 +38,7 @@ from binance_bot.optimizer.scoring import (
 )
 from binance_bot.optimizer.search import (
     S1_PARAM_SPECS,
+    apply_search_space_override,
     build_initial_s1_space,
     build_s1_params,
     clone_space,
@@ -74,7 +77,41 @@ class OptimizerManager:
         self.profile_store = profile_store or StrategyProfileStore(repo)
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._live_progress: dict[str, dict[str, Any]] = {}
         self._logger = get_logger("optimizer.orchestrator")
+
+    def get_live_progress(self, session_id: str) -> dict[str, Any] | None:
+        snap = self._live_progress.get(session_id)
+        return dict(snap) if snap is not None else None
+
+    async def resolve_active_s1_params(self, cfg: BotConfig) -> tuple[dict[str, Any], str]:
+        active_id = (cfg.active_s1_profile_id or "").strip()
+        active_params = asdict(S1Params())
+        if not active_id:
+            return active_params, "DEFAULT"
+        try:
+            prof = await self.profile_store.load_and_verify_profile(active_id)
+            merged = dict(active_params)
+            for k, v in (prof.get("params") or {}).items():
+                if k in merged:
+                    merged[k] = v
+            return merged, f"VERIFIED:{active_id}"
+        except ProfileTamperedError as exc:
+            return active_params, f"TAMPERED:{exc}"
+        except FileNotFoundError:
+            return active_params, f"MISSING:{active_id}"
+
+    async def get_meta(self, cfg: BotConfig) -> dict[str, Any]:
+        active_params, status = await self.resolve_active_s1_params(cfg)
+        return {
+            "strategy": "s1_donchian",
+            "tunableParamSpecs": build_initial_s1_space(),
+            "lockedRiskInvariants": RiskInvariantGuard.locked_dict(),
+            "activeS1ProfileId": (cfg.active_s1_profile_id or "").strip(),
+            "activeS1ProfileStatus": status,
+            "activeS1Params": active_params,
+            "defaultPool": list(cfg.s1_pool or []),
+        }
 
     async def shutdown(self) -> None:
         for ev in list(self._cancel_events.values()):
@@ -85,6 +122,7 @@ class OptimizerManager:
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
         self._tasks.clear()
         self._cancel_events.clear()
+        self._live_progress.clear()
 
     async def _publish(
         self,
@@ -109,6 +147,10 @@ class OptimizerManager:
             "bestTrialId": best_trial_id,
             "ts": int(time.time() * 1000),
         }
+        if status == "RUNNING":
+            self._live_progress[session_id] = dict(payload)
+        else:
+            self._live_progress.pop(session_id, None)
         try:
             await self.bus.publish(PUB_OPTIMIZER, payload)
         except Exception as exc:
@@ -122,6 +164,7 @@ class OptimizerManager:
         task = self._tasks.get(session_id)
         if task is not None:
             task.cancel()
+        self._live_progress.pop(session_id, None)
         await self.ledger.update_session(session_id, status="CANCELED", error_message="用户手动取消")
         await self._publish(session_id, status="CANCELED", round_index=0, max_rounds=0, progress=0, stage="已取消")
         return True
@@ -150,6 +193,15 @@ class OptimizerManager:
         use_ai = bool(req.get("useAi", True))
         enable_short = bool(req.get("enableShort", cfg.s1_enable_short))
         initial_usdt = max(100.0, float(req.get("initialUsdt") or cfg.paper_initial_usdt or 500.0))
+        thread_id = str(req.get("threadId") or "").strip()
+
+        raw_override = req.get("searchSpaceOverride")
+        merged_space, space_diffs = apply_search_space_override(build_initial_s1_space(), raw_override)
+        clean_override = (
+            {d["param"]: {"min": d["min"], "max": d["max"]} for d in space_diffs}
+            if space_diffs
+            else {}
+        )
 
         now_ms = int(time.time() * 1000)
         step_ms = TIMEFRAME_MS[timeframe]
@@ -178,6 +230,8 @@ class OptimizerManager:
             "useAi": use_ai,
             "enableShort": enable_short,
             "initialUsdt": initial_usdt,
+            "searchSpaceOverride": clean_override,
+            "threadId": thread_id,
             "lockedRisk": RiskInvariantGuard.locked_dict(),
         }
 
@@ -203,6 +257,30 @@ class OptimizerManager:
             max_rounds=max_rounds,
         )
 
+        if thread_id:
+            try:
+                await self.repo.link_session_to_chat_thread(
+                    thread_id,
+                    session_id,
+                    append_card=True,
+                    card_type="session_launched",
+                    summary=f"已启动优化会话 {session_id}",
+                )
+            except ValueError as exc:
+                self._logger.debug("link_session_to_thread_skipped", thread_id=thread_id, error=str(exc))
+
+        self._live_progress[session_id] = {
+            "sessionId": session_id,
+            "status": "RUNNING",
+            "roundIndex": 0,
+            "maxRounds": max_rounds,
+            "progress": 1,
+            "stage": "任务已入队，准备拉取行情...",
+            "bestScore": None,
+            "bestTrialId": "",
+            "ts": int(time.time() * 1000),
+        }
+
         cancel_ev = threading.Event()
         self._cancel_events[session_id] = cancel_ev
         task = asyncio.create_task(
@@ -216,6 +294,7 @@ class OptimizerManager:
             "datasetFingerprint": split_spec.dataset_fingerprint,
             "symbols": symbols,
             "maxRounds": max_rounds,
+            "searchSpace": merged_space,
         }
 
     async def _sync_pool_data(
@@ -364,7 +443,9 @@ class OptimizerManager:
                 raise ValueError("无法切分有效的 WFA 滚动窗口，请拉长历史回溯月数")
 
             eff_cfg = RiskInvariantGuard.enforce(base_cfg, slippage_rate=0.0010)
-            current_space = build_initial_s1_space()
+            current_space, _ = apply_search_space_override(
+                build_initial_s1_space(), session_cfg.get("searchSpaceOverride")
+            )
             all_evaluated: list[dict[str, Any]] = []
             global_best: dict[str, Any] | None = None
             prev_best_score: float | None = None
@@ -656,6 +737,7 @@ class OptimizerManager:
                     stage=f"优化失败: {exc}",
                 )
         finally:
+            self._live_progress.pop(session_id, None)
             self._tasks.pop(session_id, None)
             self._cancel_events.pop(session_id, None)
 

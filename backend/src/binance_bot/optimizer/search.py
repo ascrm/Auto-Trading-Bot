@@ -230,3 +230,67 @@ def sample_candidates(
 
 def clone_space(space: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return copy.deepcopy(space)
+
+
+def _snap_to_step(val: float, *, hard_min: float, hard_max: float, step: float, is_int: bool) -> int | float:
+    clamped = max(hard_min, min(hard_max, val))
+    snapped = hard_min + round((clamped - hard_min) / step) * step
+    snapped = max(hard_min, min(hard_max, snapped))
+    return int(round(snapped)) if is_int else round(snapped, 4)
+
+
+def apply_search_space_override(
+    base_space: dict[str, dict[str, Any]],
+    override: dict[str, dict[str, Any]] | None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """校验并将 4 维白名单搜索区间覆写合并至基础搜索空间。"""
+    space = copy.deepcopy(base_space)
+    if not override:
+        return space, []
+    if not isinstance(override, dict):
+        raise ValueError("searchSpaceOverride 必须为对象映射")
+
+    diffs: list[dict[str, Any]] = []
+    for key, raw_range in override.items():
+        if key not in S1_PARAM_SPECS or key not in space:
+            raise ValueError(f"不允许覆写白名单外参数: {key}")
+        if not isinstance(raw_range, dict) or "min" not in raw_range or "max" not in raw_range:
+            raise ValueError(f"参数 {key} 必须同时包含 min 和 max 数值")
+        try:
+            raw_min = float(raw_range["min"])
+            raw_max = float(raw_range["max"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"参数 {key} 的上下界必须为合法数值") from exc
+        if not (math.isfinite(raw_min) and math.isfinite(raw_max)):
+            raise ValueError(f"参数 {key} 的上下界不能为 NaN 或无穷大")
+
+        spec = space[key]
+        hard_min = float(spec["hardMin"])
+        hard_max = float(spec["hardMax"])
+        step = max(1e-6, float(spec["step"]))
+        is_int = bool(spec.get("isInt", False))
+        default_min = spec["min"]
+        default_max = spec["max"]
+
+        lo = _snap_to_step(raw_min, hard_min=hard_min, hard_max=hard_max, step=step, is_int=is_int)
+        hi = _snap_to_step(raw_max, hard_min=hard_min, hard_max=hard_max, step=step, is_int=is_int)
+        if float(hi) - float(lo) < 2.0 * step - 1e-9:
+            raise ValueError(f"参数 {key} 区间 [{lo}, {hi}] 过窄，至少需包含 2 个步长 ({step})")
+
+        spec["min"] = lo
+        spec["max"] = hi
+        if float(lo) != float(default_min) or float(hi) != float(default_max):
+            diffs.append(
+                {
+                    "param": key,
+                    "label": str(spec.get("label") or key),
+                    "defaultMin": default_min,
+                    "defaultMax": default_max,
+                    "min": lo,
+                    "max": hi,
+                    "step": spec["step"],
+                    "hardMin": spec["hardMin"],
+                    "hardMax": spec["hardMax"],
+                }
+            )
+    return space, diffs

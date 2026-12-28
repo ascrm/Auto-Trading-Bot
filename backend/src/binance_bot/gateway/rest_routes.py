@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any, Literal
 
 import aiohttp
 from fastapi import APIRouter, Query, Request
+from fastapi.responses import StreamingResponse
 
 from binance_bot.bus.base import SNAP_ACCOUNT, SNAP_DRIFT, SNAP_HEALTH
 from binance_bot.config.schemas import (
@@ -58,7 +60,7 @@ from binance_bot.execution.rate_limiter import BinanceRateLimiter
 from binance_bot.logging_setup import get_logger
 from binance_bot.optimizer.chat_agent import QuantChatAgent
 from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
-from binance_bot.optimizer.vault import HoldoutVaultError
+from binance_bot.optimizer.vault import HoldoutVaultError, RiskInvariantGuard
 
 router = APIRouter(prefix="/api/v1")
 _logger = get_logger("gateway.rest_routes")
@@ -890,18 +892,36 @@ async def create_optimizer_session(body: dict[str, Any], request: Request) -> di
         raise ApiError(500, "OPTIMIZER_START_FAILED", f"启动优化会话失败: {exc}") from exc
 
 
+@router.get("/optimizer/meta")
+async def get_optimizer_meta(request: Request) -> dict[str, Any]:
+    st = _state(request)
+    cfg = await _load_cfg(request)
+    return await st.optimizer_manager.get_meta(cfg)
+
+
 @router.get("/optimizer/sessions")
 async def list_optimizer_sessions(
     request: Request, limit: int = Query(30, ge=1, le=100)
 ) -> list[dict[str, Any]]:
-    return await _state(request).optimizer_manager.ledger.list_sessions(limit=limit)
+    mgr = _state(request).optimizer_manager
+    rows = await mgr.ledger.list_sessions(limit=limit)
+    for row in rows:
+        row["liveProgress"] = mgr.get_live_progress(str(row["sessionId"]))
+    return rows
 
 
 @router.get("/optimizer/sessions/{session_id}")
 async def get_optimizer_session_detail(session_id: str, request: Request) -> dict[str, Any]:
-    detail = await _state(request).optimizer_manager.ledger.get_session_detail(session_id)
+    st = _state(request)
+    mgr = st.optimizer_manager
+    detail = await mgr.ledger.get_session_detail(session_id)
     if detail is None:
         raise ApiError(404, "SESSION_NOT_FOUND", f"未找到优化会话: {session_id}")
+    cfg = await _load_cfg(request)
+    active_params, _ = await mgr.resolve_active_s1_params(cfg)
+    detail["liveProgress"] = mgr.get_live_progress(session_id)
+    detail["activeS1Params"] = active_params
+    detail["lockedRiskInvariants"] = RiskInvariantGuard.locked_dict()
     return detail
 
 
@@ -1012,6 +1032,47 @@ async def create_agent_thread(body: dict[str, Any], request: Request) -> dict[st
     return await _state(request).repo.create_chat_thread(thread_id=tid, title=title, context=ctx)
 
 
+@router.patch("/agent/threads/{thread_id}")
+async def patch_agent_thread(thread_id: str, body: dict[str, Any], request: Request) -> dict[str, Any]:
+    repo = _state(request).repo
+    existing = await repo.get_chat_thread(thread_id)
+    if existing is None:
+        raise ApiError(404, "THREAD_NOT_FOUND", f"未找到对话线程: {thread_id}")
+    title = str(body["title"]).strip()[:60] if "title" in body and body["title"] is not None else None
+    if title == "":
+        raise ApiError(400, "INVALID_TITLE", "对话标题不能为空")
+    ctx: dict[str, Any] | None = None
+    if "context" in body and isinstance(body.get("context"), dict):
+        ctx = {**(existing.get("context") or {}), **body["context"]}
+    await repo.touch_chat_thread(thread_id, title=title, context=ctx)
+    updated = await repo.get_chat_thread(thread_id)
+    return updated or existing
+
+
+@router.post("/agent/threads/{thread_id}/link-session")
+async def link_session_to_agent_thread(
+    thread_id: str, body: dict[str, Any], request: Request
+) -> dict[str, Any]:
+    st = _state(request)
+    session_id = str(body.get("sessionId") or "").strip()
+    if not session_id:
+        raise ApiError(400, "INVALID_SESSION_ID", "缺少 sessionId")
+    if await st.repo.get_chat_thread(thread_id) is None:
+        raise ApiError(404, "THREAD_NOT_FOUND", f"未找到对话线程: {thread_id}")
+    if await st.optimizer_manager.ledger.get_session_detail(session_id) is None:
+        raise ApiError(404, "SESSION_NOT_FOUND", f"未找到优化会话: {session_id}")
+    append_card = bool(body.get("appendCard", True))
+    card_type = str(body.get("cardType") or "session_linked").strip() or "session_linked"
+    summary = str(body.get("summary") or "").strip()
+    return await st.repo.link_session_to_chat_thread(
+        thread_id,
+        session_id,
+        append_card=append_card,
+        card_type=card_type,
+        summary=summary,
+    )
+
+
 @router.get("/agent/threads/{thread_id}/messages")
 async def list_agent_messages(
     thread_id: str, request: Request, limit: int = Query(80, ge=1, le=200)
@@ -1043,3 +1104,36 @@ async def post_agent_chat(body: dict[str, Any], request: Request) -> dict[str, A
         return await agent.chat(thread_id=thread_id, message=message, context=context)
     except ValueError as exc:
         raise ApiError(400, "INVALID_CHAT_REQUEST", str(exc)) from exc
+
+
+@router.post("/agent/chat/stream")
+async def post_agent_chat_stream(body: dict[str, Any], request: Request) -> StreamingResponse:
+    message = str(body.get("message") or "").strip()
+    if not message:
+        raise ApiError(400, "EMPTY_MESSAGE", "消息内容不能为空")
+    if len(message) > 4000:
+        raise ApiError(400, "MESSAGE_TOO_LONG", "单条消息长度不能超过 4000 字符")
+    thread_id = str(body.get("threadId") or "").strip() or None
+    context = body.get("context") if isinstance(body.get("context"), dict) else {}
+    st = _state(request)
+    agent = QuantChatAgent(st.repo, st.bus)
+
+    async def event_gen():
+        async for evt_name, evt_data in agent.stream_chat(
+            thread_id=thread_id,
+            message=message,
+            context=context,
+            is_disconnected=request.is_disconnected,
+        ):
+            payload = json.dumps(evt_data, ensure_ascii=False, default=str)
+            yield f"event: {evt_name}\ndata: {payload}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

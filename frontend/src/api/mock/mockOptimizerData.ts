@@ -1,6 +1,8 @@
+import { eventBus } from "@/services/eventBus";
 import type {
   CreateOptimizerSessionRequest,
   DriftStatus,
+  OptimizerMetaResponse,
   OptimizerSessionDetail,
   OptimizerSessionSummary,
   StrategyProfile,
@@ -361,26 +363,244 @@ let mockDetail: OptimizerSessionDetail = {
 };
 
 let mockProfiles: StrategyProfile[] = [];
+const mockSessionDetails = new Map<string, OptimizerSessionDetail>();
+const mockTimers = new Map<string, number[]>();
+
+const MOCK_ACTIVE_S1_PARAMS: Record<string, number> = {
+  dc_entry_period: 20,
+  dc_exit_period: 10,
+  ema_period: 200,
+  atr_period: 14,
+  adx_period: 14,
+  adx_threshold: 20,
+  vol_ma_period: 20,
+  init_sl_atr_mult: 2.0,
+  trailing_atr_mult: 2.5,
+  cooldown_hours: 4,
+};
+
+const MOCK_LOCKED_RISK: Record<string, string | number> = {
+  leverage: 3,
+  marginMode: "ISOLATED",
+  riskPerTradePct: 2.0,
+  maxNotionalEquityRatio: 0.8,
+  maxConcurrentPositions: 3,
+  dailyMaxLossPct: 6.0,
+  maxDrawdownPct: 20.0,
+  feeRate: 0.0005,
+  slippageRate: 0.001,
+  shortFundingBlockRate: -0.002,
+  executionModel: "NEXT_BAR_OPEN",
+};
+
+const MOCK_TUNABLE_SPECS: OptimizerMetaResponse["tunableParamSpecs"] = {
+  dc_entry_period: {
+    label: "唐奇安入场周期",
+    isInt: true,
+    min: 12,
+    max: 48,
+    step: 2,
+    hardMin: 12,
+    hardMax: 48,
+    default: 20,
+  },
+  adx_threshold: {
+    label: "ADX 过滤阈值",
+    isInt: false,
+    min: 14,
+    max: 32,
+    step: 2,
+    hardMin: 14,
+    hardMax: 32,
+    default: 20,
+  },
+  init_sl_atr_mult: {
+    label: "初始止损 ATR 倍数",
+    isInt: false,
+    min: 1.5,
+    max: 3.5,
+    step: 0.25,
+    hardMin: 1.5,
+    hardMax: 3.5,
+    default: 2.0,
+  },
+  trailing_atr_mult: {
+    label: "追踪止盈 ATR 倍数",
+    isInt: false,
+    min: 1.8,
+    max: 4.5,
+    step: 0.25,
+    hardMin: 1.8,
+    hardMax: 4.5,
+    default: 2.5,
+  },
+};
+
+function ensureMockStore(): void {
+  if (!mockSessionDetails.has(mockDetail.sessionId)) {
+    mockSessionDetails.set(mockDetail.sessionId, {
+      ...mockDetail,
+      activeS1Params: { ...MOCK_ACTIVE_S1_PARAMS },
+      lockedRiskInvariants: { ...MOCK_LOCKED_RISK },
+    });
+  }
+}
+
+export function getMockOptimizerMeta(): OptimizerMetaResponse {
+  return {
+    strategy: "s1_donchian",
+    tunableParamSpecs: { ...MOCK_TUNABLE_SPECS },
+    lockedRiskInvariants: { ...MOCK_LOCKED_RISK },
+    activeS1ProfileId: "",
+    activeS1ProfileStatus: "DEFAULT",
+    activeS1Params: { ...MOCK_ACTIVE_S1_PARAMS },
+    defaultPool: ["ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "SUIUSDT"],
+  };
+}
 
 export function getMockOptimizerSessions(): OptimizerSessionSummary[] {
-  const { rounds: _r, trials: _t, bestTrial: _b, wfaFolds: _w, worstTrades: _wt, aiDecisions: _a, holdoutAudit: _h, config: _c, ...summary } = mockDetail;
-  void _r; void _t; void _b; void _w; void _wt; void _a; void _h; void _c;
-  return [summary];
+  ensureMockStore();
+  return Array.from(mockSessionDetails.values())
+    .sort((a, b) => b.createdAtTs - a.createdAtTs)
+    .map((d) => {
+      const {
+        rounds: _r,
+        trials: _t,
+        bestTrial: _b,
+        wfaFolds: _w,
+        worstTrades: _wt,
+        aiDecisions: _a,
+        holdoutAudit: _h,
+        config: _c,
+        activeS1Params: _ap,
+        lockedRiskInvariants: _lr,
+        ...summary
+      } = d;
+      void _r; void _t; void _b; void _w; void _wt; void _a; void _h; void _c; void _ap; void _lr;
+      return summary;
+    });
 }
 
 export function getMockOptimizerDetail(sessionId: string): OptimizerSessionDetail {
-  void sessionId;
-  return mockDetail;
+  ensureMockStore();
+  return mockSessionDetails.get(sessionId) ?? mockSessionDetails.get(mockDetail.sessionId) ?? mockDetail;
+}
+
+export function cancelMockOptimizerSession(sessionId: string): { canceled: boolean } {
+  const timers = mockTimers.get(sessionId);
+  if (timers) {
+    for (const tid of timers) window.clearTimeout(tid);
+    mockTimers.delete(sessionId);
+  }
+  const existing = mockSessionDetails.get(sessionId);
+  if (!existing || existing.status !== "RUNNING") return { canceled: false };
+  mockSessionDetails.set(sessionId, {
+    ...existing,
+    status: "CANCELED",
+    errorMessage: "用户手动取消",
+    liveProgress: null,
+    updatedAtTs: Date.now(),
+  });
+  eventBus.emit("optimizer:progress", {
+    sessionId,
+    status: "CANCELED",
+    roundIndex: existing.currentRound,
+    maxRounds: existing.maxRounds,
+    progress: 0,
+    stage: "已取消",
+    ts: Date.now(),
+  });
+  return { canceled: true };
 }
 
 export function createMockOptimizerSession(req: CreateOptimizerSessionRequest): { sessionId: string; status: string } {
-  mockDetail = {
+  ensureMockStore();
+  const createdTs = Date.now();
+  const newId = `opt_mock_${new Date(createdTs).toISOString().replace(/[-:T.Z]/g, "").slice(0, 14)}`;
+  const maxRounds = req.maxRounds || 3;
+  const created: OptimizerSessionDetail = {
     ...mockDetail,
+    sessionId: newId,
     symbols: req.symbols,
-    maxRounds: req.maxRounds,
-    updatedAtTs: Date.now(),
+    maxRounds,
+    currentRound: 0,
+    status: "RUNNING",
+    config: { ...req },
+    createdAtTs: createdTs,
+    updatedAtTs: createdTs,
+    activeS1Params: { ...MOCK_ACTIVE_S1_PARAMS },
+    lockedRiskInvariants: { ...MOCK_LOCKED_RISK },
+    liveProgress: {
+      sessionId: newId,
+      status: "RUNNING",
+      roundIndex: 0,
+      maxRounds,
+      progress: 8,
+      stage: "Mock：正在同步历史 K 线与资金费率...",
+      bestScore: null,
+      ts: createdTs,
+    },
+    holdoutAudit: mockDetail.holdoutAudit
+      ? { ...mockDetail.holdoutAudit, sessionId: newId, status: "SEALED", passed: false, unsealedAtTs: null }
+      : null,
   };
-  return { sessionId: mockDetail.sessionId, status: "GATE_PASSED" };
+  mockSessionDetails.set(newId, created);
+  mockDetail = created;
+
+  const steps: Array<{ delay: number; round: number; progress: number; stage: string; score: number | null }> = [
+    { delay: 400, round: 0, progress: 22, stage: `第 1/${maxRounds} 轮 WFA 搜索与高原采样...`, score: 0.312 },
+    { delay: 1400, round: 1, progress: 56, stage: `第 2/${maxRounds} 轮 AI 证据诊断与收缩空间...`, score: 0.468 },
+    { delay: 2400, round: Math.max(0, maxRounds - 1), progress: 84, stage: `第 ${maxRounds}/${maxRounds} 轮 Top-5 邻域稳健性评估...`, score: 0.531 },
+  ];
+  const timerIds: number[] = [];
+  for (const st of steps) {
+    const tid = window.setTimeout(() => {
+      const cur = mockSessionDetails.get(newId);
+      if (!cur || cur.status !== "RUNNING") return;
+      const prog = {
+        sessionId: newId,
+        status: "RUNNING" as const,
+        roundIndex: st.round,
+        maxRounds,
+        progress: st.progress,
+        stage: st.stage,
+        bestScore: st.score,
+        bestTrialId: "opt_demo_r2_t018",
+        ts: Date.now(),
+      };
+      mockSessionDetails.set(newId, { ...cur, currentRound: st.round, bestScore: st.score, liveProgress: prog, updatedAtTs: Date.now() });
+      eventBus.emit("optimizer:progress", prog);
+    }, st.delay);
+    timerIds.push(tid);
+  }
+  const finishTid = window.setTimeout(() => {
+    const cur = mockSessionDetails.get(newId);
+    if (!cur || cur.status !== "RUNNING") return;
+    mockTimers.delete(newId);
+    mockSessionDetails.set(newId, {
+      ...cur,
+      status: "GATE_PASSED",
+      currentRound: maxRounds,
+      bestScore: 0.531,
+      liveProgress: null,
+      updatedAtTs: Date.now(),
+    });
+    eventBus.emit("optimizer:progress", {
+      sessionId: newId,
+      status: "GATE_PASSED",
+      roundIndex: maxRounds,
+      maxRounds,
+      progress: 100,
+      stage: "准入门禁通过，等待人工触发一次性盲测解封",
+      bestScore: 0.531,
+      bestTrialId: "opt_demo_r2_t018",
+      ts: Date.now(),
+    });
+  }, 3400);
+  timerIds.push(finishTid);
+  mockTimers.set(newId, timerIds);
+
+  return { sessionId: newId, status: "RUNNING" };
 }
 
 export function unsealMockHoldout(): UnsealHoldoutResponse {
@@ -403,7 +623,7 @@ export function unsealMockHoldout(): UnsealHoldoutResponse {
     activatedAtTs: null,
   };
   mockProfiles = [profile, ...mockProfiles];
-  mockDetail = {
+  const updated: OptimizerSessionDetail = {
     ...mockDetail,
     status: "PROMOTED",
     promotedProfileId: profile.profileId,
@@ -420,6 +640,8 @@ export function unsealMockHoldout(): UnsealHoldoutResponse {
         }
       : null,
   };
+  mockDetail = updated;
+  mockSessionDetails.set(updated.sessionId, updated);
   return {
     sessionId: mockDetail.sessionId,
     passed: true,

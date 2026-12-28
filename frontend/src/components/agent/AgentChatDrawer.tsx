@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -20,6 +20,7 @@ import {
   fetchAgentThreads,
   sendAgentChatMessage,
 } from "@/api/endpoints";
+import { MarkdownRenderer } from "@/components/agent/MarkdownRenderer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -40,92 +41,6 @@ const QUICK_PROMPTS = [
   "分析当前最优实验的 OOS 最差亏损单和横盘磨损",
   "检查当前实盘退化监控状态与已签发参数包",
 ];
-
-function renderInline(text: string): ReactNode[] {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return parts.map((seg, i) => {
-    if (seg.startsWith("**") && seg.endsWith("**") && seg.length > 4) {
-      return (
-        <strong key={i} className="font-semibold text-ink">
-          {seg.slice(2, -2)}
-        </strong>
-      );
-    }
-    if (seg.startsWith("`") && seg.endsWith("`") && seg.length > 2) {
-      return (
-        <code
-          key={i}
-          className="rounded bg-canvas px-1 py-0.5 font-mono text-[11px] text-accent-soft"
-        >
-          {seg.slice(1, -1)}
-        </code>
-      );
-    }
-    return <Fragment key={i}>{seg}</Fragment>;
-  });
-}
-
-function SafeMarkdown({ content }: { content: string }) {
-  const blocks = content.split(/```([\s\S]*?)```/g);
-  return (
-    <div className="space-y-1.5 text-[12.5px] leading-relaxed text-ink/95">
-      {blocks.map((blk, bIdx) => {
-        if (bIdx % 2 === 1) {
-          const code = blk.replace(/^[a-zA-Z0-9_-]*\n/, "");
-          return (
-            <pre
-              key={bIdx}
-              className="overflow-x-auto rounded border border-line bg-canvas p-2 font-mono text-[11px] text-ink"
-            >
-              {code}
-            </pre>
-          );
-        }
-        const lines = blk.split("\n");
-        return (
-          <div key={bIdx} className="space-y-1">
-            {lines.map((line, lIdx) => {
-              const trimmed = line.trim();
-              if (!trimmed) return <div key={lIdx} className="h-1" />;
-              if (trimmed.startsWith("### ")) {
-                return (
-                  <div key={lIdx} className="pt-1 text-xs font-semibold text-accent-soft">
-                    {renderInline(trimmed.slice(4))}
-                  </div>
-                );
-              }
-              if (trimmed.startsWith("## ")) {
-                return (
-                  <div key={lIdx} className="pt-1 text-[13px] font-semibold text-ink">
-                    {renderInline(trimmed.slice(3))}
-                  </div>
-                );
-              }
-              if (/^[-*]\s+/.test(trimmed)) {
-                return (
-                  <div key={lIdx} className="flex gap-1.5 pl-1">
-                    <span className="text-muted">•</span>
-                    <div className="min-w-0 flex-1">{renderInline(trimmed.replace(/^[-*]\s+/, ""))}</div>
-                  </div>
-                );
-              }
-              if (/^\d+\.\s+/.test(trimmed)) {
-                const match = trimmed.match(/^(\d+\.)\s+(.*)$/);
-                return (
-                  <div key={lIdx} className="flex gap-1.5 pl-1">
-                    <span className="num shrink-0 text-muted">{match?.[1]}</span>
-                    <div className="min-w-0 flex-1">{renderInline(match?.[2] ?? "")}</div>
-                  </div>
-                );
-              }
-              return <p key={lIdx}>{renderInline(line)}</p>;
-            })}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
 
 export function AgentChatDrawer() {
   const location = useLocation();
@@ -379,7 +294,7 @@ export function AgentChatDrawer() {
                 {isUser ? (
                   <div className="whitespace-pre-wrap break-words">{msg.content}</div>
                 ) : (
-                  <SafeMarkdown content={msg.content} />
+                  <MarkdownRenderer content={msg.content} className="text-[12.5px]" />
                 )}
 
                 {!isUser && msg.toolCalls?.length ? (

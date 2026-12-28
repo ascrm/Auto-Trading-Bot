@@ -259,6 +259,46 @@ export interface OptimizerHoldoutAudit {
   unsealedAtTs: number | null;
 }
 
+export interface SearchSpaceRange {
+  min: number;
+  max: number;
+}
+
+export type SearchSpaceOverride = Record<string, SearchSpaceRange>;
+
+export interface SearchSpaceParamSpec {
+  label: string;
+  isInt: boolean;
+  min: number;
+  max: number;
+  step: number;
+  hardMin: number;
+  hardMax: number;
+  default: number;
+}
+
+export interface SearchSpaceDiffItem {
+  param: string;
+  label: string;
+  defaultMin: number;
+  defaultMax: number;
+  min: number;
+  max: number;
+  step: number;
+  hardMin: number;
+  hardMax: number;
+}
+
+export interface OptimizerMetaResponse {
+  strategy: string;
+  tunableParamSpecs: Record<string, SearchSpaceParamSpec>;
+  lockedRiskInvariants: Record<string, string | number>;
+  activeS1ProfileId: string;
+  activeS1ProfileStatus: string;
+  activeS1Params: Record<string, number>;
+  defaultPool: string[];
+}
+
 export interface OptimizerSessionSummary {
   sessionId: string;
   strategy: string;
@@ -276,6 +316,7 @@ export interface OptimizerSessionSummary {
   gateResult: GateResult;
   promotedProfileId: string;
   errorMessage: string;
+  liveProgress?: OptimizerProgress | null;
   createdAtTs: number;
   updatedAtTs: number;
 }
@@ -289,6 +330,8 @@ export interface OptimizerSessionDetail extends OptimizerSessionSummary {
   worstTrades: OptimizerTrade[];
   aiDecisions: OptimizerAiDecisionRecord[];
   holdoutAudit: OptimizerHoldoutAudit | null;
+  activeS1Params?: Record<string, number>;
+  lockedRiskInvariants?: Record<string, string | number>;
 }
 
 export interface CreateOptimizerSessionRequest {
@@ -304,6 +347,8 @@ export interface CreateOptimizerSessionRequest {
   useAi: boolean;
   enableShort: boolean;
   initialUsdt: number;
+  searchSpaceOverride?: SearchSpaceOverride;
+  threadId?: string | null;
 }
 
 export interface UnsealHoldoutResponse {

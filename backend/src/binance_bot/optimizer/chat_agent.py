@@ -4,22 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict
 from typing import Any
 
 import aiohttp
 
 from binance_bot.bus.base import SNAP_DRIFT, BusAdapter
-from binance_bot.config.settings import load_config, load_env_settings
+from binance_bot.config.settings import load_config, load_env_settings, to_binance_symbol
 from binance_bot.core.strategy import S1Params
+from binance_bot.data.market_store import TIMEFRAME_MS
 from binance_bot.data.repository import TradingRepository
 from binance_bot.logging_setup import get_logger
 from binance_bot.optimizer.ledger import OptimizationLedger
+from binance_bot.optimizer.portfolio_sim import build_wfa_folds
 from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
-from binance_bot.optimizer.search import S1_PARAM_SPECS
-from binance_bot.optimizer.vault import RiskInvariantGuard
+from binance_bot.optimizer.search import (
+    S1_PARAM_SPECS,
+    apply_search_space_override,
+    build_initial_s1_space,
+)
+from binance_bot.optimizer.vault import DatasetSplitter, RiskInvariantGuard
+
+_USDT_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,20}USDT$")
 
 _CHAT_SYSTEM_PROMPT = """你是部署在 Binance USDⓈ-M U 本位永续合约交易终端内的「AI 量化审计与答疑助手」。
 你的服务对象是准备使用 500~1500 USDT 真实资金上主网实战的交易者（账户最大回撤红线 20%，3x 逐仓，默认单笔风险 2%）。
@@ -27,9 +37,10 @@ _CHAT_SYSTEM_PROMPT = """你是部署在 Binance USDⓈ-M U 本位永续合约�
 你的职责与铁律：
 1. **通俗清晰地答疑**：解释策略参数（如 `dc_entry_period`、`adx_threshold`、`init_sl_atr_mult`、`trailing_atr_mult`、`ema_period` 等）、回测指标（Sharpe/Sortino/Calmar/PF/WFA/高原分/Page-Hinkley/2x滑点压测/去前5%暴利单）与风控规则时，用直观中文配实际数值范围解释“它影响什么、调大调小的利弊”。
 2. **证据驱动的冷酷审计**：只要用户问到“当前配置、某次优化会话、过拟合风险、最差亏损单、能否上实盘、退化监控状态、参数包”等具体事实时，**必须先调用只读工具读取真实 SQLite 数据再作答**，严禁编造任何数字或交易 ID！
-3. **严格只读与防盲测泄露**：你无权下单、无权修改配置或风控参数、无权解封 Holdout 盲测锁箱；若某会话的盲测状态仍是 `SEALED`，明确告知盲测未解封并尊重隔离。
-4. **反过拟合审计视角**：评估优化会话时重点检查：① IS 与 OOS 衰减/剪刀差；② 邻域高原正期望率是否 >=80% 且无孤岛尖峰；③ 2x 滑点与剔除前 5% 暴利单后是否仍盈利；④ 跨币种盈利占比与单币集中度；⑤ OOS 笔数统计显著性；⑥ AI 历史校验是否有过拒单/幻觉记录。宁可劝用户淘汰不达标策略，也绝不鼓励强行上实盘。
-5. 输出简洁精炼的中文 Markdown（善用短列表、加粗关键结论与数字对比）。"""
+3. **人机共决提案机制**：当用户希望发起新优化实验、基于某次诊断结果收窄搜索空间、或设计对比实验方案时，调用 `propose_optimizer_run` 生成经过严格校验的结构化提案卡片。该工具**不会自动启动任务**，必须由用户在前端卡片上人工点击「确认并启动优化」。
+4. **严格只读与防盲测泄露**：你无权下单、无权修改配置或风控参数、无权解封 Holdout 盲测锁箱、无权激活参数包；若某会话的盲测状态仍是 `SEALED`，明确告知盲测未解封并尊重隔离。
+5. **反过拟合审计视角**：评估优化会话时重点检查：① IS 与 OOS 衰减/剪刀差；② 邻域高原正期望率是否 >=80% 且无孤岛尖峰；③ 2x 滑点与剔除前 5% 暴利单后是否仍盈利；④ 跨币种盈利占比与单币集中度；⑤ OOS 笔数统计显著性；⑥ AI 历史校验是否有过拒单/幻觉记录。宁可劝用户淘汰不达标策略，也绝不鼓励强行上实盘。
+6. 输出简洁精炼的中文 Markdown（善用短列表、表格、加粗关键结论与数字对比）。"""
 
 CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -104,6 +115,49 @@ CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_optimizer_run",
+            "description": "仅用于只读校验并生成「防过拟合优化启动提案卡片」供用户人工确认；本工具不会自动启动优化任务。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "提案简短标题（中文）"},
+                    "symbols": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "USDT 永续合约标的池，至少 3 个，例如 [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\"]",
+                    },
+                    "rationale": {"type": "string", "description": "提出该方案或收缩搜索空间的诊断依据"},
+                    "lookbackMonths": {"type": "integer", "minimum": 6, "maximum": 24, "default": 12},
+                    "maxRounds": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+                    "trialsPerRound": {"type": "integer", "minimum": 8, "maximum": 60, "default": 20},
+                    "isDays": {"type": "integer", "minimum": 30, "maximum": 180, "default": 90},
+                    "oosDays": {"type": "integer", "minimum": 14, "maximum": 60, "default": 30},
+                    "minOosTrades": {"type": "integer", "minimum": 20, "maximum": 200, "default": 80},
+                    "useAi": {"type": "boolean", "default": True},
+                    "enableShort": {"type": "boolean", "default": True},
+                    "initialUsdt": {"type": "number", "minimum": 100, "maximum": 100000, "default": 500},
+                    "searchSpaceOverride": {
+                        "type": "object",
+                        "description": "可选：4 维白名单参数子集覆写（dc_entry_period/adx_threshold/init_sl_atr_mult/trailing_atr_mult），每项为 {\"min\": x, \"max\": y}",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "min": {"type": "number"},
+                                "max": {"type": "number"},
+                            },
+                            "required": ["min", "max"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["title", "symbols", "rationale"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 
@@ -118,6 +172,7 @@ class AgentChatTools:
         self.max_calls = max(1, int(max_calls))
         self.calls_made = 0
         self.trace: list[dict[str, Any]] = []
+        self.proposals: list[dict[str, Any]] = []
 
     async def execute(self, tool_name: str, raw_args: dict[str, Any]) -> str:
         if self.calls_made >= self.max_calls:
@@ -294,6 +349,101 @@ class AgentChatTools:
             runs = await self.repo.list_backtest_runs(limit=limit)
             return {"backtests": runs}
 
+        if tool_name == "propose_optimizer_run":
+            fallback = await asyncio.to_thread(load_config)
+            cfg = await self.repo.ensure_bot_config_seeded(fallback)
+            title = str(args.get("title") or "").strip()[:80] or "S1 防过拟合优化方案"
+            rationale = str(args.get("rationale") or "").strip()[:800] or "基于当前配置与诊断结果生成的优化建议"
+            raw_symbols = args.get("symbols")
+            if not raw_symbols:
+                raw_symbols = list(cfg.s1_pool or [])
+            if not isinstance(raw_symbols, list):
+                return {"ok": False, "error": "symbols 必须为字符串数组"}
+            clean_symbols = sorted({to_binance_symbol(str(s)) for s in raw_symbols if str(s).strip()})
+            invalid_syms = [s for s in clean_symbols if not _USDT_SYMBOL_RE.match(s)]
+            if invalid_syms:
+                return {"ok": False, "error": f"存在非法 USDT 永续合约代码: {', '.join(invalid_syms)}"}
+            if len(clean_symbols) < 3:
+                return {"ok": False, "error": "防过拟合要求跨币池验证，请至少提供 3 个永续合约标的"}
+
+            lookback_months = max(6, min(int(args.get("lookbackMonths") or 12), 24))
+            max_rounds = max(1, min(int(args.get("maxRounds") or 3), 5))
+            trials_per_round = max(8, min(int(args.get("trialsPerRound") or 20), 60))
+            is_days = max(30, min(int(args.get("isDays") or 90), 180))
+            oos_days = max(14, min(int(args.get("oosDays") or 30), 60))
+            min_oos_trades = max(20, min(int(args.get("minOosTrades") or 80), 200))
+            use_ai = bool(args.get("useAi", True))
+            enable_short = bool(args.get("enableShort", cfg.s1_enable_short))
+            initial_usdt = max(100.0, min(float(args.get("initialUsdt") or cfg.paper_initial_usdt or 500.0), 100000.0))
+
+            now_ms = int(time.time() * 1000)
+            step_ms = TIMEFRAME_MS["1h"]
+            end_ms = (now_ms // step_ms) * step_ms - step_ms
+            start_ms = end_ms - lookback_months * 30 * 86_400_000
+            try:
+                split_spec = DatasetSplitter.split(
+                    strategy="s1_donchian",
+                    symbols=clean_symbols,
+                    timeframe="1h",
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    holdout_ratio=0.20,
+                    warmup_bars=210,
+                )
+                folds = build_wfa_folds(
+                    split_spec.start_ms,
+                    split_spec.dev_end_ms,
+                    is_days=is_days,
+                    oos_days=oos_days,
+                    step_days=oos_days,
+                    warmup_ms=split_spec.warmup_ms,
+                )
+                if len(folds) < 2:
+                    return {
+                        "ok": False,
+                        "error": f"当前时间窗仅能切分 {len(folds)} 折 WFA（至少需要 2 折），请增大 lookbackMonths 或缩短 isDays/oosDays",
+                    }
+                _, space_diffs = apply_search_space_override(
+                    build_initial_s1_space(),
+                    args.get("searchSpaceOverride"),
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+            clean_override = {d["param"]: {"min": d["min"], "max": d["max"]} for d in space_diffs}
+            dev_days = int(round((split_spec.dev_end_ms - split_spec.start_ms) / 86_400_000))
+            holdout_days = int(round((split_spec.holdout_end_ms - split_spec.dev_end_ms) / 86_400_000))
+            proposal = {
+                "proposalId": f"prop_{int(time.time())}_{uuid.uuid4().hex[:6]}",
+                "title": title,
+                "rationale": rationale,
+                "strategy": "s1_donchian",
+                "timeframe": "1h",
+                "symbols": clean_symbols,
+                "lookbackMonths": lookback_months,
+                "maxRounds": max_rounds,
+                "trialsPerRound": trials_per_round,
+                "isDays": is_days,
+                "oosDays": oos_days,
+                "minOosTrades": min_oos_trades,
+                "useAi": use_ai,
+                "enableShort": enable_short,
+                "initialUsdt": initial_usdt,
+                "searchSpaceOverride": clean_override,
+                "spaceDiffs": space_diffs,
+                "estimatedFolds": len(folds),
+                "devDays": dev_days,
+                "holdoutDays": holdout_days,
+                "estimatedTrials": max_rounds * trials_per_round + 1,
+                "createdAtTs": now_ms,
+            }
+            self.proposals.append(proposal)
+            return {
+                "ok": True,
+                "proposal": proposal,
+                "note": "提案已通过只读校验并生成交互卡片，不会自动启动；等待用户人工点击「确认并启动优化」。",
+            }
+
         return {"error": f"不支持的只读工具: {tool_name}"}
 
 
@@ -382,6 +532,7 @@ class QuantChatAgent:
 
         tools = AgentChatTools(self.repo, self.bus, max_calls=6)
         reply_text = ""
+        reasoning_parts: list[str] = []
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as http:
                 for _ in range(5):
@@ -394,6 +545,9 @@ class QuantChatAgent:
                     )
                     choice = (resp.get("choices") or [{}])[0]
                     amsg = choice.get("message") or {}
+                    rc = str(amsg.get("reasoning_content") or "")
+                    if rc:
+                        reasoning_parts.append(rc)
                     tcs = amsg.get("tool_calls") or []
                     if not tcs:
                         reply_text = str(amsg.get("content") or "").strip()
@@ -428,12 +582,260 @@ class QuantChatAgent:
             self._logger.warning("quant_chat_agent_error", error=str(exc))
             reply_text = f"调用 AI 模型时出错：{exc}"
 
+        meta: dict[str, Any] = {}
+        if tools.proposals:
+            meta["proposals"] = tools.proposals
+        if reasoning_parts:
+            meta["reasoning"] = "\n\n".join(reasoning_parts).strip()
+
         asst_rec = await self.repo.add_chat_message(
             thread_id=eff_tid,
             role="assistant",
             content=reply_text,
             tool_calls=tools.trace,
+            metadata=meta,
             model=model,
         )
         await self.repo.touch_chat_thread(eff_tid)
         return {"threadId": eff_tid, "userMessage": user_rec, "assistantMessage": asst_rec}
+
+    async def stream_chat(
+        self,
+        *,
+        thread_id: str | None,
+        message: str,
+        context: dict[str, Any] | None = None,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """流式执行量化审计对话，按 SSE 事件二元组 yield (event_name, payload)。"""
+        clean_msg = str(message or "").strip()
+        if not clean_msg:
+            raise ValueError("消息内容不能为空")
+
+        env = await asyncio.to_thread(load_env_settings)
+        base_url = env.opt_llm_base_url.strip().rstrip("/")
+        api_key = env.opt_llm_api_key.strip()
+        model = env.opt_llm_model.strip() or "deepseek-chat"
+        timeout_sec = max(20, int(env.opt_llm_timeout_sec or 90))
+
+        ctx = dict(context or {})
+        eff_tid = str(thread_id or "").strip()
+        existing = await self.repo.get_chat_thread(eff_tid) if eff_tid else None
+        if existing is None:
+            eff_tid = f"chat_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:6]}"
+            title = clean_msg.replace("\n", " ")[:24]
+            await self.repo.create_chat_thread(thread_id=eff_tid, title=title, context=ctx)
+        else:
+            merged_ctx = {**(existing.get("context") or {}), **ctx}
+            await self.repo.touch_chat_thread(eff_tid, context=merged_ctx)
+            ctx = merged_ctx
+
+        user_rec = await self.repo.add_chat_message(thread_id=eff_tid, role="user", content=clean_msg)
+        yield ("meta", {"threadId": eff_tid, "userMessage": user_rec, "model": model})
+
+        if not base_url or not api_key:
+            hint = "尚未配置 `OPT_LLM_BASE_URL` 或 `OPT_LLM_API_KEY`。请前往 **设置 → 账户与连接 → 高级连接与调试** 配置并保存后再对话。"
+            yield ("delta", {"text": hint})
+            asst_rec = await self.repo.add_chat_message(
+                thread_id=eff_tid, role="assistant", content=hint, model=""
+            )
+            await self.repo.touch_chat_thread(eff_tid)
+            yield ("done", {"threadId": eff_tid, "assistantMessage": asst_rec})
+            return
+
+        history = await self.repo.list_chat_messages(eff_tid, limit=16)
+        ctx_hint = json.dumps(ctx, ensure_ascii=False) if ctx else "{}"
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": f"{_CHAT_SYSTEM_PROMPT}\n\n当前用户前端页面上下文：{ctx_hint}",
+            }
+        ]
+        for h in history:
+            if h["role"] in ("user", "assistant"):
+                messages.append({"role": h["role"], "content": h["content"]})
+
+        url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        tools = AgentChatTools(self.repo, self.bus, max_calls=6)
+        emitted_content: list[str] = []
+        emitted_reasoning: list[str] = []
+        truncated = False
+        had_error = False
+
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_sec)) as http:
+                for _ in range(5):
+                    if is_disconnected and await is_disconnected():
+                        truncated = True
+                        break
+
+                    payload: dict[str, Any] = {
+                        "model": model,
+                        "messages": messages,
+                        "tools": CHAT_TOOL_SCHEMAS,
+                        "tool_choice": "auto",
+                        "stream": True,
+                    }
+                    if "reasoner" not in model.lower():
+                        payload["temperature"] = 0.25
+
+                    round_content: list[str] = []
+                    round_reasoning: list[str] = []
+                    tc_map: dict[int, dict[str, str]] = {}
+                    sse_buf = ""
+
+                    async with http.post(url, headers=headers, json=payload) as resp:
+                        if resp.status >= 400:
+                            raw_err = await resp.text()
+                            raise RuntimeError(f"LLM HTTP {resp.status}: {raw_err[:240]}")
+
+                        async for chunk in resp.content.iter_any():
+                            if is_disconnected and await is_disconnected():
+                                truncated = True
+                                break
+                            sse_buf += chunk.decode("utf-8", errors="ignore")
+                            while "\n" in sse_buf:
+                                line, sse_buf = sse_buf.split("\n", 1)
+                                line = line.strip()
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if data_str == "[DONE]":
+                                    continue
+                                try:
+                                    evt = json.loads(data_str)
+                                except ValueError:
+                                    continue
+                                choices = evt.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or {}
+
+                                r_delta = delta.get("reasoning_content")
+                                if r_delta:
+                                    text_r = str(r_delta)
+                                    round_reasoning.append(text_r)
+                                    emitted_reasoning.append(text_r)
+                                    yield ("reasoning_delta", {"text": text_r})
+
+                                c_delta = delta.get("content")
+                                if c_delta:
+                                    text_c = str(c_delta)
+                                    round_content.append(text_c)
+                                    emitted_content.append(text_c)
+                                    yield ("delta", {"text": text_c})
+
+                                tc_deltas = delta.get("tool_calls") or []
+                                for tcd in tc_deltas:
+                                    idx = int(tcd.get("index") or 0)
+                                    acc = tc_map.setdefault(
+                                        idx,
+                                        {"id": "", "type": "function", "name": "", "arguments": ""},
+                                    )
+                                    if tcd.get("id"):
+                                        acc["id"] = str(tcd["id"])
+                                    fn_d = tcd.get("function") or {}
+                                    if fn_d.get("name"):
+                                        acc["name"] += str(fn_d["name"])
+                                    if fn_d.get("arguments"):
+                                        acc["arguments"] += str(fn_d["arguments"])
+
+                    if truncated:
+                        break
+
+                    if not tc_map:
+                        break
+
+                    ordered_tcs = [
+                        {
+                            "id": tc_map[i]["id"] or f"call_{i}_{uuid.uuid4().hex[:6]}",
+                            "type": "function",
+                            "function": {
+                                "name": tc_map[i]["name"],
+                                "arguments": tc_map[i]["arguments"] or "{}",
+                            },
+                        }
+                        for i in sorted(tc_map.keys())
+                    ]
+                    assistant_entry: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": "".join(round_content),
+                        "tool_calls": ordered_tcs,
+                    }
+                    if round_reasoning:
+                        assistant_entry["reasoning_content"] = "".join(round_reasoning)
+                    messages.append(assistant_entry)
+
+                    for tc in ordered_tcs:
+                        if is_disconnected and await is_disconnected():
+                            truncated = True
+                            break
+                        call_id = tc["id"]
+                        tname = tc["function"]["name"]
+                        try:
+                            targs = json.loads(tc["function"]["arguments"])
+                            if not isinstance(targs, dict):
+                                targs = {}
+                        except ValueError:
+                            targs = {}
+
+                        yield ("tool_start", {"callId": call_id, "tool": tname, "args": targs})
+                        prev_prop_count = len(tools.proposals)
+                        out = await tools.execute(tname, targs)
+                        yield (
+                            "tool_end",
+                            {
+                                "callId": call_id,
+                                "tool": tname,
+                                "args": targs,
+                                "resultBytes": len(out),
+                            },
+                        )
+                        if len(tools.proposals) > prev_prop_count:
+                            for prop in tools.proposals[prev_prop_count:]:
+                                yield ("proposal", {"proposal": prop})
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": out,
+                            }
+                        )
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError, OSError) as exc:
+            had_error = True
+            self._logger.warning("quant_chat_agent_stream_error", error=str(exc))
+            yield ("error", {"message": str(exc)})
+            if not emitted_content:
+                emitted_content.append(f"调用 AI 模型时出错：{exc}")
+
+        final_content = "".join(emitted_content).strip()
+        if not final_content and not truncated and not had_error:
+            final_content = "已完成账本查询，但模型未返回最终文本总结，请重试或换一种问法。"
+            yield ("delta", {"text": final_content})
+
+        if final_content or tools.proposals or tools.trace:
+            meta: dict[str, Any] = {}
+            if tools.proposals:
+                meta["proposals"] = tools.proposals
+            if emitted_reasoning:
+                meta["reasoning"] = "".join(emitted_reasoning).strip()
+            if truncated:
+                meta["truncated"] = True
+            if had_error:
+                meta["error"] = True
+            asst_rec = await self.repo.add_chat_message(
+                thread_id=eff_tid,
+                role="assistant",
+                content=final_content,
+                tool_calls=tools.trace,
+                metadata=meta,
+                model=model,
+            )
+            await self.repo.touch_chat_thread(eff_tid)
+            if not truncated:
+                yield ("done", {"threadId": eff_tid, "assistantMessage": asst_rec})

@@ -20,6 +20,8 @@ const buttonVariants = cva(
         sell: "bg-down text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_1px_2px_rgba(0,0,0,0.35)] hover:bg-down/90",
         danger:
           "bg-down/15 text-down-soft border border-down/45 hover:bg-down/25 hover:border-down/70",
+        destructive:
+          "bg-down text-white border border-down hover:bg-down/90",
         warn: "bg-warn/15 text-warn border border-warn/40 hover:bg-warn/25 hover:border-warn/65",
       },
       size: {

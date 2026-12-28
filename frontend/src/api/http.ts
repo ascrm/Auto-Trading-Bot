@@ -13,9 +13,13 @@ export class HttpApiError extends Error {
   }
 }
 
-function resolveUrl(path: string): string {
+export function resolveApiUrl(path: string): string {
   const base = useSystemStore.getState().restBaseUrl.trim().replace(/\/+$/, "");
   return `${base}${path}`;
+}
+
+function resolveUrl(path: string): string {
+  return resolveApiUrl(path);
 }
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {

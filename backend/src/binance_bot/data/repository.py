@@ -529,11 +529,20 @@ class TradingRepository:
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
                 model TEXT NOT NULL DEFAULT '',
                 created_at_ms INTEGER NOT NULL
             );
             """
         )
+
+        # 兼容旧库：为 agent_chat_messages 补齐 metadata_json 列
+        cur = await conn.execute("PRAGMA table_info(agent_chat_messages)")
+        msg_cols = {str(r["name"]) for r in await cur.fetchall()}
+        if "metadata_json" not in msg_cols:
+            await conn.execute(
+                "ALTER TABLE agent_chat_messages ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"
+            )
 
         # 兼容旧库：在创建依赖 mode 的复合索引前先补齐缺失列
         for table in _MODE_TABLES:
@@ -2037,17 +2046,27 @@ class TradingRepository:
         role: str,
         content: str,
         tool_calls: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
         model: str = "",
     ) -> dict[str, Any]:
         now = _now_ms()
         tc = tool_calls or []
+        meta = dict(metadata or {})
         async with self._write_scope() as conn:
             cur = await conn.execute(
                 """
-                INSERT INTO agent_chat_messages (thread_id, role, content, tool_calls_json, model, created_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO agent_chat_messages (thread_id, role, content, tool_calls_json, metadata_json, model, created_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (thread_id, role, content, json.dumps(tc, ensure_ascii=False), model, now),
+                (
+                    thread_id,
+                    role,
+                    content,
+                    json.dumps(tc, ensure_ascii=False),
+                    json.dumps(meta, ensure_ascii=False),
+                    model,
+                    now,
+                ),
             )
             msg_id = int(cur.lastrowid or 0)
         return {
@@ -2056,16 +2075,17 @@ class TradingRepository:
             "role": role,
             "content": content,
             "toolCalls": tc,
+            "metadata": meta,
             "model": model,
             "createdAtTs": now,
         }
 
-    async def list_chat_messages(self, thread_id: str, limit: int = 60) -> list[dict[str, Any]]:
+    async def list_chat_messages(self, thread_id: str, limit: int = 80) -> list[dict[str, Any]]:
         conn = self._require_conn()
         eff = max(1, min(int(limit), 200))
         cur = await conn.execute(
             """
-            SELECT id, thread_id, role, content, tool_calls_json, model, created_at_ms
+            SELECT id, thread_id, role, content, tool_calls_json, metadata_json, model, created_at_ms
             FROM agent_chat_messages
             WHERE thread_id = ?
             ORDER BY id DESC
@@ -2080,6 +2100,10 @@ class TradingRepository:
                 tc = json.loads(str(r["tool_calls_json"]))
             except (TypeError, ValueError):
                 tc = []
+            try:
+                meta = json.loads(str(r["metadata_json"]))
+            except (TypeError, ValueError):
+                meta = {}
             items.append(
                 {
                     "id": int(r["id"]),
@@ -2087,8 +2111,38 @@ class TradingRepository:
                     "role": str(r["role"]),
                     "content": str(r["content"]),
                     "toolCalls": tc if isinstance(tc, list) else [],
+                    "metadata": meta if isinstance(meta, dict) else {},
                     "model": str(r["model"]),
                     "createdAtTs": int(r["created_at_ms"]),
                 }
             )
         return items
+
+    async def link_session_to_chat_thread(
+        self,
+        thread_id: str,
+        session_id: str,
+        *,
+        append_card: bool = True,
+        card_type: str = "session_launched",
+        summary: str = "",
+    ) -> dict[str, Any]:
+        thread = await self.get_chat_thread(thread_id)
+        if thread is None:
+            raise ValueError(f"未找到对话线程: {thread_id}")
+        ctx = dict(thread.get("context") or {})
+        linked = [str(x) for x in (ctx.get("linkedSessionIds") or []) if str(x).strip() and str(x) != session_id]
+        linked.insert(0, session_id)
+        ctx["activeSessionId"] = session_id
+        ctx["linkedSessionIds"] = linked[:30]
+        await self.touch_chat_thread(thread_id, context=ctx)
+        card_msg: dict[str, Any] | None = None
+        if append_card:
+            card_msg = await self.add_chat_message(
+                thread_id=thread_id,
+                role="system_card",
+                content=summary or f"已关联优化会话 {session_id}",
+                metadata={"cardType": card_type, "sessionId": session_id},
+            )
+        updated = await self.get_chat_thread(thread_id)
+        return {"thread": updated, "cardMessage": card_msg}

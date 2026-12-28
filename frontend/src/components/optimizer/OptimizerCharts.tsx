@@ -53,9 +53,17 @@ function useEChart() {
     if (!el) return;
     const chart = echarts.init(el, undefined, { renderer: "canvas" });
     inst.current = chart;
-    const obs = new ResizeObserver(() => chart.resize());
+    let rafId = 0;
+    const obs = new ResizeObserver(() => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        chart.resize();
+      });
+    });
     obs.observe(el);
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       obs.disconnect();
       inst.current = null;
       chart.dispose();
@@ -250,7 +258,7 @@ export function WfaEvolutionCharts({
   }, [rounds, rndChart.inst]);
 
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
+    <div className="inspector-grid-2">
       <div className="rounded-md border border-line bg-panel p-3">
         <div className="mb-1 flex items-center justify-between">
           <span className="text-xs font-semibold text-ink">WFA 拼接样本外净值与回撤</span>
@@ -497,12 +505,20 @@ export function PlateauHeatmapCharts({
   }, [neighborhood, sensChart.inst]);
 
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
+    <div className="inspector-grid-2">
       <div className="rounded-md border border-line bg-panel p-3">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold text-ink">2D 参数高原热力图（优选平坦高地）</span>
           <div className="flex items-center gap-2">
-            <Select value={paramX} onValueChange={setParamX}>
+            <Select
+              value={paramX}
+              onValueChange={(nextX) => {
+                if (nextX === paramY) {
+                  setParamY(paramX);
+                }
+                setParamX(nextX);
+              }}
+            >
               <SelectTrigger className="h-7 w-[124px] text-xs">
                 <SelectValue />
               </SelectTrigger>
@@ -514,7 +530,15 @@ export function PlateauHeatmapCharts({
                 ))}
               </SelectContent>
             </Select>
-            <Select value={paramY} onValueChange={setParamY}>
+            <Select
+              value={paramY}
+              onValueChange={(nextY) => {
+                if (nextY === paramX) {
+                  setParamX(paramY);
+                }
+                setParamY(nextY);
+              }}
+            >
               <SelectTrigger className="h-7 w-[124px] text-xs">
                 <SelectValue />
               </SelectTrigger>
@@ -713,7 +737,7 @@ export function AttributionCharts({
   }, [cost, costChart.inst]);
 
   return (
-    <div className="grid gap-4 lg:grid-cols-3">
+    <div className="inspector-grid-3">
       <div className="rounded-md border border-line bg-panel p-3">
         <div className="mb-1 text-xs font-semibold text-ink">行情状态归因（OOS）</div>
         <div ref={regChart.ref} className="h-[260px] w-full" />

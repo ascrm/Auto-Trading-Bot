@@ -1,38 +1,44 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Bot,
-  CheckCircle2,
-  FlaskConical,
-  Lock,
-  Play,
+  Loader2,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  Plus,
+  Search,
+  ShieldAlert,
   ShieldCheck,
   Square,
-  XCircle,
+  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   activateStrategyProfile,
   cancelOptimizerSession,
+  deleteAgentThread,
+  fetchAgentThreads,
   fetchDriftStatus,
+  fetchOptimizerMeta,
   fetchOptimizerSessionDetail,
   fetchOptimizerSessions,
   fetchStrategyProfiles,
+  linkSessionToThread,
   resetDriftStatus,
-  startOptimizerSession,
   unsealOptimizerHoldout,
+  updateAgentThread,
 } from "@/api/endpoints";
-import { AiAuditTimeline } from "@/components/optimizer/AiAuditTimeline";
-import { DriftAndHoldoutPanel } from "@/components/optimizer/DriftStatusPanel";
-import {
-  AttributionCharts,
-  PlateauHeatmapCharts,
-  WfaEvolutionCharts,
-} from "@/components/optimizer/OptimizerCharts";
-import { Badge } from "@/components/ui/badge";
+import { AgentWorkspace } from "@/components/agent/AgentWorkspace";
+import { AntiOverfitReportDrawer } from "@/components/optimizer/AntiOverfitReportDrawer";
+import { ConfirmActionDialog } from "@/components/optimizer/ConfirmActionDialog";
+import { CreateOptimizerModal } from "@/components/optimizer/CreateOptimizerModal";
+import { DriftAndProfilesModal } from "@/components/optimizer/DriftAndProfilesModal";
+import { DRIFT_LEVEL_META } from "@/components/optimizer/DriftStatusPanel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { NumberInput } from "@/components/ui/number-input";
 import {
   Select,
   SelectContent,
@@ -40,84 +46,334 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { eventBus } from "@/services/eventBus";
-import { useAgentChatStore } from "@/stores/useAgentChatStore";
-import type { OptimizerProgress, OptimizerSessionStatus } from "@/types/optimizer";
+import { useOptimizerStore } from "@/stores/useOptimizerStore";
+import type { AgentChatThread } from "@/types/agent";
+import type { OptimizerSessionSummary, SearchSpaceOverride } from "@/types/optimizer";
 import { cn } from "@/utils/cn";
-import { formatFullTime } from "@/utils/format";
+import { formatTime } from "@/utils/format";
 
-const DEFAULT_POOL =
-  "ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,SUIUSDT,AVAXUSDT,LINKUSDT,AAVEUSDT,ADAUSDT";
+const LEFT_WIDTH_KEY = "quant_opt_left_width";
+const RIGHT_WIDTH_KEY = "quant_opt_right_width";
+const DEFAULT_LEFT_WIDTH = 256;
+const MIN_LEFT_WIDTH = 200;
+const MAX_LEFT_WIDTH = 360;
+const DEFAULT_RIGHT_WIDTH = 520;
+const MIN_RIGHT_WIDTH = 360;
+const MAX_RIGHT_WIDTH = 860;
+const MIN_CENTER_WIDTH = 380;
 
-const STATUS_BADGE: Record<
-  OptimizerSessionStatus,
-  { label: string; variant: "default" | "up" | "down" | "warn" }
-> = {
-  RUNNING: { label: "运行中", variant: "default" },
-  GATE_PASSED: { label: "门禁通过·待解封", variant: "warn" },
-  GATE_FAILED: { label: "门禁未通过", variant: "down" },
-  PROMOTED: { label: "盲测通过·已签发", variant: "up" },
-  HOLDOUT_FAILED: { label: "盲测淘汰", variant: "down" },
-  CANCELED: { label: "已取消", variant: "default" },
-  FAILED: { label: "执行失败", variant: "down" },
-};
+function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(parsed)));
+  } catch {
+    return fallback;
+  }
+}
 
-const PIPELINE_STEPS = ["数据切分", "WFA搜索", "高原检验", "AI诊断", "准入门禁", "盲测锁箱"];
+function writeStoredWidth(key: string, value: number): void {
+  try {
+    window.localStorage.setItem(key, String(Math.round(value)));
+  } catch {
+    // 忽略本地存储写入异常
+  }
+}
 
-function stepIndexFor(status: OptimizerSessionStatus | undefined, stage: string): number {
-  if (!status) return -1;
-  if (status === "PROMOTED" || status === "HOLDOUT_FAILED") return 5;
-  if (status === "GATE_PASSED" || status === "GATE_FAILED") return 4;
-  if (stage.includes("AI")) return 3;
-  if (stage.includes("高原")) return 2;
-  if (stage.includes("WFA") || stage.includes("搜索")) return 1;
-  return 0;
+function shortSessionId(sessionId: string): string {
+  if (sessionId.length <= 14) return sessionId;
+  return `${sessionId.slice(0, 4)}…${sessionId.slice(-6)}`;
+}
+
+function getSessionStatusDotClass(status: string): string {
+  switch (status) {
+    case "RUNNING":
+      return "bg-accent animate-pulse";
+    case "GATE_PASSED":
+    case "PROMOTED":
+      return "bg-up";
+    case "CANCELED":
+      return "bg-warn";
+    case "GATE_FAILED":
+    case "HOLDOUT_FAILED":
+    case "FAILED":
+      return "bg-down";
+    default:
+      return "bg-muted";
+  }
+}
+
+function groupThreadsByDate(
+  threads: AgentChatThread[]
+): Array<{ label: string; items: AgentChatThread[] }> {
+  const now = new Date();
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  ).getTime();
+  const sevenDaysAgo = startOfToday - 6 * 24 * 3600 * 1000;
+
+  const today: AgentChatThread[] = [];
+  const last7: AgentChatThread[] = [];
+  const earlier: AgentChatThread[] = [];
+
+  for (const t of threads) {
+    const ts = t.updatedAtTs || t.createdAtTs || 0;
+    if (ts >= startOfToday) {
+      today.push(t);
+    } else if (ts >= sevenDaysAgo) {
+      last7.push(t);
+    } else {
+      earlier.push(t);
+    }
+  }
+
+  return [
+    { label: "今天", items: today },
+    { label: "近 7 天", items: last7 },
+    { label: "更早", items: earlier },
+  ].filter((g) => g.items.length > 0);
 }
 
 export function OptimizerPage() {
   const queryClient = useQueryClient();
 
-  const [poolText, setPoolText] = useState(DEFAULT_POOL);
-  const [lookbackMonths, setLookbackMonths] = useState("12");
-  const [maxRounds, setMaxRounds] = useState(4);
-  const [trialsPerRound, setTrialsPerRound] = useState(24);
-  const [isDays, setIsDays] = useState(90);
-  const [oosDays, setOosDays] = useState(30);
-  const [minOosTrades, setMinOosTrades] = useState(80);
-  const [initialUsdt, setInitialUsdt] = useState(500);
-  const [enableShort, setEnableShort] = useState(true);
-  const [useAi, setUseAi] = useState(true);
+  const activeSessionId = useOptimizerStore((s) => s.activeSessionId);
+  const liveProgressBySession = useOptimizerStore((s) => s.liveProgressBySession);
+  const rightPanelOpen = useOptimizerStore((s) => s.rightPanelOpen);
+  const setActiveSessionId = useOptimizerStore((s) => s.setActiveSessionId);
+  const clearLiveProgress = useOptimizerStore((s) => s.clearLiveProgress);
+  const toggleRightPanel = useOptimizerStore((s) => s.toggleRightPanel);
+  const openDriftModal = useOptimizerStore((s) => s.openDriftModal);
+  const openCreateModal = useOptimizerStore((s) => s.openCreateModal);
 
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [liveProgress, setLiveProgress] = useState<OptimizerProgress | null>(null);
-  const [starting, setStarting] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [threadSearch, setThreadSearch] = useState("");
+  const [leftWidth, setLeftWidth] = useState(() =>
+    readStoredWidth(LEFT_WIDTH_KEY, DEFAULT_LEFT_WIDTH, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
+  );
+  const [rightWidth, setRightWidth] = useState(() =>
+    readStoredWidth(
+      RIGHT_WIDTH_KEY,
+      DEFAULT_RIGHT_WIDTH,
+      MIN_RIGHT_WIDTH,
+      MAX_RIGHT_WIDTH
+    )
+  );
+  const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
+
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
+
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+  const [canceling, setCanceling] = useState(false);
+  const [pendingDeleteThread, setPendingDeleteThread] =
+    useState<AgentChatThread | null>(null);
+  const [deletingThread, setDeletingThread] = useState(false);
   const [unsealing, setUnsealing] = useState(false);
   const [activatingId, setActivatingId] = useState<string | null>(null);
   const [resettingDrift, setResettingDrift] = useState(false);
 
+  const leftWidthRef = useRef(leftWidth);
+  const rightWidthRef = useRef(rightWidth);
+  const sidebarOpenRef = useRef(sidebarOpen);
+  const rightPanelOpenRef = useRef(rightPanelOpen);
+
+  useEffect(() => {
+    leftWidthRef.current = leftWidth;
+  }, [leftWidth]);
+  useEffect(() => {
+    rightWidthRef.current = rightWidth;
+  }, [rightWidth]);
+  useEffect(() => {
+    sidebarOpenRef.current = sidebarOpen;
+  }, [sidebarOpen]);
+  useEffect(() => {
+    rightPanelOpenRef.current = rightPanelOpen;
+  }, [rightPanelOpen]);
+
+  // 窄窗口自适应压窄左右栏，优先保留中间主舞台可用宽度
+  const clampPanelsToContainer = useCallback((containerWidth: number) => {
+    if (containerWidth <= 0) return;
+    const isLeftOpen = sidebarOpenRef.current;
+    const isRightOpen = rightPanelOpenRef.current;
+    const curLeft = isLeftOpen ? leftWidthRef.current : 0;
+    const curRight = isRightOpen ? rightWidthRef.current : 0;
+    let overflow = curLeft + curRight + MIN_CENTER_WIDTH - containerWidth;
+    if (overflow <= 0) return;
+
+    if (isRightOpen) {
+      const nextRight = Math.max(MIN_RIGHT_WIDTH, rightWidthRef.current - overflow);
+      const saved = rightWidthRef.current - nextRight;
+      if (saved > 0) {
+        overflow -= saved;
+        setRightWidth(nextRight);
+      }
+    }
+    if (overflow > 0 && isLeftOpen) {
+      const nextLeft = Math.max(MIN_LEFT_WIDTH, leftWidthRef.current - overflow);
+      if (nextLeft !== leftWidthRef.current) {
+        setLeftWidth(nextLeft);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const obs = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      clampPanelsToContainer(entry.contentRect.width);
+    });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [clampPanelsToContainer]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    clampPanelsToContainer(el.getBoundingClientRect().width);
+  }, [sidebarOpen, rightPanelOpen, clampPanelsToContainer]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (searchOpen) {
+      const timer = window.setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 40);
+      return () => window.clearTimeout(timer);
+    }
+  }, [searchOpen]);
+
+  const startResize = (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startLeft = leftWidthRef.current;
+    const startRight = rightWidthRef.current;
+    const containerWidth = containerRef.current?.getBoundingClientRect().width ?? 1440;
+
+    setResizingSide(side);
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    let latestValue = side === "left" ? startLeft : startRight;
+
+    const handleMove = (ev: PointerEvent) => {
+      const delta = ev.clientX - startX;
+      if (side === "left") {
+        const reservedRight = rightPanelOpenRef.current ? rightWidthRef.current : 0;
+        const maxLeft = Math.max(
+          MIN_LEFT_WIDTH,
+          Math.min(MAX_LEFT_WIDTH, containerWidth - MIN_CENTER_WIDTH - reservedRight)
+        );
+        latestValue = Math.round(Math.min(maxLeft, Math.max(MIN_LEFT_WIDTH, startLeft + delta)));
+        setLeftWidth(latestValue);
+      } else {
+        const reservedLeft = sidebarOpenRef.current ? leftWidthRef.current : 0;
+        const maxRight = Math.max(
+          MIN_RIGHT_WIDTH,
+          Math.min(MAX_RIGHT_WIDTH, containerWidth - MIN_CENTER_WIDTH - reservedLeft)
+        );
+        latestValue = Math.round(
+          Math.min(maxRight, Math.max(MIN_RIGHT_WIDTH, startRight - delta))
+        );
+        setRightWidth(latestValue);
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      setResizingSide(null);
+      dragCleanupRef.current = null;
+    };
+
+    const handleUp = () => {
+      writeStoredWidth(
+        side === "left" ? LEFT_WIDTH_KEY : RIGHT_WIDTH_KEY,
+        latestValue
+      );
+      cleanup();
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+  };
+
+  const resetPanelWidth = (side: "left" | "right") => {
+    const containerWidth = containerRef.current?.getBoundingClientRect().width ?? 1440;
+    if (side === "left") {
+      const reservedRight = rightPanelOpenRef.current ? rightWidthRef.current : 0;
+      const maxLeft = Math.max(
+        MIN_LEFT_WIDTH,
+        Math.min(MAX_LEFT_WIDTH, containerWidth - MIN_CENTER_WIDTH - reservedRight)
+      );
+      const next = Math.min(DEFAULT_LEFT_WIDTH, maxLeft);
+      setLeftWidth(next);
+      writeStoredWidth(LEFT_WIDTH_KEY, next);
+    } else {
+      const reservedLeft = sidebarOpenRef.current ? leftWidthRef.current : 0;
+      const maxRight = Math.max(
+        MIN_RIGHT_WIDTH,
+        Math.min(MAX_RIGHT_WIDTH, containerWidth - MIN_CENTER_WIDTH - reservedLeft)
+      );
+      const next = Math.min(DEFAULT_RIGHT_WIDTH, maxRight);
+      setRightWidth(next);
+      writeStoredWidth(RIGHT_WIDTH_KEY, next);
+    }
+  };
+
+  const metaQuery = useQuery({
+    queryKey: ["optimizer-meta"],
+    queryFn: fetchOptimizerMeta,
+    staleTime: 60_000,
+  });
+
+  const threadsQuery = useQuery({
+    queryKey: ["agent-threads"],
+    queryFn: fetchAgentThreads,
+  });
+
   const sessionsQuery = useQuery({
     queryKey: ["optimizer-sessions"],
     queryFn: fetchOptimizerSessions,
+    refetchInterval: 15_000,
   });
 
-  const activeSessionId = selectedSessionId ?? sessionsQuery.data?.[0]?.sessionId ?? null;
-  const setAgentContextSessionId = useAgentChatStore((s) => s.setContextSessionId);
-  const openAgentWithPrompt = useAgentChatStore((s) => s.openWithPrompt);
-
-  useEffect(() => {
-    setAgentContextSessionId(activeSessionId);
-  }, [activeSessionId, setAgentContextSessionId]);
-
   const detailQuery = useQuery({
-    queryKey: ["optimizer-session-detail", activeSessionId],
+    queryKey: ["optimizer-detail", activeSessionId],
     queryFn: () => fetchOptimizerSessionDetail(activeSessionId as string),
     enabled: Boolean(activeSessionId),
+    refetchInterval: (q) => (q.state.data?.status === "RUNNING" ? 4000 : false),
   });
 
   const profilesQuery = useQuery({
-    queryKey: ["strategy-profiles"],
+    queryKey: ["optimizer-profiles"],
     queryFn: fetchStrategyProfiles,
   });
 
@@ -127,97 +383,224 @@ export function OptimizerPage() {
     refetchInterval: 30_000,
   });
 
+  const sessions = useMemo(() => sessionsQuery.data ?? [], [sessionsQuery.data]);
+  const threads = useMemo(() => threadsQuery.data ?? [], [threadsQuery.data]);
+
   useEffect(() => {
-    return eventBus.on("optimizer:progress", (evt) => {
-      setLiveProgress(evt);
-      if (evt.status !== "RUNNING") {
-        void queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
-        void queryClient.invalidateQueries({ queryKey: ["optimizer-session-detail", evt.sessionId] });
-        void queryClient.invalidateQueries({ queryKey: ["strategy-profiles"] });
-      } else if (evt.stage.includes("轮") || evt.progress >= 100) {
-        void queryClient.invalidateQueries({ queryKey: ["optimizer-session-detail", evt.sessionId] });
+    if (!activeSessionId && sessions.length > 0) {
+      const running = sessions.find((s) => s.status === "RUNNING");
+      setActiveSessionId((running ?? sessions[0]).sessionId);
+    }
+  }, [activeSessionId, sessions, setActiveSessionId]);
+
+  const runningProgress = useMemo(() => {
+    const liveValues = Object.values(liveProgressBySession).filter(
+      (p) => p.status === "RUNNING"
+    );
+    if (liveValues.length > 0) return liveValues[0];
+    const fromSessions = sessions.find((s) => s.status === "RUNNING");
+    if (fromSessions) {
+      return (
+        fromSessions.liveProgress ?? {
+          sessionId: fromSessions.sessionId,
+          status: "RUNNING" as const,
+          roundIndex: fromSessions.currentRound,
+          maxRounds: fromSessions.maxRounds,
+          progress: 12,
+          stage: "优化任务运行中...",
+          bestScore: fromSessions.bestScore,
+        }
+      );
+    }
+    return null;
+  }, [liveProgressBySession, sessions]);
+
+  const filteredThreads = useMemo(() => {
+    const kw = threadSearch.trim().toLowerCase();
+    if (!kw) return threads;
+    return threads.filter((t) => t.title.toLowerCase().includes(kw));
+  }, [threads, threadSearch]);
+
+  const groupedThreads = useMemo(
+    () => groupThreadsByDate(filteredThreads),
+    [filteredThreads]
+  );
+
+  const selectedSession = useMemo(
+    () => sessions.find((s) => s.sessionId === activeSessionId) ?? null,
+    [sessions, activeSessionId]
+  );
+
+  const driftLevel = String(driftQuery.data?.level ?? "NORMAL");
+  const driftMeta = DRIFT_LEVEL_META[driftLevel] ?? {
+    label: driftLevel,
+    variant: "up" as const,
+  };
+  const driftAbnormal = driftLevel !== "NORMAL";
+
+  const renderSessionSubMeta = (s: OptimizerSessionSummary): string => {
+    const live = liveProgressBySession[s.sessionId];
+    if (live?.status === "RUNNING") {
+      return `运行 ${live.progress}%`;
+    }
+    if (s.status === "RUNNING") {
+      return `运行 ${s.liveProgress?.progress ?? 0}%`;
+    }
+    const scoreText =
+      s.bestScore !== null && s.bestScore !== undefined
+        ? s.bestScore.toFixed(3)
+        : "--";
+    return `${s.symbols.length}币 · ${scoreText}`;
+  };
+
+  const handleSelectThread = (tid: string) => {
+    setActiveThreadId(tid);
+    const t = threads.find((item) => item.threadId === tid);
+    const ctxSid = t?.context?.activeSessionId;
+    if (typeof ctxSid === "string" && ctxSid.trim()) {
+      setActiveSessionId(ctxSid);
+    }
+  };
+
+  const handleNewThread = () => {
+    setActiveThreadId(null);
+    setEditingThreadId(null);
+  };
+
+  const handleStartRename = (tid: string, curTitle: string) => {
+    setEditingThreadId(tid);
+    setEditingTitle(curTitle);
+  };
+
+  const handleCommitRename = async () => {
+    const tid = editingThreadId;
+    const clean = editingTitle.trim();
+    setEditingThreadId(null);
+    if (!tid || !clean) return;
+    try {
+      await updateAgentThread(tid, { title: clean });
+      void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "重命名对话失败");
+    }
+  };
+
+  const handleConfirmDeleteThread = async () => {
+    if (!pendingDeleteThread) return;
+    const tid = pendingDeleteThread.threadId;
+    setDeletingThread(true);
+    try {
+      await deleteAgentThread(tid);
+      if (activeThreadId === tid) setActiveThreadId(null);
+      setPendingDeleteThread(null);
+      void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
+      toast.info("已删除对话线程");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除对话失败");
+    } finally {
+      setDeletingThread(false);
+    }
+  };
+
+  const handleSwitchLinkedSession = async (sessionId: string) => {
+    const nextId = sessionId === "__none__" ? null : sessionId;
+    setActiveSessionId(nextId);
+    if (activeThreadId) {
+      try {
+        await updateAgentThread(activeThreadId, {
+          context: { activeSessionId: nextId },
+        });
+        void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
+      } catch {
+        // 忽略上下文回写非致命失败
       }
-    });
-  }, [queryClient]);
+    }
+  };
 
-  const detail = detailQuery.data ?? null;
-  const best = detail?.bestTrial ?? null;
-  const isRunning = detail?.status === "RUNNING" || (liveProgress?.sessionId === activeSessionId && liveProgress?.status === "RUNNING");
-  const curStage = liveProgress?.sessionId === activeSessionId ? liveProgress.stage : "";
-  const curStep = stepIndexFor(detail?.status, curStage);
-
-  const statusMeta = detail ? STATUS_BADGE[detail.status] ?? { label: detail.status, variant: "default" as const } : null;
-
-  const handleStart = async () => {
-    const symbols = poolText
-      .split(/[\s,，;；]+/)
-      .map((s) => s.trim().replace("/", "").toUpperCase())
-      .filter(Boolean);
-    if (symbols.length < 3) {
-      toast.error("跨币池防过拟合要求至少输入 3 个 USDT 永续合约");
+  const handleLinkSessionWithCard = async (sessionId: string) => {
+    if (!activeThreadId) {
+      setActiveSessionId(sessionId);
       return;
     }
-    setStarting(true);
     try {
-      const res = await startOptimizerSession({
-        strategy: "s1_donchian",
-        timeframe: "1h",
-        symbols,
-        lookbackMonths: Number(lookbackMonths),
-        maxRounds,
-        trialsPerRound,
-        isDays,
-        oosDays,
-        minOosTrades,
-        initialUsdt,
-        enableShort,
-        useAi,
+      await linkSessionToThread(activeThreadId, {
+        sessionId,
+        appendCard: true,
+        cardType: "session_linked",
+        summary: `已将优化会话 ${sessionId} 关联到当前对话`,
       });
-      setSelectedSessionId(res.sessionId);
-      setLiveProgress({
-        sessionId: res.sessionId,
-        status: "RUNNING",
-        roundIndex: 0,
-        maxRounds,
-        progress: 2,
-        stage: "正在建封盲测锁箱并同步历史数据",
+      setActiveSessionId(sessionId);
+      void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["agent-messages", activeThreadId],
       });
-      await queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
-      toast.success(`已启动防过拟合优化会话 ${res.sessionId}`);
+      toast.success(`已关联 ${sessionId}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "启动优化失败");
-    } finally {
-      setStarting(false);
+      toast.error(err instanceof Error ? err.message : "关联会话失败");
     }
   };
 
-  const handleCancel = async () => {
-    if (!activeSessionId) return;
+  const handleReuseConfig = async (sessionId: string) => {
     try {
-      await cancelOptimizerSession(activeSessionId);
-      toast.info("已发送取消指令");
+      const detail = await fetchOptimizerSessionDetail(sessionId);
+      const cfg = detail.config ?? {};
+      openCreateModal({
+        title: `复用配置 (${sessionId.slice(-6)})`,
+        symbols: detail.symbols,
+        lookbackMonths: Number(cfg.lookbackMonths ?? 12),
+        maxRounds: Number(cfg.maxRounds ?? 3),
+        trialsPerRound: Number(cfg.trialsPerRound ?? 20),
+        isDays: Number(cfg.isDays ?? 90),
+        oosDays: Number(cfg.oosDays ?? 30),
+        minOosTrades: Number(cfg.minOosTrades ?? 80),
+        useAi: cfg.useAi !== false,
+        enableShort: cfg.enableShort !== false,
+        initialUsdt: Number(cfg.initialUsdt ?? 500),
+        searchSpaceOverride:
+          (cfg.searchSpaceOverride as SearchSpaceOverride | undefined) ?? undefined,
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "读取会话配置失败");
+    }
+  };
+
+  const handleConfirmCancel = async () => {
+    if (!confirmCancelId) return;
+    const targetId = confirmCancelId;
+    setCanceling(true);
+    try {
+      await cancelOptimizerSession(targetId);
+      clearLiveProgress(targetId);
+      setConfirmCancelId(null);
+      toast.info(`已取消优化会话 ${targetId}`);
       void queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
-      void queryClient.invalidateQueries({ queryKey: ["optimizer-session-detail", activeSessionId] });
+      void queryClient.invalidateQueries({
+        queryKey: ["optimizer-detail", targetId],
+      });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "取消失败");
+      toast.error(err instanceof Error ? err.message : "取消任务失败");
+    } finally {
+      setCanceling(false);
     }
   };
 
-  const handleUnseal = async () => {
+  const handleUnsealHoldout = async () => {
     if (!activeSessionId) return;
     setUnsealing(true);
     try {
       const res = await unsealOptimizerHoldout(activeSessionId);
-      if (res.passed) {
-        toast.success("盲测通过，已签发只读候选参数包！");
-      } else {
-        toast.error(`盲测未达标已淘汰：${res.rejectReasons.join("；")}`);
-      }
-      await queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
-      await queryClient.invalidateQueries({ queryKey: ["optimizer-session-detail", activeSessionId] });
-      await queryClient.invalidateQueries({ queryKey: ["strategy-profiles"] });
+      toast[res.passed ? "success" : "warning"](
+        res.passed
+          ? "盲测通过，已签发候选策略参数包"
+          : "盲测未达标，已淘汰该候选方案"
+      );
+      void queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["optimizer-detail", activeSessionId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["optimizer-profiles"] });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "解封盲测失败");
+      toast.error(err instanceof Error ? err.message : "盲测解封失败");
     } finally {
       setUnsealing(false);
     }
@@ -227,14 +610,13 @@ export function OptimizerPage() {
     setActivatingId(profileId);
     try {
       const res = await activateStrategyProfile(profileId);
-      if (res.engineSynced) {
-        toast.success(`已激活 S1 参数包：${profileId}`);
-      } else {
-        toast.warning(res.syncWarning || "参数包已落盘，但未实时通知引擎");
-      }
-      await queryClient.invalidateQueries({ queryKey: ["strategy-profiles"] });
-      await queryClient.invalidateQueries({ queryKey: ["settings"] });
-      await queryClient.invalidateQueries({ queryKey: ["drift-status"] });
+      if (res.engineSynced) toast.success(`已激活参数包 ${profileId}`);
+      else toast.warning(res.syncWarning || "参数包已写入配置，但未实时通知引擎");
+      void queryClient.invalidateQueries({ queryKey: ["optimizer-profiles"] });
+      void queryClient.invalidateQueries({ queryKey: ["optimizer-meta"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["optimizer-detail", activeSessionId],
+      });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "激活参数包失败");
     } finally {
@@ -246,413 +628,543 @@ export function OptimizerPage() {
     setResettingDrift(true);
     try {
       await resetDriftStatus();
-      toast.success("已重置退化监控状态为 NORMAL");
-      await queryClient.invalidateQueries({ queryKey: ["drift-status"] });
+      toast.success("已重置实盘退化监控为 NORMAL");
+      void queryClient.invalidateQueries({ queryKey: ["drift-status"] });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "重置失败");
+      toast.error(err instanceof Error ? err.message : "重置退化状态失败");
     } finally {
       setResettingDrift(false);
     }
   };
 
-  const kpiCards = useMemo(() => {
-    const oos = best?.oosMetrics;
-    const st = best?.stress;
-    const nb = best?.neighborhood;
-    return [
-      {
-        label: "高原综合分 J(θ)",
-        val: best?.compositeScore !== null && best?.compositeScore !== undefined ? best.compositeScore.toFixed(3) : "--",
-        sub: `中心 ${nb?.centerScore?.toFixed(3) ?? "--"} · 均值 ${nb?.neighborMeanScore?.toFixed(3) ?? "--"}`,
-        cls: (best?.compositeScore ?? 0) > 0.15 ? "text-up" : "text-warn",
-      },
-      {
-        label: "OOS 净收益 / 年化",
-        val: oos ? `${oos.totalReturnPct >= 0 ? "+" : ""}${oos.totalReturnPct.toFixed(2)}%` : "--",
-        sub: oos ? `年化 ${oos.annualizedReturnPct.toFixed(1)}% · PF ${oos.profitFactor.toFixed(2)}` : "--",
-        cls: (oos?.totalReturnPct ?? 0) >= 0 ? "text-up" : "text-down",
-      },
-      {
-        label: "OOS 最大回撤",
-        val: oos ? `${oos.maxDrawdownPct.toFixed(2)}%` : "--",
-        sub: "门禁红线 <= 18% (实盘 20%)",
-        cls: (oos?.maxDrawdownPct ?? 100) <= 18 ? "text-up" : "text-down",
-      },
-      {
-        label: "邻域高原达标率",
-        val: nb?.neighborPositiveRatio !== undefined ? `${(nb.neighborPositiveRatio * 100).toFixed(1)}%` : "--",
-        sub: `尖峰惩罚 ${nb?.spikePenalty?.toFixed(3) ?? "--"} (需 >=80%)`,
-        cls: (nb?.neighborPositiveRatio ?? 0) >= 0.8 ? "text-up" : "text-down",
-      },
-      {
-        label: "2x 滑点 / 去Top5%",
-        val: st ? `${st.doubleSlippageReturnPct >= 0 ? "+" : ""}${st.doubleSlippageReturnPct.toFixed(1)}%` : "--",
-        sub: st ? `去前5% ${st.withoutTop5PctTradesReturnPct >= 0 ? "+" : ""}${st.withoutTop5PctTradesReturnPct.toFixed(1)}%` : "--",
-        cls: (st?.doubleSlippageReturnPct ?? -1) > 0 && (st?.withoutTop5PctTradesReturnPct ?? -1) > 0 ? "text-up" : "text-down",
-      },
-    ];
-  }, [best]);
+  const handleAskAudit = (sessionId: string) => {
+    setActiveSessionId(sessionId);
+    setPendingPrompt(
+      `请对优化会话 ${sessionId} 做一次完整的反过拟合深度审计（检查 IS/OOS 衰减、高原正期望率、2x 滑点压测、最差亏损单及盲测状态）。`
+    );
+  };
+
+  const hasActiveFilter = threadSearch.trim().length > 0;
+  const selectedStatus = selectedSession
+    ? liveProgressBySession[selectedSession.sessionId]?.status === "RUNNING"
+      ? "RUNNING"
+      : selectedSession.status
+    : null;
 
   return (
-    <div className="flex h-full min-h-0 overflow-hidden bg-canvas">
-      {/* 左侧控制与会话栏 */}
-      <aside className="flex w-[300px] shrink-0 flex-col border-r border-line bg-panel overflow-y-auto">
-        <div className="border-b border-line px-4 py-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-ink">
-            <FlaskConical className="h-4 w-4 text-accent-soft" />
-            AI 防过拟合优化中心
-          </div>
-          <p className="mt-0.5 text-[11px] text-muted">
-            首期 s1_donchian（1h · 仅 4 维可调参数）
-          </p>
-        </div>
-
-        <div className="space-y-3 border-b border-line p-4 text-xs">
-          <div className="space-y-1">
-            <label className="text-muted">标的池（≥3 个永续合约，逗号分隔）</label>
-            <Input
-              value={poolText}
-              onChange={(e) => setPoolText(e.target.value)}
-              className="font-mono text-[11px]"
-              placeholder="ETHUSDT,SOLUSDT,..."
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <div className="space-y-1">
-              <label className="text-muted">历史回溯</label>
-              <Select value={lookbackMonths} onValueChange={setLookbackMonths}>
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="12">12 个月</SelectItem>
-                  <SelectItem value="18">18 个月</SelectItem>
-                  <SelectItem value="24">24 个月</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-muted">最大轮数</label>
-              <NumberInput value={maxRounds} onValueChange={(v) => setMaxRounds(Math.max(1, Math.min(5, Math.round(Number(v) || 1))))} min={1} max={5} integer stepper />
-            </div>
-            <div className="space-y-1">
-              <label className="text-muted">每轮 Trial</label>
-              <NumberInput value={trialsPerRound} onValueChange={(v) => setTrialsPerRound(Math.max(8, Math.min(60, Math.round(Number(v) || 8))))} min={8} max={60} step={4} integer />
-            </div>
-            <div className="space-y-1">
-              <label className="text-muted">OOS 笔数门槛</label>
-              <NumberInput value={minOosTrades} onValueChange={(v) => setMinOosTrades(Math.max(20, Math.min(200, Math.round(Number(v) || 20))))} min={20} max={200} step={10} integer />
-            </div>
-            <div className="space-y-1">
-              <label className="text-muted">IS 训练(天)</label>
-              <NumberInput value={isDays} onValueChange={(v) => setIsDays(Math.max(30, Math.min(180, Math.round(Number(v) || 30))))} min={30} max={180} step={15} integer />
-            </div>
-            <div className="space-y-1">
-              <label className="text-muted">OOS 验证(天)</label>
-              <NumberInput value={oosDays} onValueChange={(v) => setOosDays(Math.max(14, Math.min(60, Math.round(Number(v) || 14))))} min={14} max={60} step={7} integer />
-            </div>
-            <div className="col-span-2 space-y-1">
-              <label className="text-muted">回测初始本金 (USDT)</label>
-              <NumberInput value={initialUsdt} onValueChange={(v) => setInitialUsdt(Math.max(100, Math.min(50000, Number(v) || 500)))} min={100} max={50000} step={100} />
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between pt-1">
-            <span className="text-muted">启用 AI 证据诊断（收窄空间）</span>
-            <Switch checked={useAi} onCheckedChange={setUseAi} />
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-muted">允许顺势做空</span>
-            <Switch checked={enableShort} onCheckedChange={setEnableShort} />
-          </div>
-
-          {isRunning ? (
-            <Button variant="destructive" className="w-full" size="sm" onClick={handleCancel}>
-              <Square className="h-3.5 w-3.5" /> 取消运行中任务
+    <div
+      ref={containerRef}
+      className="flex h-full min-h-0 w-full overflow-hidden bg-canvas text-ink"
+    >
+      {/* 左侧对话栏（常驻 DOM，收起时宽过渡到 0 防文字折行抖动） */}
+      <div
+        style={{ width: sidebarOpen ? leftWidth : 0 }}
+        className={cn(
+          "relative flex h-full shrink-0 overflow-hidden bg-panel",
+          sidebarOpen ? "border-r border-line opacity-100" : "pointer-events-none border-r-0 opacity-0",
+          resizingSide === null && "transition-[width,opacity] duration-200 ease-out"
+        )}
+      >
+        <aside
+          style={{ width: leftWidth }}
+          className="flex h-full shrink-0 flex-col bg-panel"
+        >
+          <div className="flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
+            <Button
+              size="sm"
+              variant="secondary"
+              className="h-8 flex-1 justify-start px-2.5 text-xs"
+              onClick={handleNewThread}
+            >
+              <Plus className="h-3.5 w-3.5 shrink-0" /> 新建对话
             </Button>
-          ) : (
-            <Button className="w-full" size="sm" loading={starting} onClick={handleStart}>
-              <Play className="h-3.5 w-3.5" /> 启动防过拟合优化
+
+            <button
+              type="button"
+              aria-label="搜索对话"
+              title={searchOpen ? "收起搜索" : "搜索对话"}
+              onClick={() => setSearchOpen((o) => !o)}
+              className={cn(
+                "relative flex h-8 w-8 shrink-0 items-center justify-center rounded-md border transition-colors",
+                searchOpen
+                  ? "border-accent/50 bg-accent/15 text-accent-soft"
+                  : "border-transparent text-muted hover:bg-hover hover:text-ink"
+              )}
+            >
+              <Search className="h-4 w-4" />
+              {!searchOpen && hasActiveFilter ? (
+                <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-accent" />
+              ) : null}
+            </button>
+
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-8 w-8 shrink-0"
+              title="收起对话栏"
+              aria-label="收起对话栏"
+              onClick={() => setSidebarOpen(false)}
+            >
+              <PanelLeftClose className="h-4 w-4" />
             </Button>
-          )}
-        </div>
-
-        {/* 锁死风控不变量提示 */}
-        <div className="border-b border-line p-4 text-[11px]">
-          <div className="mb-1.5 flex items-center gap-1.5 font-semibold text-warn">
-            <Lock className="h-3.5 w-3.5" /> AI 不可修改的硬风控红线
-          </div>
-          <div className="num grid grid-cols-2 gap-y-1 text-muted">
-            <span>杠杆：3x 逐仓</span>
-            <span>单笔风险：2.0%</span>
-            <span>单仓上限：0.8x</span>
-            <span>并发上限：3 仓</span>
-            <span>熔断：6% / 20%</span>
-            <span>滑点下界：0.10%</span>
-            <span>手续费：0.05%</span>
-            <span>成交：次根开盘</span>
-          </div>
-        </div>
-
-        {/* 历史会话列表 */}
-        <div className="flex-1 p-3">
-          <div className="mb-2 px-1 text-xs font-semibold text-muted">历史实验会话</div>
-          <div className="space-y-1.5">
-            {(sessionsQuery.data ?? []).map((s) => {
-              const m = STATUS_BADGE[s.status] ?? { label: s.status, variant: "default" as const };
-              const selected = s.sessionId === activeSessionId;
-              return (
-                <button
-                  key={s.sessionId}
-                  type="button"
-                  onClick={() => setSelectedSessionId(s.sessionId)}
-                  className={cn(
-                    "w-full rounded border p-2.5 text-left transition-colors",
-                    selected
-                      ? "border-accent bg-accent/10"
-                      : "border-line/70 bg-elevated/40 hover:bg-hover"
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="num truncate text-[11px] font-semibold text-ink">
-                      {s.sessionId.replace(/^opt_/, "")}
-                    </span>
-                    <Badge variant={m.variant} className="shrink-0 text-[10px]">
-                      {m.label}
-                    </Badge>
-                  </div>
-                  <div className="num mt-1 flex items-center justify-between text-[10px] text-muted">
-                    <span>{s.symbols.length} 币 · R{s.currentRound + 1}/{s.maxRounds}</span>
-                    <span>J={s.bestScore !== null ? s.bestScore.toFixed(3) : "--"}</span>
-                  </div>
-                </button>
-              );
-            })}
-            {!sessionsQuery.data?.length ? (
-              <div className="px-1 py-4 text-center text-xs text-muted">暂无历史优化会话</div>
-            ) : null}
-          </div>
-        </div>
-      </aside>
-
-      {/* 右侧主分析区 */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* 顶部流水线与进度条 */}
-        <header className="shrink-0 border-b border-line bg-panel px-5 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <h1 className="text-sm font-semibold text-ink">
-                {detail ? detail.sessionId : "请选择或启动优化会话"}
-              </h1>
-              {statusMeta ? <Badge variant={statusMeta.variant}>{statusMeta.label}</Badge> : null}
-              {detail ? (
-                <span className="num text-xs text-muted">
-                  Dev {formatFullTime(detail.devStartMs).slice(0, 10)} ~{" "}
-                  {formatFullTime(detail.devEndMs).slice(0, 10)} · Holdout{" "}
-                  {detail.holdoutAudit?.status === "CONSUMED" ? "已消费" : "密封锁箱"}
-                </span>
-              ) : null}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {detail ? (
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() =>
-                    openAgentWithPrompt(
-                      "请结合真实账本数据，全面审计当前优化会话的样本外表现、参数高原稳健性、压力测试结果、AI 历史校验记录和过拟合风险，并给出是否建议解封盲测或上实盘的评估。",
-                      detail.sessionId
-                    )
-                  }
-                >
-                  <Bot className="h-3.5 w-3.5 text-accent-soft" /> AI 审计此会话
-                </Button>
-              ) : null}
-              <div className="flex items-center gap-1.5">
-              {PIPELINE_STEPS.map((label, idx) => (
-                <div key={label} className="flex items-center gap-1.5">
-                  <span
-                    className={cn(
-                      "rounded px-2 py-0.5 text-[11px]",
-                      idx < curStep
-                        ? "bg-up/15 text-up"
-                        : idx === curStep
-                          ? "bg-accent/20 text-accent-soft font-semibold"
-                          : "bg-elevated text-muted"
-                    )}
-                  >
-                    {label}
-                  </span>
-                  {idx < PIPELINE_STEPS.length - 1 ? (
-                    <span className="text-muted/50 text-[10px]">→</span>
-                  ) : null}
-                </div>
-              ))}
-              </div>
-            </div>
           </div>
 
-          {liveProgress && liveProgress.sessionId === activeSessionId && liveProgress.status === "RUNNING" ? (
-            <div className="mt-2.5 space-y-1">
-              <div className="flex justify-between text-[11px] text-muted">
-                <span>{liveProgress.stage}</span>
-                <span className="num">{liveProgress.progress}%</span>
-              </div>
-              <div className="h-1.5 w-full overflow-hidden rounded bg-elevated">
-                <div
-                  className="h-full bg-accent transition-all duration-300"
-                  style={{ width: `${liveProgress.progress}%` }}
+          {/* 滑出式搜索输入框 */}
+          <div
+            className={cn(
+              "grid shrink-0 transition-[grid-template-rows,opacity] duration-200 ease-out",
+              searchOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+            )}
+          >
+            <div className="overflow-hidden">
+              <div className="border-b border-line/70 px-2.5 py-2">
+                <Input
+                  ref={searchInputRef}
+                  size="sm"
+                  prefix={<Search className="h-3.5 w-3.5" />}
+                  clearable
+                  onClear={() => setThreadSearch("")}
+                  value={threadSearch}
+                  onChange={(e) => setThreadSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      if (threadSearch) {
+                        setThreadSearch("");
+                      } else {
+                        setSearchOpen(false);
+                      }
+                    }
+                  }}
+                  placeholder="搜索历史对话…"
                 />
               </div>
             </div>
-          ) : null}
-        </header>
-
-        <div className="min-h-0 flex-1 overflow-y-auto p-5 space-y-4">
-          {/* KPI 栏 */}
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            {kpiCards.map((c) => (
-              <div key={c.label} className="rounded-md border border-line bg-panel px-3 py-2.5">
-                <div className="text-[11px] text-muted">{c.label}</div>
-                <div className={cn("num mt-1 text-lg font-semibold", c.cls)}>{c.val}</div>
-                <div className="num mt-0.5 truncate text-[10px] text-muted">{c.sub}</div>
-              </div>
-            ))}
           </div>
 
-          {/* 准入门禁计分卡 */}
-          {detail?.gateResult?.checks?.length ? (
-            <div className="rounded-md border border-line bg-panel p-3">
-              <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-ink">
-                <ShieldCheck className={cn("h-4 w-4", detail.gateResult.passed ? "text-up" : "text-down")} />
-                冷酷准入门禁（Promotion Gate）· 唯一决定能否解封盲测
+          {/* 按时间分组的线程列表 */}
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-1">
+            {groupedThreads.length === 0 ? (
+              <div className="py-12 text-center text-[11.5px] text-muted">
+                {threads.length === 0 ? "暂无历史对话" : "无匹配对话"}
               </div>
-              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
-                {detail.gateResult.checks.map((ck) => (
-                  <div
-                    key={ck.name}
-                    className={cn(
-                      "rounded border px-2.5 py-1.5 text-[11px]",
-                      ck.passed
-                        ? "border-up/35 bg-up/5"
-                        : "border-down/40 bg-down/10"
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-muted">{ck.name}</span>
-                      {ck.passed ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-up" />
-                      ) : (
-                        <XCircle className="h-3.5 w-3.5 shrink-0 text-down" />
-                      )}
-                    </div>
-                    <div className="num mt-0.5 font-semibold text-ink">{String(ck.actual)}</div>
-                    <div className="num text-[10px] text-muted">要求 {ck.threshold}</div>
+            ) : (
+              groupedThreads.map((group) => (
+                <div key={group.label} className="mb-1.5">
+                  <div className="px-2 pb-1 pt-2 text-[11px] font-medium text-muted/75">
+                    {group.label}
                   </div>
-                ))}
+                  <div className="space-y-0.5">
+                    {group.items.map((t) => {
+                      const isSelected = activeThreadId === t.threadId;
+                      const isEditing = editingThreadId === t.threadId;
+                      const linkedSid =
+                        typeof t.context?.activeSessionId === "string"
+                          ? t.context.activeSessionId.trim()
+                          : "";
+                      return (
+                        <div
+                          key={t.threadId}
+                          onClick={() => !isEditing && handleSelectThread(t.threadId)}
+                          onDoubleClick={() => handleStartRename(t.threadId, t.title)}
+                          className={cn(
+                            "group flex cursor-pointer items-center justify-between gap-1.5 rounded-md border-l-2 py-2 pl-2 pr-2 text-xs transition-colors",
+                            isSelected
+                              ? "border-l-accent bg-accent/15 text-ink"
+                              : "border-l-transparent text-muted hover:bg-hover/60 hover:text-ink"
+                          )}
+                        >
+                          {isEditing ? (
+                            <input
+                              autoFocus
+                              value={editingTitle}
+                              onChange={(e) => setEditingTitle(e.target.value)}
+                              onBlur={() => void handleCommitRename()}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void handleCommitRename();
+                                if (e.key === "Escape") setEditingThreadId(null);
+                              }}
+                              className="w-full rounded border border-accent bg-control px-1.5 py-0.5 text-xs text-ink outline-none"
+                            />
+                          ) : (
+                            <>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <MessageSquare className="h-3 w-3 shrink-0 opacity-70" />
+                                  <span className="truncate font-medium">{t.title}</span>
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-1.5 pl-[18px] text-[10px] text-muted/75">
+                                  {linkedSid ? (
+                                    <span className="num rounded bg-elevated px-1 py-0 text-accent-soft/90">
+                                      #{linkedSid.slice(-6)}
+                                    </span>
+                                  ) : (
+                                    <span className="num">{formatTime(t.updatedAtTs)}</span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                                <button
+                                  type="button"
+                                  aria-label="重命名对话"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleStartRename(t.threadId, t.title);
+                                  }}
+                                  className="rounded p-1 hover:bg-control hover:text-ink"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="删除对话"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPendingDeleteThread(t);
+                                  }}
+                                  className="rounded p-1 hover:bg-down/20 hover:text-down"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* 左侧拖拽调宽手柄 */}
+      {sidebarOpen ? (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整左侧对话栏宽度"
+          title="拖拽调整宽度，双击恢复默认"
+          onPointerDown={(e) => startResize("left", e)}
+          onDoubleClick={() => resetPanelWidth("left")}
+          className="relative z-20 w-0 shrink-0 select-none"
+        >
+          <div className="group absolute inset-y-0 -left-1 flex w-2 cursor-col-resize items-stretch justify-center">
+            <div
+              className={cn(
+                "w-[2px] transition-colors",
+                resizingSide === "left"
+                  ? "bg-accent/90"
+                  : "bg-transparent group-hover:bg-accent/65"
+              )}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {/* 中间对话主舞台 */}
+      <main
+        style={{ minWidth: MIN_CENTER_WIDTH }}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      >
+        {/* 48px 精简规范顶栏（所有控件统一 h-8） */}
+        <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-line bg-panel px-3">
+          {/* 左侧上下文锚点 */}
+          <div className="flex min-w-0 items-center gap-2">
+            {!sidebarOpen ? (
+              <Button
+                size="icon"
+                variant="ghost"
+                className="h-8 w-8 shrink-0"
+                title="展开对话栏"
+                aria-label="展开对话栏"
+                onClick={() => setSidebarOpen(true)}
+              >
+                <PanelLeftOpen className="h-4 w-4" />
+              </Button>
+            ) : null}
+
+            <div className="w-[220px] min-w-[160px] sm:w-[260px]">
+              <Select
+                value={activeSessionId ?? "__none__"}
+                onValueChange={(v) => void handleSwitchLinkedSession(v)}
+              >
+                <SelectTrigger size="sm" className="h-8 text-xs">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {selectedSession && selectedStatus ? (
+                      <span
+                        className={cn(
+                          "h-2 w-2 shrink-0 rounded-full",
+                          getSessionStatusDotClass(selectedStatus)
+                        )}
+                      />
+                    ) : null}
+                    <SelectValue placeholder="关联优化实验">
+                      {selectedSession ? (
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span className="truncate font-mono">
+                            {shortSessionId(selectedSession.sessionId)}
+                          </span>
+                          <span className="num hidden shrink-0 text-[10.5px] text-muted sm:inline">
+                            {renderSessionSubMeta(selectedSession)}
+                          </span>
+                        </span>
+                      ) : (
+                        "未关联实验"
+                      )}
+                    </SelectValue>
+                  </div>
+                </SelectTrigger>
+                <SelectContent className="min-w-[290px]">
+                  <SelectItem value="__none__">
+                    <span className="text-muted">未关联实验</span>
+                  </SelectItem>
+                  {sessions.map((s) => {
+                    const effStatus =
+                      liveProgressBySession[s.sessionId]?.status === "RUNNING"
+                        ? "RUNNING"
+                        : s.status;
+                    return (
+                      <SelectItem key={s.sessionId} value={s.sessionId}>
+                        <div className="flex w-[240px] items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={cn(
+                                "h-2 w-2 shrink-0 rounded-full",
+                                getSessionStatusDotClass(effStatus)
+                              )}
+                            />
+                            <span className="truncate font-mono text-xs">
+                              {shortSessionId(s.sessionId)}
+                            </span>
+                          </span>
+                          <span className="num shrink-0 text-[10.5px] text-muted">
+                            {renderSessionSubMeta(s)}
+                          </span>
+                        </div>
+                      </SelectItem>
+                    );
+                  })}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {/* 右侧 3 组精简动作 */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => openDriftModal("drift")}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors",
+                driftLevel === "PAUSED"
+                  ? "border-down/50 bg-down/15 text-down hover:bg-down/20"
+                  : driftAbnormal
+                    ? "border-warn/50 bg-warn/15 text-warn hover:bg-warn/20"
+                    : "border-line bg-elevated/60 text-ink hover:border-line-strong"
+              )}
+              title="查看实盘退化监控、参数包与硬风控红线"
+            >
+              {driftAbnormal ? (
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-up" />
+              )}
+              <span className="whitespace-nowrap">
+                {driftAbnormal ? driftMeta.label : "状态正常"}
+              </span>
+            </button>
+
+            <Button
+              size="sm"
+              className="h-8 px-2.5 text-xs"
+              onClick={() => openCreateModal(null)}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">新建任务</span>
+            </Button>
+
+            <button
+              type="button"
+              onClick={() => toggleRightPanel()}
+              aria-label={rightPanelOpen ? "关闭右侧工作栏" : "打开右侧工作栏"}
+              title={rightPanelOpen ? "关闭右侧工作栏" : "打开右侧工作栏（报告 / 实验记录）"}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors",
+                rightPanelOpen
+                  ? "border-accent/50 bg-accent/15 text-accent-soft"
+                  : "border-line bg-elevated/60 text-ink hover:border-line-strong"
+              )}
+            >
+              {rightPanelOpen ? (
+                <PanelRightClose className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <PanelRightOpen className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="num rounded bg-control/80 px-1 py-0 text-[10.5px] text-muted">
+                {sessions.length}
+              </span>
+            </button>
+          </div>
+        </header>
+
+        {/* 紧凑单行运行中状态条（底边 2px 进度轨） */}
+        {runningProgress ? (
+          <div className="relative h-9 shrink-0 border-b border-accent/25 bg-accent/10 px-3">
+            <div className="flex h-full items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent-soft" />
+                <span className="shrink-0 font-mono font-semibold text-ink">
+                  {shortSessionId(runningProgress.sessionId)}
+                </span>
+                <span className="truncate text-muted">{runningProgress.stage}</span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="num text-[11px] font-semibold text-accent-soft">
+                  R{runningProgress.roundIndex + 1}/{runningProgress.maxRounds} ·{" "}
+                  {runningProgress.progress}%
+                </span>
+                <Button
+                  size="xs"
+                  variant="danger"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={() => setConfirmCancelId(runningProgress.sessionId)}
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" /> 取消
+                </Button>
               </div>
             </div>
-          ) : null}
-
-          {/* 核心分析 Tabs */}
-          <Tabs defaultValue="wfa" className="space-y-3">
-            <TabsList className="flex-wrap">
-              <TabsTrigger value="wfa">WFA 净值与演进</TabsTrigger>
-              <TabsTrigger value="plateau">参数高原热力图</TabsTrigger>
-              <TabsTrigger value="attribution">行情/币种/成本归因</TabsTrigger>
-              <TabsTrigger value="ai">AI 诊断与证据审计</TabsTrigger>
-              <TabsTrigger value="worst">最差亏损单</TabsTrigger>
-              <TabsTrigger value="vault">盲测锁箱与实盘退化</TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="wfa">
-              <WfaEvolutionCharts trial={best} rounds={detail?.rounds ?? []} />
-            </TabsContent>
-
-            <TabsContent value="plateau">
-              <PlateauHeatmapCharts
-                neighborhood={best?.neighborhood}
-                trials={detail?.trials ?? []}
+            <div className="absolute inset-x-0 bottom-0 h-[2px] bg-canvas/80">
+              <div
+                className="h-full bg-accent transition-all duration-300"
+                style={{ width: `${Math.max(4, runningProgress.progress)}%` }}
               />
-            </TabsContent>
+            </div>
+          </div>
+        ) : null}
 
-            <TabsContent value="attribution">
-              <AttributionCharts
-                regimes={best?.regimeAttribution ?? []}
-                symbols={best?.symbolBreakdown ?? []}
-                cost={best?.costBreakdown}
-              />
-            </TabsContent>
-
-            <TabsContent value="ai">
-              <AiAuditTimeline
-                decisions={detail?.aiDecisions ?? []}
-                rounds={detail?.rounds ?? []}
-              />
-            </TabsContent>
-
-            <TabsContent value="worst">
-              <div className="rounded-md border border-line bg-panel overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-elevated text-muted">
-                    <tr>
-                      <th className="px-3 py-2 font-medium">交易 ID</th>
-                      <th className="px-3 py-2 font-medium">币种/方向</th>
-                      <th className="px-3 py-2 font-medium">状态</th>
-                      <th className="px-3 py-2 font-medium">入/出场价</th>
-                      <th className="px-3 py-2 font-medium">持仓(h)</th>
-                      <th className="px-3 py-2 font-medium">ATR% / ADX</th>
-                      <th className="px-3 py-2 font-medium">滑点 / 资费</th>
-                      <th className="px-3 py-2 font-medium">净盈亏(U)</th>
-                      <th className="px-3 py-2 font-medium">原因</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line-subtle num">
-                    {(detail?.worstTrades ?? []).map((t) => (
-                      <tr key={t.trade_id}>
-                        <td className="px-3 py-2 font-mono text-[11px] text-accent-soft">{t.trade_id}</td>
-                        <td className="px-3 py-2">{t.symbol} · {t.side}</td>
-                        <td className="px-3 py-2 text-muted">{t.regime}</td>
-                        <td className="px-3 py-2">{t.entry_price} → {t.exit_price}</td>
-                        <td className="px-3 py-2">{t.hold_hours.toFixed(1)}</td>
-                        <td className="px-3 py-2">{t.entry_atr_pct.toFixed(2)}% / {t.entry_adx.toFixed(1)}</td>
-                        <td className="px-3 py-2">{t.slippage_usdt.toFixed(2)} / {t.funding_usdt.toFixed(2)}</td>
-                        <td className={cn("px-3 py-2 font-semibold", t.net_pnl < 0 ? "text-down" : "text-up")}>
-                          {t.net_pnl.toFixed(2)}
-                        </td>
-                        <td className="px-3 py-2 font-sans text-muted">{t.exit_reason}</td>
-                      </tr>
-                    ))}
-                    {!detail?.worstTrades?.length ? (
-                      <tr>
-                        <td colSpan={9} className="px-3 py-6 text-center font-sans text-muted">
-                          暂无亏损交易切片
-                        </td>
-                      </tr>
-                    ) : null}
-                  </tbody>
-                </table>
-              </div>
-            </TabsContent>
-
-            <TabsContent value="vault">
-              <DriftAndHoldoutPanel
-                detail={detail}
-                profiles={profilesQuery.data ?? []}
-                drift={driftQuery.data}
-                unsealing={unsealing}
-                activatingId={activatingId}
-                resettingDrift={resettingDrift}
-                onUnseal={handleUnseal}
-                onActivateProfile={handleActivateProfile}
-                onResetDrift={handleResetDrift}
-              />
-            </TabsContent>
-          </Tabs>
-        </div>
+        {/* 流式对话主舞台 */}
+        <AgentWorkspace
+          threadId={activeThreadId}
+          activeSessionId={activeSessionId}
+          onThreadCreated={(tid) => setActiveThreadId(tid)}
+          onClearLinkedSession={() => void handleSwitchLinkedSession("__none__")}
+          pendingPrompt={pendingPrompt}
+          onConsumePendingPrompt={() => setPendingPrompt(null)}
+        />
       </main>
+
+      {/* 右侧拖拽调宽手柄 */}
+      {rightPanelOpen ? (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整右侧工作栏宽度"
+          title="拖拽调整宽度，双击恢复默认"
+          onPointerDown={(e) => startResize("right", e)}
+          onDoubleClick={() => resetPanelWidth("right")}
+          className="relative z-20 w-0 shrink-0 select-none"
+        >
+          <div className="group absolute inset-y-0 -left-1 flex w-2 cursor-col-resize items-stretch justify-center">
+            <div
+              className={cn(
+                "w-[2px] transition-colors",
+                resizingSide === "right"
+                  ? "bg-accent/90"
+                  : "bg-transparent group-hover:bg-accent/65"
+              )}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {/* 右侧平级工作栏（无遮罩，常驻 DOM 平滑伸缩） */}
+      <div
+        style={{ width: rightPanelOpen ? rightWidth : 0 }}
+        className={cn(
+          "relative flex h-full shrink-0 overflow-hidden bg-canvas",
+          rightPanelOpen
+            ? "border-l border-line opacity-100"
+            : "pointer-events-none border-l-0 opacity-0",
+          resizingSide === null && "transition-[width,opacity] duration-200 ease-out"
+        )}
+      >
+        <div style={{ width: rightWidth }} className="h-full shrink-0">
+          <AntiOverfitReportDrawer
+            detail={detailQuery.data ?? null}
+            isLoading={Boolean(activeSessionId && detailQuery.isLoading)}
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            hasActiveThread={Boolean(activeThreadId)}
+            profiles={profilesQuery.data ?? []}
+            unsealing={unsealing}
+            activatingId={activatingId}
+            onSelectSession={(sid) => setActiveSessionId(sid)}
+            onLinkToThread={(sid) => void handleLinkSessionWithCard(sid)}
+            onReuseConfig={(sid) => void handleReuseConfig(sid)}
+            onOpenCreateModal={() => openCreateModal(null)}
+            onUnseal={() => void handleUnsealHoldout()}
+            onActivateProfile={(pid) => void handleActivateProfile(pid)}
+            onAskAudit={handleAskAudit}
+          />
+        </div>
+      </div>
+
+      {/* 系统状态与风控中心弹窗（三 Tab：退化监控 / 参数包 / 硬风控红线） */}
+      <DriftAndProfilesModal
+        drift={driftQuery.data}
+        profiles={profilesQuery.data ?? []}
+        lockedRiskInvariants={metaQuery.data?.lockedRiskInvariants ?? {}}
+        resettingDrift={resettingDrift}
+        activatingId={activatingId}
+        onResetDrift={() => void handleResetDrift()}
+        onActivateProfile={(pid) => void handleActivateProfile(pid)}
+      />
+
+      {/* 新建 / 微调优化任务弹窗 */}
+      <CreateOptimizerModal
+        meta={metaQuery.data}
+        threadId={activeThreadId}
+        onLaunched={(sid) => setActiveSessionId(sid)}
+      />
+
+      {/* 取消运行中任务确认弹窗 */}
+      <ConfirmActionDialog
+        open={confirmCancelId !== null}
+        onOpenChange={(o) => !o && setConfirmCancelId(null)}
+        tone="danger"
+        title="确认取消当前优化任务？"
+        description="取消后任务将停止运行并标记为已取消，已完成轮次仍保留供审计参考。"
+        summary={
+          confirmCancelId ? (
+            <div className="font-mono text-xs text-ink">{confirmCancelId}</div>
+          ) : undefined
+        }
+        confirmText="确认取消"
+        cancelText="继续运行"
+        loading={canceling}
+        onConfirm={() => void handleConfirmCancel()}
+      />
+
+      {/* 删除历史对话确认弹窗 */}
+      <ConfirmActionDialog
+        open={pendingDeleteThread !== null}
+        onOpenChange={(o) => !o && setPendingDeleteThread(null)}
+        tone="danger"
+        title="删除历史对话？"
+        description="删除后该对话的全部消息记录将无法恢复，已关联的优化实验记录不受影响。"
+        summary={
+          pendingDeleteThread ? (
+            <div className="truncate font-medium text-ink">
+              {pendingDeleteThread.title}
+            </div>
+          ) : undefined
+        }
+        confirmText="确认删除"
+        loading={deletingThread}
+        onConfirm={() => void handleConfirmDeleteThread()}
+      />
     </div>
   );
 }

@@ -54,7 +54,7 @@ export function AiAuditTimeline({
           <div
             key={rec.id}
             className={cn(
-              "rounded-md border bg-panel p-4",
+              "rounded-lg border bg-panel p-3.5",
               ok ? "border-line" : "border-down/50 bg-down/5"
             )}
           >
@@ -127,9 +127,9 @@ export function AiAuditTimeline({
             ) : null}
 
             {d.loss_attribution?.length ? (
-              <div className="mt-3 grid gap-2 md:grid-cols-2">
+              <div className="inspector-grid-2 mt-3">
                 {d.loss_attribution.map((la, idx) => (
-                  <div key={idx} className="rounded border border-line/70 bg-elevated/60 p-2.5 text-xs">
+                  <div key={idx} className="rounded-md border border-line/70 bg-control/70 p-2.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-warn">{la.affected_regime_or_symbol}</span>
                       <span className="num text-muted">亏损占比 {la.loss_share_pct.toFixed(1)}%</span>
@@ -146,7 +146,7 @@ export function AiAuditTimeline({
             {d.search_space_adjustment?.length ? (
               <div className="mt-3 space-y-2">
                 <div className="text-[11px] font-semibold text-muted">搜索空间收缩建议（数值仍交由 Optuna 搜索）</div>
-                <div className="grid gap-2 md:grid-cols-2">
+                <div className="inspector-grid-2">
                   {d.search_space_adjustment.map((adj, idx) => {
                     const spec = spaceNow[adj.param_name];
                     const hMin = spec?.hardMin ?? Math.min(adj.new_min, 0);
@@ -157,7 +157,7 @@ export function AiAuditTimeline({
                     const newLeft = Math.max(0, ((adj.new_min - hMin) / span) * 100);
                     const newWidth = Math.max(4, ((adj.new_max - adj.new_min) / span) * 100);
                     return (
-                      <div key={idx} className="rounded border border-line/70 bg-elevated/40 p-2.5 text-xs">
+                      <div key={idx} className="rounded-md border border-line/70 bg-control/70 p-2.5 text-xs">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-mono font-semibold text-ink">{adj.param_name}</span>
                           <span className="num text-[11px] text-accent-soft">

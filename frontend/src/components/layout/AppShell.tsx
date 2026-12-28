@@ -29,6 +29,7 @@ import { switchMockMode } from "@/services/switchMockMode";
 import { wsClient } from "@/services/wsClient";
 import { isUpstreamDegraded, useMarketStore } from "@/stores/useMarketStore";
 import { useAgentChatStore } from "@/stores/useAgentChatStore";
+import { useOptimizerStore } from "@/stores/useOptimizerStore";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useTradingStore } from "@/stores/useTradingStore";
 import { setWatchlistSyncHandler, useWatchlistStore } from "@/stores/useWatchlistStore";
@@ -103,6 +104,7 @@ export function AppShell() {
   const mode = useTradingStore((s) => s.mode);
   const halted = useTradingStore((s) => s.killSwitchState.systemHalted);
   const applySnapshot = useTradingStore((s) => s.applySnapshot);
+  const isOptimizerRoute = location.pathname.startsWith("/optimizer");
 
   // 注册自选分组的串行化后端同步钩子，并在模式切换时水合对应数据源
   useEffect(() => {
@@ -174,6 +176,22 @@ export function AppShell() {
     const offReconnected = eventBus.on("ws:reconnected", () => {
       void queryClient.invalidateQueries({ queryKey: ["klines"] });
       void queryClient.invalidateQueries({ queryKey: ["records-summary"] });
+      void queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
+    });
+
+    const offOptProgress = eventBus.on("optimizer:progress", (p) => {
+      useOptimizerStore.getState().setLiveProgress(p);
+      if (p.status !== "RUNNING") {
+        void queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
+        void queryClient.invalidateQueries({ queryKey: ["optimizer-detail", p.sessionId] });
+        if (p.status === "GATE_PASSED") {
+          toast.success(`优化会话 ${p.sessionId} 已通过准入门禁，等待人工解封盲测`);
+        } else if (p.status === "PROMOTED") {
+          toast.success(`优化会话 ${p.sessionId} 盲测通过，已签发候选参数包`);
+        } else if (p.status === "FAILED") {
+          toast.error(`优化会话 ${p.sessionId} 失败：${p.stage}`);
+        }
+      }
     });
 
     const healthTimer = window.setInterval(() => {
@@ -186,6 +204,7 @@ export function AppShell() {
     return () => {
       offAlert();
       offReconnected();
+      offOptProgress();
       window.clearInterval(healthTimer);
       wsClient.unsubscribe(["account", "logs", "backtest", "optimizer"]);
       wsClient.stop();
@@ -202,7 +221,11 @@ export function AppShell() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") {
         e.preventDefault();
-        toggleAgentOpen();
+        if (location.pathname.startsWith("/optimizer")) {
+          useOptimizerStore.getState().requestChatFocus();
+        } else {
+          toggleAgentOpen();
+        }
         return;
       }
       if (
@@ -332,12 +355,18 @@ export function AppShell() {
 
           <button
             type="button"
-            onClick={toggleAgentOpen}
-            title="AI 量化审计助手 (Ctrl+J)"
+            onClick={() => {
+              if (isOptimizerRoute) {
+                useOptimizerStore.getState().requestChatFocus();
+              } else {
+                toggleAgentOpen();
+              }
+            }}
+            title={isOptimizerRoute ? "聚焦优化对话输入框 (Ctrl+J)" : "AI 量化审计助手 (Ctrl+J)"}
             aria-label="AI 量化审计助手"
             className={cn(
               "flex h-8 w-8 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
-              agentOpen
+              agentOpen || isOptimizerRoute
                 ? "border-accent bg-accent/20 text-accent-soft"
                 : "border-line bg-elevated/60 text-muted hover:border-accent/50 hover:text-ink"
             )}
@@ -428,7 +457,7 @@ export function AppShell() {
               </span>
             </div>
             <Button
-              variant={driftQuery.data.level === "PAUSED" ? "destructive" : "warn"}
+              variant={driftQuery.data.level === "PAUSED" ? "danger" : "warn"}
               size="xs"
               className="shrink-0"
               onClick={() => navigate("/optimizer")}
@@ -445,7 +474,7 @@ export function AppShell() {
 
       <CommandMenu />
       <KillSwitchModal />
-      <AgentChatDrawer />
+      {!isOptimizerRoute ? <AgentChatDrawer /> : null}
     </div>
   );
 }
