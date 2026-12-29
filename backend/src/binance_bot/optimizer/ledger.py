@@ -352,21 +352,13 @@ class OptimizationLedger:
                 )
         async with self.repo._write_scope() as conn_w:
             ex_cur = await conn_w.execute(
-                """
-                SELECT a.session_id, a.status, s.status AS session_status
-                FROM opt_holdout_audits a
-                LEFT JOIN opt_sessions s ON s.session_id = a.session_id
-                WHERE a.dataset_fingerprint = ?
-                """,
+                "SELECT session_id, status FROM opt_holdout_audits WHERE dataset_fingerprint = ?",
                 (dataset_fingerprint,),
             )
             existing = await ex_cur.fetchone()
             if existing is not None:
                 if str(existing["status"]) != "SEALED":
                     raise ValueError(f"数据集指纹 {dataset_fingerprint[:10]} 盲测锁箱已消耗，拒绝重复建封")
-                prev_status = str(existing["session_status"] or "")
-                if prev_status not in ("FAILED", "CANCELED"):
-                    raise ValueError(f"数据集指纹 {dataset_fingerprint[:10]} 已绑定进行中或已完成会话，请勿重复建封")
                 await conn_w.execute(
                     """
                     UPDATE opt_holdout_audits
@@ -403,17 +395,21 @@ class OptimizationLedger:
                 ),
             )
 
-    async def begin_unseal_holdout_audit(self, dataset_fingerprint: str) -> None:
+    async def begin_unseal_holdout_audit(
+        self, dataset_fingerprint: str, session_id: str | None = None
+    ) -> None:
         """原子将 SEALED 锁箱占锁为 UNSEALING，消除并发双解封 TOCTOU 竞态。"""
         now = _now_ms()
         async with self.repo._write_scope() as conn:
             cur = await conn.execute(
                 """
                 UPDATE opt_holdout_audits
-                SET status = 'UNSEALING', unsealed_at_ms = ?
+                SET status = 'UNSEALING',
+                    unsealed_at_ms = ?,
+                    session_id = COALESCE(?, session_id)
                 WHERE dataset_fingerprint = ? AND status = 'SEALED'
                 """,
-                (now, dataset_fingerprint),
+                (now, session_id, dataset_fingerprint),
             )
             if cur.rowcount == 0:
                 raise HoldoutVaultError("盲测锁箱已被消费、正在解封或不可用，严禁二次解封")
@@ -746,6 +742,16 @@ class OptimizationLedger:
             if best_trial_id
             else []
         )
+        independent_worst_trades = (
+            await self.get_worst_trades(session_id, best_trial_id, split="oos_independent", limit=25)
+            if best_trial_id
+            else []
+        )
+        independent_best_trades = (
+            await self.get_best_trades(session_id, best_trial_id, split="oos_independent", limit=25)
+            if best_trial_id
+            else []
+        )
 
         ai_cur = await conn.execute(
             "SELECT * FROM opt_ai_decisions WHERE session_id = ? ORDER BY round_index ASC, attempt ASC",
@@ -794,6 +800,8 @@ class OptimizationLedger:
             "wfaFolds": wfa_folds,
             "worstTrades": worst_trades,
             "bestTrades": best_trades,
+            "independentWorstTrades": independent_worst_trades,
+            "independentBestTrades": independent_best_trades,
             "aiDecisions": ai_decisions,
             "holdoutAudit": holdout_audit,
         }
@@ -837,6 +845,8 @@ class OptimizationLedger:
             "timeframe": str(r["timeframe"]),
             "symbols": _loads(r["symbols_json"], []),
             "status": str(r["status"]),
+            "datasetFingerprint": fp,
+            "config": _loads(r["config_json"], {}),
             "currentRound": int(r["current_round"]),
             "maxRounds": int(r["max_rounds"]),
             "bestTrialId": best_trial_id,
@@ -848,3 +858,44 @@ class OptimizationLedger:
             "aiDecisions": ai_decisions,
             "holdoutAudit": holdout_audit,
         }
+
+    async def delete_session(self, session_id: str) -> bool:
+        """删除优化会话及其附属实验记录；已消费的盲测防重叠审计记录永久保留，仅清理仍处于 SEALED 的锁箱。"""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        async with self.repo._write_scope() as conn:
+            cur = await conn.execute(
+                "SELECT status, dataset_fingerprint FROM opt_sessions WHERE session_id = ?",
+                (sid,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return False
+            if str(row["status"]) == "RUNNING":
+                raise ValueError("优化任务正在运行中，请先取消任务后再删除")
+
+            await conn.execute("DELETE FROM opt_trades WHERE session_id = ?", (sid,))
+            await conn.execute("DELETE FROM opt_wfa_folds WHERE session_id = ?", (sid,))
+            await conn.execute("DELETE FROM opt_ai_decisions WHERE session_id = ?", (sid,))
+            await conn.execute("DELETE FROM opt_trials WHERE session_id = ?", (sid,))
+            await conn.execute("DELETE FROM opt_rounds WHERE session_id = ?", (sid,))
+            del_cur = await conn.execute("DELETE FROM opt_sessions WHERE session_id = ?", (sid,))
+            fp = str(row["dataset_fingerprint"] or "")
+            if fp:
+                other_cur = await conn.execute(
+                    "SELECT session_id FROM opt_sessions WHERE dataset_fingerprint = ? ORDER BY created_at_ms DESC LIMIT 1",
+                    (fp,),
+                )
+                other_row = await other_cur.fetchone()
+                if other_row is not None:
+                    await conn.execute(
+                        "UPDATE opt_holdout_audits SET session_id = ? WHERE dataset_fingerprint = ? AND session_id = ? AND status = 'SEALED'",
+                        (str(other_row["session_id"]), fp, sid),
+                    )
+                else:
+                    await conn.execute(
+                        "DELETE FROM opt_holdout_audits WHERE dataset_fingerprint = ? AND status = 'SEALED'",
+                        (fp,),
+                    )
+            return int(del_cur.rowcount or 0) > 0

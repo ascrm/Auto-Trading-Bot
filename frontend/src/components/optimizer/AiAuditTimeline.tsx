@@ -103,6 +103,26 @@ export function AiAuditTimeline({
               <p className="mt-3 text-[13px] leading-relaxed text-ink">{d.diagnosis_summary}</p>
             ) : null}
 
+            {d.stop_reason ? (
+              <div className="mt-2.5 rounded border border-warn/45 bg-warn/10 px-2.5 py-2 text-xs text-warn">
+                <strong>停止依据：</strong>
+                {d.stop_reason}
+              </div>
+            ) : null}
+
+            {d.overfitting_signals?.length ? (
+              <div className="mt-2.5 rounded border border-line/70 bg-control/60 px-2.5 py-2 text-xs">
+                <div className="mb-1 text-[11px] font-semibold text-muted">
+                  过拟合风险信号（{d.overfitting_signals.length}）
+                </div>
+                <ul className="list-inside list-disc space-y-0.5 text-ink">
+                  {d.overfitting_signals.map((sig, i) => (
+                    <li key={i}>{sig}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
             {d.evidence_refs?.length ? (
               <div className="mt-3 space-y-1.5">
                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-muted">

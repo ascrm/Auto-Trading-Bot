@@ -31,6 +31,7 @@ export interface OptimizerMetrics {
   profitFactor: number;
   expectancyR?: number;
   stdR?: number;
+  tStat?: number;
   closedTrades: number;
   maxConsecutiveLosses: number;
   finalEquity?: number;
@@ -44,6 +45,52 @@ export interface OptimizerCostBreakdown {
   slippageUsdt: number;
   fundingNetUsdt: number;
   netPnlUsdt: number;
+  openUnrealizedPnlUsdt?: number;
+  openPositionCount?: number;
+}
+
+export interface OptimizerHaltModeFold {
+  foldIndex: number;
+  isStartMs?: number;
+  isEndMs?: number;
+  oosStartMs?: number;
+  oosEndMs?: number;
+  isReturnPct?: number;
+  oosReturnPct: number;
+  oosMaxDdPct: number;
+  oosTrades: number;
+  oosProfitFactor: number;
+  halted: boolean;
+  triggeredHalt: boolean;
+  haltedByPrevFold: boolean;
+}
+
+export interface OptimizerHaltModeSummary {
+  label: string;
+  totalReturnPct: number;
+  annualizedReturnPct: number;
+  maxDrawdownPct: number;
+  maxSingleFoldDdPct?: number;
+  profitFactor: number;
+  winRatePct: number;
+  expectancyR: number;
+  tStat: number;
+  closedTrades: number;
+  positiveFoldRatio: number;
+  haltedFoldIndices: number[];
+  firstHaltedFoldIndex?: number | null;
+  folds: OptimizerHaltModeFold[];
+  oosMetrics?: OptimizerMetrics;
+  costBreakdown?: OptimizerCostBreakdown;
+  stress?: Omit<OptimizerStress, "haltModeComparison">;
+  regimeAttribution?: OptimizerRegimeStat[];
+  symbolBreakdown?: OptimizerSymbolStat[];
+  equityCurve?: Array<{ ts: number; time: string; equity: number }>;
+}
+
+export interface OptimizerHaltModeComparison {
+  crossFoldHalt: OptimizerHaltModeSummary;
+  perFoldIndependent: OptimizerHaltModeSummary;
 }
 
 export interface OptimizerStress {
@@ -54,6 +101,7 @@ export interface OptimizerStress {
   positiveFoldRatio?: number;
   positiveSymbolRatio?: number;
   maxSymbolProfitShare?: number;
+  haltModeComparison?: OptimizerHaltModeComparison;
 }
 
 export interface OptimizerRegimeStat {
@@ -94,6 +142,8 @@ export interface OptimizerNeighborhood {
   neighborQ20Score?: number;
   neighborMinScore?: number;
   neighborPositiveRatio?: number;
+  neighborProfitableRatio?: number;
+  neighborDdPassRatio?: number;
   spikePenalty?: number;
   compositeScore?: number;
   paramSensitivity?: Record<string, { minus15Pct?: number; center?: number; plus15Pct?: number }>;
@@ -238,6 +288,7 @@ export interface GateResult {
   rejectReasons?: string[];
   evaluatedTrialId?: string;
   compositeScore?: number;
+  independentComparison?: Omit<GateResult, "independentComparison">;
 }
 
 export interface OptimizerHoldoutAudit {
@@ -289,10 +340,29 @@ export interface SearchSpaceDiffItem {
   hardMax: number;
 }
 
+export interface OptimizerCapabilities {
+  supportedStrategies?: string[];
+  supportedTimeframes?: string[];
+  s2SwitchesAffectOptimizer?: boolean;
+  enableShortFalseMeansLongOnly?: boolean;
+  defaultEmbargoDays?: number;
+  embargoDaysRange?: [number, number] | number[];
+  minOosTStat?: number;
+  warmupBars?: number;
+  capitalAllocationModel?: string;
+  samplingDeterminism?: string;
+  plateauFormula?: string;
+}
+
 export interface OptimizerMetaResponse {
+  mode?: string;
   strategy: string;
+  supportedTimeframes?: string[];
   tunableParamSpecs: Record<string, SearchSpaceParamSpec>;
   lockedRiskInvariants: Record<string, string | number>;
+  optimizerCapabilities?: OptimizerCapabilities;
+  strategiesEnabled?: Record<string, boolean>;
+  runtimeRiskConfig?: Record<string, number>;
   activeS1ProfileId: string;
   activeS1ProfileStatus: string;
   activeS1Params: Record<string, number>;
@@ -329,6 +399,8 @@ export interface OptimizerSessionDetail extends OptimizerSessionSummary {
   wfaFolds: OptimizerWfaFold[];
   worstTrades: OptimizerTrade[];
   bestTrades?: OptimizerTrade[];
+  independentWorstTrades?: OptimizerTrade[];
+  independentBestTrades?: OptimizerTrade[];
   aiDecisions: OptimizerAiDecisionRecord[];
   holdoutAudit: OptimizerHoldoutAudit | null;
   activeS1Params?: Record<string, number>;
@@ -344,6 +416,7 @@ export interface CreateOptimizerSessionRequest {
   trialsPerRound: number;
   isDays: number;
   oosDays: number;
+  embargoDays?: number;
   minOosTrades: number;
   useAi: boolean;
   enableShort: boolean;
@@ -373,6 +446,7 @@ export interface StrategyProfile {
   datasetFingerprint: string;
   params: Record<string, number>;
   oosBaseline: {
+    timeframe?: string;
     expectancyR: number;
     stdR: number;
     profitFactor: number;
@@ -411,6 +485,8 @@ export interface DriftStatus {
     baselineMaxConsecLosses?: number;
     baselineSlippageRate?: number;
   };
-  baseline: Record<string, number>;
+  baseline: Record<string, string | number>;
+  l2StreakLosses?: number;
+  resetAtTs?: number;
   updatedAtTs: number;
 }

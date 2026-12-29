@@ -29,8 +29,22 @@ class RiskInvariantGuard:
     LOCKED_SHORT_FUNDING_BLOCK_RATE = -0.002
 
     @classmethod
-    def locked_dict(cls, slippage_rate: float | None = None) -> dict[str, Any]:
-        eff_slip = max(cls.MIN_SLIPPAGE_RATE, float(slippage_rate or cls.MIN_SLIPPAGE_RATE))
+    def locked_dict(
+        cls,
+        base_cfg: BotConfig | None = None,
+        slippage_rate: float | None = None,
+    ) -> dict[str, Any]:
+        eff_fee = (
+            max(cls.MIN_FEE_RATE, float(base_cfg.fee_rate))
+            if base_cfg is not None
+            else cls.MIN_FEE_RATE
+        )
+        raw_slip = (
+            slippage_rate
+            if slippage_rate is not None
+            else (float(base_cfg.slippage_rate) if base_cfg is not None else cls.MIN_SLIPPAGE_RATE)
+        )
+        eff_slip = max(cls.MIN_SLIPPAGE_RATE, float(raw_slip))
         return {
             "leverage": cls.LOCKED_LEVERAGE,
             "marginMode": "ISOLATED",
@@ -39,17 +53,20 @@ class RiskInvariantGuard:
             "maxConcurrentPositions": cls.LOCKED_MAX_CONCURRENT_POSITIONS,
             "dailyMaxLossPct": cls.LOCKED_DAILY_MAX_LOSS_PCT,
             "maxDrawdownPct": cls.LOCKED_MAX_DRAWDOWN_PCT,
-            "feeRate": cls.MIN_FEE_RATE,
+            "feeRate": eff_fee,
+            "minFeeRate": cls.MIN_FEE_RATE,
             "slippageRate": eff_slip,
+            "minSlippageRate": cls.MIN_SLIPPAGE_RATE,
             "shortFundingBlockRate": cls.LOCKED_SHORT_FUNDING_BLOCK_RATE,
             "executionModel": "NEXT_BAR_OPEN",
         }
 
     @classmethod
-    def enforce(cls, base_cfg: BotConfig, slippage_rate: float = 0.0010) -> BotConfig:
+    def enforce(cls, base_cfg: BotConfig, slippage_rate: float | None = None) -> BotConfig:
         """返回强制应用硬风控红线与悲观摩擦下界的配置副本。"""
         eff_fee = max(cls.MIN_FEE_RATE, float(base_cfg.fee_rate))
-        eff_slip = max(cls.MIN_SLIPPAGE_RATE, float(slippage_rate))
+        raw_slip = float(base_cfg.slippage_rate) if slippage_rate is None else float(slippage_rate)
+        eff_slip = max(cls.MIN_SLIPPAGE_RATE, raw_slip)
         return base_cfg.model_copy(
             update={
                 "leverage": cls.LOCKED_LEVERAGE,
@@ -207,6 +224,20 @@ class VaultSealedMarketReader:
                 [r for r in fund_hist if int(r["ts"]) < self.dev_end_ms],
             )
         return oi_hist, ratio_hist, fund_hist
+
+    def load_funding_rates(
+        self,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+    ) -> list[dict[str, Any]]:
+        eff_end = min(int(end_ms), self.dev_end_ms - 1) if self.mode == "DEV" else int(end_ms)
+        if eff_end <= int(start_ms):
+            return []
+        fund_hist = self._store.load_funding_rates(symbol, int(start_ms), eff_end)
+        if self.mode == "DEV":
+            return [r for r in fund_hist if int(r["ts"]) < self.dev_end_ms]
+        return fund_hist
 
 
 def check_holdout_overlap(

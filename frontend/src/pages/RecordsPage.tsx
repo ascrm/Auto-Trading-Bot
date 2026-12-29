@@ -24,6 +24,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { StrategyId, StrategyName } from "@/constants/strategies";
 import { useSystemStore } from "@/stores/useSystemStore";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
 import type {
@@ -952,10 +953,16 @@ export function RecordsPage() {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="ALL">全部策略</SelectItem>
-                        <SelectItem value="s1_donchian">顺势突破追踪</SelectItem>
-                        <SelectItem value="s2a_squeeze_long">主力轧空</SelectItem>
-                        <SelectItem value="s2b_exhaustion_short">高位撤退</SelectItem>
-                        <SelectItem value="manual">手动交易</SelectItem>
+                        <SelectItem value={StrategyId.S1_TREND_BREAKOUT}>
+                          {StrategyName.S1_TREND_BREAKOUT}
+                        </SelectItem>
+                        <SelectItem value={StrategyId.S2A_SQUEEZE_LONG}>
+                          {StrategyName.S2A_SQUEEZE_LONG}
+                        </SelectItem>
+                        <SelectItem value={StrategyId.S2B_EXHAUSTION_SHORT}>
+                          {StrategyName.S2B_EXHAUSTION_SHORT}
+                        </SelectItem>
+                        <SelectItem value="manual">{StrategyName.MANUAL}</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>

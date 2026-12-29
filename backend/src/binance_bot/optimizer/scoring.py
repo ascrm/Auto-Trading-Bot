@@ -7,6 +7,27 @@ import random
 from typing import Any
 
 
+MIN_OOS_T_STAT = 1.50
+
+
+def compute_oos_t_stat(oos_metrics: dict[str, Any]) -> float:
+    """优先读取已落库的 tStat，兼容历史记录时基于 expectancyR/stdR/closedTrades 回推。"""
+    raw = oos_metrics.get("tStat")
+    if raw is not None:
+        try:
+            val = float(raw)
+            if math.isfinite(val):
+                return val
+        except (TypeError, ValueError):
+            pass
+    n = int(oos_metrics.get("closedTrades") or 0)
+    exp_r = float(oos_metrics.get("expectancyR") or 0.0)
+    std_r = float(oos_metrics.get("stdR") or 0.0)
+    if n < 2 or std_r <= 1e-12:
+        return 0.0
+    return round(exp_r / (std_r / math.sqrt(n)), 3)
+
+
 def _snap_value(val: float, step: float, hard_min: float, hard_max: float, is_int: bool) -> int | float:
     clamped = max(hard_min, min(hard_max, val))
     steps = round((clamped - hard_min) / step)
@@ -21,10 +42,12 @@ def evaluate_hard_gate(
     stress: dict[str, Any],
     *,
     min_oos_trades: int = 80,
+    min_oos_t_stat: float = MIN_OOS_T_STAT,
 ) -> tuple[bool, list[str]]:
     """第一层：硬性淘汰过滤（任一未过线即淘汰，绝不放行）。"""
     reasons: list[str] = []
     oos_trades = int(oos_metrics.get("closedTrades") or 0)
+    oos_t_stat = compute_oos_t_stat(oos_metrics)
     oos_dd = float(oos_metrics.get("maxDrawdownPct") or 0.0)
     is_ann = float(is_metrics.get("annualizedReturnPct") or 0.0)
     oos_ann = float(oos_metrics.get("annualizedReturnPct") or 0.0)
@@ -40,6 +63,8 @@ def evaluate_hard_gate(
 
     if oos_trades < min_oos_trades:
         reasons.append(f"OOS 成交笔数 {oos_trades} < 最低门槛 {min_oos_trades}")
+    if oos_t_stat < min_oos_t_stat:
+        reasons.append(f"OOS 期望 t 检验 {oos_t_stat:.2f} < {min_oos_t_stat:.2f}（统计显著性不足）")
     if pos_fold < 0.60:
         reasons.append(f"盈利 Fold 占比 {pos_fold*100:.1f}% < 60%")
     if oos_dd > 18.0:
@@ -179,6 +204,8 @@ def compute_plateau_score(
             "neighborQ20Score": 0.0,
             "neighborMinScore": 0.0,
             "neighborPositiveRatio": 0.0,
+            "neighborProfitableRatio": 0.0,
+            "neighborDdPassRatio": 0.0,
             "spikePenalty": round(max(0.0, center_u) * 0.5, 4),
             "compositeScore": round(center_u * 0.3, 4),
             "paramSensitivity": {},
@@ -194,7 +221,11 @@ def compute_plateau_score(
         for n in neighbor_evals
         if float(n["oosReturnPct"]) > 0.0 and float(n["oosMaxDdPct"]) <= 20.0
     )
+    prof_cnt = sum(1 for n in neighbor_evals if float(n["oosReturnPct"]) > 0.0)
+    dd_pass_cnt = sum(1 for n in neighbor_evals if float(n["oosMaxDdPct"]) <= 20.0)
     rho_pos = pos_cnt / len(neighbor_evals)
+    rho_prof = prof_cnt / len(neighbor_evals)
+    rho_dd = dd_pass_cnt / len(neighbor_evals)
     spike_penalty = 0.50 * max(0.0, center_u - mean_u)
     composite = (0.30 * center_u) + (0.45 * mean_u) + (0.25 * q20_u) - spike_penalty
 
@@ -212,6 +243,8 @@ def compute_plateau_score(
         "neighborQ20Score": round(q20_u, 4),
         "neighborMinScore": round(min_u, 4),
         "neighborPositiveRatio": round(rho_pos, 4),
+        "neighborProfitableRatio": round(rho_prof, 4),
+        "neighborDdPassRatio": round(rho_dd, 4),
         "spikePenalty": round(spike_penalty, 4),
         "compositeScore": round(composite, 4),
         "paramSensitivity": sensitivity,
@@ -234,13 +267,21 @@ class PromotionGate:
     """代码硬执行准入门禁：唯一决定候选参数是否有资格申请解封盲测锁箱。"""
 
     @staticmethod
-    def evaluate(trial: dict[str, Any], *, min_oos_trades: int = 80) -> dict[str, Any]:
+    def evaluate(
+        trial: dict[str, Any],
+        *,
+        min_oos_trades: int = 80,
+        min_oos_t_stat: float = MIN_OOS_T_STAT,
+    ) -> dict[str, Any]:
         is_m = trial.get("isMetrics") or {}
         oos_m = trial.get("oosMetrics") or {}
         stress = trial.get("stress") or {}
         nb = trial.get("neighborhood") or {}
 
-        hard_ok, hard_reasons = evaluate_hard_gate(is_m, oos_m, stress, min_oos_trades=min_oos_trades)
+        hard_ok, hard_reasons = evaluate_hard_gate(
+            is_m, oos_m, stress, min_oos_trades=min_oos_trades, min_oos_t_stat=min_oos_t_stat
+        )
+        oos_t_stat = compute_oos_t_stat(oos_m)
         rho_pos = float(nb.get("neighborPositiveRatio") or 0.0)
         mean_nb = float(nb.get("neighborMeanScore") or 0.0)
         comp_score = float(trial.get("compositeScore") or 0.0)
@@ -254,6 +295,12 @@ class PromotionGate:
                 "passed": int(oos_m.get("closedTrades") or 0) >= min_oos_trades,
                 "actual": int(oos_m.get("closedTrades") or 0),
                 "threshold": f">= {min_oos_trades}",
+            },
+            {
+                "name": "OOS 期望 t 检验",
+                "passed": oos_t_stat >= min_oos_t_stat,
+                "actual": f"t={oos_t_stat:.2f}",
+                "threshold": f">= {min_oos_t_stat:.2f}",
             },
             {
                 "name": "OOS 最大回撤红线",

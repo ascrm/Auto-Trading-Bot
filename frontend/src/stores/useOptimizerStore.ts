@@ -3,7 +3,7 @@ import type { CreateOptimizerSessionRequest, OptimizerProgress } from "@/types/o
 
 export type ReportDrawerTab = "wfa" | "plateau" | "attribution" | "ai" | "trades" | "vault";
 export type RightPanelMode = "report" | "sessions";
-export type SystemStatusModalTab = "drift" | "profiles" | "risk";
+export type SystemStatusModalTab = "drift" | "profiles" | "params" | "risk";
 
 const SUBMITTED_PROPOSALS_KEY = "quant_opt_submitted_proposals";
 const MAX_SUBMITTED_PROPOSALS = 100;
@@ -44,6 +44,7 @@ export interface OptimizerModalDraft extends Partial<CreateOptimizerSessionReque
 
 interface OptimizerState {
   activeSessionId: string | null;
+  reportSessionId: string | null;
   liveProgressBySession: Record<string, OptimizerProgress>;
   rightPanelOpen: boolean;
   rightPanelMode: RightPanelMode;
@@ -57,6 +58,7 @@ interface OptimizerState {
   submittedProposals: Record<string, string>;
   chatFocusNonce: number;
   setActiveSessionId: (sessionId: string | null) => void;
+  setReportSessionId: (sessionId: string | null) => void;
   setLiveProgress: (progress: OptimizerProgress) => void;
   clearLiveProgress: (sessionId: string) => void;
   openReportDrawer: (tab?: ReportDrawerTab, sessionId?: string | null) => void;
@@ -77,6 +79,7 @@ interface OptimizerState {
 
 export const useOptimizerStore = create<OptimizerState>((set) => ({
   activeSessionId: null,
+  reportSessionId: null,
   liveProgressBySession: {},
   rightPanelOpen: false,
   rightPanelMode: "report",
@@ -90,6 +93,7 @@ export const useOptimizerStore = create<OptimizerState>((set) => ({
   submittedProposals: readSubmittedProposals(),
   chatFocusNonce: 0,
   setActiveSessionId: (activeSessionId) => set({ activeSessionId }),
+  setReportSessionId: (reportSessionId) => set({ reportSessionId }),
   setLiveProgress: (progress) =>
     set((s) => {
       if (progress.status === "RUNNING") {
@@ -118,7 +122,8 @@ export const useOptimizerStore = create<OptimizerState>((set) => ({
       reportDrawerOpen: true,
       sessionsDrawerOpen: false,
       reportDrawerTab: tab ?? s.reportDrawerTab,
-      activeSessionId: sessionId !== undefined ? sessionId : s.activeSessionId,
+      reportSessionId:
+        sessionId !== undefined ? sessionId : (s.reportSessionId ?? s.activeSessionId),
     })),
   closeReportDrawer: () =>
     set({
@@ -164,7 +169,7 @@ export const useOptimizerStore = create<OptimizerState>((set) => ({
         };
       }
       const mode: RightPanelMode =
-        defaultMode ?? (s.activeSessionId ? "report" : "sessions");
+        defaultMode ?? ((s.reportSessionId ?? s.activeSessionId) ? "report" : "sessions");
       return {
         rightPanelOpen: true,
         rightPanelMode: mode,

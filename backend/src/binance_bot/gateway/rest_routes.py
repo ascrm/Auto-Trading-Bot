@@ -55,6 +55,7 @@ from binance_bot.config.settings import (
     validate_watchlist_groups,
     validate_watchlist_tags,
 )
+from binance_bot.core.strategy import StrategyId, StrategyName
 from binance_bot.data.market_store import TIMEFRAME_MS
 from binance_bot.engine.notifier import AlertNotifier
 from binance_bot.execution.binance_broker import BinanceBroker
@@ -361,8 +362,8 @@ async def control_strategy(body: StrategyControlRequest, request: Request) -> di
 async def list_backtest_strategies() -> list[dict[str, Any]]:
     return [
         {
-            "id": "s1_donchian",
-            "name": "顺势突破追踪",
+            "id": StrategyId.S1_TREND_BREAKOUT.value,
+            "name": StrategyName.S1_TREND_BREAKOUT.value,
             "timeframe": "1h",
             "markets": ["futures", "spot"],
             "summary": "顺大势、做突破：在 EMA200 同侧放量突破前 20 根高低点（DC20）且 ADX14>20 时入场，用 DC10+ATR 动态追踪止盈。",
@@ -405,16 +406,16 @@ async def list_backtest_strategies() -> list[dict[str, Any]]:
             ],
         },
         {
-            "id": "s2_oi_funding",
-            "name": "主力资金异动",
+            "id": StrategyId.S2_CAPITAL_FLOW.value,
+            "name": StrategyName.S2_CAPITAL_FLOW.value,
             "timeframe": "15m",
             "markets": ["futures"],
             "summary": "盯合约资金异动：2A 捕捉 OI 激增+买盘占优的轧空做多，2B 捕捉暴涨>=25% 后滞涨撤退确认做空。",
             "paramsSchema": [
                 {"key": "timeframe", "label": "周期", "type": "select", "options": ["5m", "15m", "1h", "4h"], "default": "15m"},
                 {"key": "days", "label": "回测天数", "type": "select", "options": [3, 7, 14, 28, 60, 90, 180], "default": 7},
-                {"key": "enable2a", "label": "主力轧空（做多）", "type": "boolean", "default": True},
-                {"key": "enable2b", "label": "高位撤退（做空）", "type": "boolean", "default": True},
+                {"key": "enable2a", "label": StrategyName.S2A_SQUEEZE_LONG.value, "type": "boolean", "default": True},
+                {"key": "enable2b", "label": StrategyName.S2B_EXHAUSTION_SHORT.value, "type": "boolean", "default": True},
                 {"key": "initialUsdt", "label": "初始资金", "type": "number", "min": 10, "default": 500},
                 {"key": "leverage", "label": "杠杆倍数", "type": "number", "min": 1, "max": 10, "default": 3},
                 {"key": "riskPerTradePct", "label": "单笔风险(%)", "type": "number", "min": 0.2, "max": 10.0, "default": 2.0},

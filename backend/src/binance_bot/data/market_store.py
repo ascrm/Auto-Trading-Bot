@@ -409,6 +409,43 @@ class MarketDataStore:
         )
         return oi_hist, ratio_hist, fund_hist
 
+    def load_funding_rates(
+        self,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+    ) -> list[dict[str, Any]]:
+        """仅读取资金费率历史（供 S1 策略优化跳过无关 5m OI/TakerRatio 扫描）。"""
+        return self._query_parquet(
+            self._dir("funding_rate", symbol), _FUNDING_COLS, start_ms, end_ms
+        )
+
+    async def sync_funding_rates(
+        self,
+        rest: Any,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+    ) -> list[dict[str, Any]]:
+        """仅增量补齐资金费率序列（跳过 5m metrics ZIP 归档与 OI/主动买卖比 REST 翻页）。"""
+        sym = to_binance_symbol(symbol)
+        s_ms = int(start_ms)
+        e_ms = int(end_ms)
+        if e_ms <= s_ms:
+            return []
+        existing = await asyncio.to_thread(self.load_funding_rates, sym, s_ms, e_ms)
+        fund_ts = [int(r["ts"]) for r in existing]
+        await self._sync_funding_series(
+            rest,
+            sym,
+            self._dir("funding_rate", sym),
+            fund_ts,
+            s_ms,
+            e_ms,
+            _now_ms(),
+        )
+        return await asyncio.to_thread(self.load_funding_rates, sym, s_ms, e_ms)
+
     async def sync_klines(
         self,
         rest: Any,

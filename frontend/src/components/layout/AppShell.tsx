@@ -7,6 +7,7 @@ import {
   BarChart3,
   BookOpen,
   Bot,
+  Clock,
   FlaskConical,
   RefreshCw,
   Settings,
@@ -78,6 +79,16 @@ function playAlertBeep(): void {
   } catch {
     // 忽略浏览器自动播放策略阻止
   }
+}
+
+function formatClockDriftShort(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return "--";
+  const rounded = Math.round(ms);
+  const sign = rounded > 0 ? "+" : rounded < 0 ? "-" : "";
+  const abs = Math.abs(rounded);
+  if (abs >= 10_000) return `${sign}${(abs / 1000).toFixed(0)}s`;
+  if (abs >= 1_000) return `${sign}${(abs / 1000).toFixed(1)}s`;
+  return `${sign}${abs}ms`;
 }
 
 export function AppShell() {
@@ -180,6 +191,12 @@ export function AppShell() {
     loadSnapshot();
 
     const offAlert = eventBus.on("risk:alert", (alert) => {
+      if (alert.code === "CLOCK_DRIFT") {
+        void fetchHealth()
+          .then((h) => setHealth(h))
+          .catch(() => undefined);
+        return;
+      }
       if (alert.code.startsWith("DRIFT_")) {
         void queryClient.invalidateQueries({ queryKey: ["drift-status"] });
       }
@@ -320,6 +337,43 @@ export function AppShell() {
         ? "OK"
         : "--";
 
+  const clockDriftMs =
+    !engineOffline &&
+    health !== null &&
+    typeof health.clockDriftMs === "number" &&
+    Number.isFinite(health.clockDriftMs)
+      ? health.clockDriftMs
+      : null;
+  const absClockDrift = clockDriftMs !== null ? Math.abs(clockDriftMs) : null;
+  const clockDriftLevel: "unknown" | "safe" | "moderate" | "danger" =
+    absClockDrift === null
+      ? "unknown"
+      : absClockDrift > 500
+        ? "danger"
+        : absClockDrift > 200
+          ? "moderate"
+          : "safe";
+  const clockDriftBoxClass =
+    clockDriftLevel === "danger"
+      ? "border-down/45 bg-down/10 text-down"
+      : clockDriftLevel === "moderate"
+        ? "border-warn/40 bg-warn/10 text-warn"
+        : clockDriftLevel === "safe"
+          ? "border-transparent text-up"
+          : "border-transparent text-muted";
+  const clockDriftSigned =
+    clockDriftMs !== null
+      ? `${Math.round(clockDriftMs) > 0 ? "+" : ""}${Math.round(clockDriftMs)}ms`
+      : null;
+  const clockDriftTooltip =
+    clockDriftLevel === "danger"
+      ? `本机与币安时钟偏移：${clockDriftSigned}（偏移过大 >500ms，可能影响实盘签名，建议校准系统时钟）`
+      : clockDriftLevel === "moderate"
+        ? `本机与币安时钟偏移：${clockDriftSigned}（偏移适中，200~500ms）`
+        : clockDriftLevel === "safe"
+          ? `本机与币安时钟偏移：${clockDriftSigned}（安全，≤200ms）`
+          : "本机与币安时钟偏移：暂无数据";
+
   return (
     <div className="flex h-screen w-screen flex-row overflow-hidden bg-canvas text-ink">
       <aside className="flex w-[52px] shrink-0 select-none flex-col items-center justify-between border-r border-line bg-panel py-2.5">
@@ -372,6 +426,20 @@ export function AppShell() {
             <span className={cn("h-2 w-2 rounded-full", wsDotClass)} />
             <span className={cn("num text-[9px] leading-none", isDegraded ? "text-warn" : "text-muted")}>
               {wsShortMs}
+            </span>
+          </div>
+
+          <div
+            title={clockDriftTooltip}
+            aria-label={clockDriftTooltip}
+            className={cn(
+              "flex w-full flex-col items-center gap-0.5 rounded border px-0.5 py-1 transition-colors",
+              clockDriftBoxClass
+            )}
+          >
+            <Clock className="h-3 w-3 shrink-0" />
+            <span className="num max-w-full truncate text-[9px] font-medium leading-none">
+              {formatClockDriftShort(clockDriftMs)}
             </span>
           </div>
 

@@ -1,5 +1,6 @@
-import { Activity, Lock, ShieldCheck } from "lucide-react";
+import { Activity, Lock, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import {
+  ActiveParamsAndSpecsSection,
   DRIFT_LEVEL_META,
   DriftMonitorSection,
   LockedRiskInvariantsSection,
@@ -21,13 +22,18 @@ import {
   useOptimizerStore,
   type SystemStatusModalTab,
 } from "@/stores/useOptimizerStore";
-import type { DriftStatus, StrategyProfile } from "@/types/optimizer";
+import type {
+  DriftStatus,
+  OptimizerMetaResponse,
+  StrategyProfile,
+} from "@/types/optimizer";
 import { cn } from "@/utils/cn";
 import { formatFullTime } from "@/utils/format";
 
 export function DriftAndProfilesModal({
   drift,
   profiles,
+  meta,
   lockedRiskInvariants = {},
   resettingDrift,
   activatingId,
@@ -36,6 +42,7 @@ export function DriftAndProfilesModal({
 }: {
   drift: DriftStatus | undefined;
   profiles: StrategyProfile[];
+  meta?: OptimizerMetaResponse;
   lockedRiskInvariants?: Record<string, string | number>;
   resettingDrift: boolean;
   activatingId: string | null;
@@ -56,7 +63,7 @@ export function DriftAndProfilesModal({
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="flex max-h-[86vh] w-[min(94vw,820px)] flex-col overflow-hidden p-0">
+      <DialogContent className="flex max-h-[86vh] w-[min(94vw,880px)] flex-col overflow-hidden p-0">
         <Tabs
           value={activeTab}
           onValueChange={(v) => setActiveTab(v as SystemStatusModalTab)}
@@ -116,6 +123,10 @@ export function DriftAndProfilesModal({
                   {profiles.length}
                 </span>
               </TabsTrigger>
+              <TabsTrigger value="params" className="gap-1.5 px-3 py-2 text-xs">
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>策略参数与引擎规格</span>
+              </TabsTrigger>
               <TabsTrigger value="risk" className="gap-1.5 px-3 py-2 text-xs">
                 <Lock className="h-3.5 w-3.5" />
                 <span>硬风控红线</span>
@@ -140,8 +151,13 @@ export function DriftAndProfilesModal({
                 embedded
               />
             </TabsContent>
+            <TabsContent value="params">
+              <ActiveParamsAndSpecsSection meta={meta} />
+            </TabsContent>
             <TabsContent value="risk">
-              <LockedRiskInvariantsSection invariants={lockedRiskInvariants} />
+              <LockedRiskInvariantsSection
+                invariants={meta?.lockedRiskInvariants ?? lockedRiskInvariants}
+              />
             </TabsContent>
           </DialogBody>
         </Tabs>

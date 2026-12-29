@@ -41,6 +41,8 @@ from binance_bot.core.strategy import (
     S1_COOLDOWN_MS,
     S2B_COOLDOWN_MS,
     S1Params,
+    StrategyId,
+    StrategyName,
     evaluate_position_exit,
     evaluate_s1_entry,
     evaluate_s1_trailing_sl,
@@ -107,6 +109,7 @@ class TradingEngine:
         self.profile_store = StrategyProfileStore(self.repo)
         self._s1_params: S1Params = S1Params()
         self._s1_baseline: dict[str, Any] = {}
+        self._s1_timeframe: str = "1h"
         self.drift_monitor: PerformanceDriftMonitor | None = None
 
         self.running = False
@@ -189,6 +192,12 @@ class TradingEngine:
         if int(candles[-1]["ts"]) + interval_ms <= now_ms:
             return len(candles) - 1
         return len(candles) - 2
+
+    def _s1_interval_sec(self) -> int:
+        return 14400 if self._s1_timeframe == "4h" else 3600
+
+    def _s1_bar_key(self) -> int:
+        return int((time.time() - 15) // self._s1_interval_sec())
 
     def _price_map_decimal(self) -> dict[str, Decimal]:
         prices: dict[str, Decimal] = {}
@@ -330,24 +339,24 @@ class TradingEngine:
             "openOrders": snap["open_orders"],
             "strategies": [
                 {
-                    "id": "s1_donchian",
-                    "name": "顺势突破追踪",
+                    "id": StrategyId.S1_TREND_BREAKOUT.value,
+                    "name": StrategyName.S1_TREND_BREAKOUT.value,
                     "enabled": bool(self.config.enable_s1_donchian),
                     "running": bool(self.running and self.config.enable_s1_donchian),
-                    "detail": f"1h · 候选池 {len(self.config.s1_pool)} 币",
+                    "detail": f"{self._s1_timeframe} · 候选池 {len(self.config.s1_pool)} 币",
                     "lastScanTs": self.last_s1_scan_ts,
                 },
                 {
-                    "id": "s2a_squeeze_long",
-                    "name": "主力资金异动 · 轧空做多",
+                    "id": StrategyId.S2A_SQUEEZE_LONG.value,
+                    "name": StrategyName.S2A_SQUEEZE_LONG.value,
                     "enabled": bool(self.config.enable_s2a_squeeze_long),
                     "running": bool(self.running and self.config.enable_s2a_squeeze_long),
                     "detail": f"15m · 异动池 {len(self.s2_pool_cache)} 币",
                     "lastScanTs": self.last_s2_scan_ts,
                 },
                 {
-                    "id": "s2b_exhaustion_short",
-                    "name": "主力资金异动 · 撤退做空",
+                    "id": StrategyId.S2B_EXHAUSTION_SHORT.value,
+                    "name": StrategyName.S2B_EXHAUSTION_SHORT.value,
                     "enabled": bool(self.config.enable_s2b_exhaustion_short),
                     "running": bool(self.running and self.config.enable_s2b_exhaustion_short),
                     "detail": f"15m · 异动池 {len(self.s2_pool_cache)} 币",
@@ -742,9 +751,15 @@ class TradingEngine:
     async def _load_active_s1_profile(self) -> None:
         """加载并 SHA256 验签激活的 S1 参数包；未配置或校验失败时安全回退默认 S1Params。"""
         profile_id = (self.config.active_s1_profile_id or "").strip()
+        prev_tf = self._s1_timeframe
+        next_tf = "1h"
         if not profile_id:
             self._s1_params = S1Params()
             self._s1_baseline = {}
+            if next_tf != prev_tf:
+                self._s1_timeframe = next_tf
+                self.last_s1_hour_key = -1
+                self.last_s1_trail_hour_key = -1
             if self.drift_monitor is not None:
                 self.drift_monitor.update_baseline({})
             return
@@ -753,9 +768,10 @@ class TradingEngine:
             raw_p = doc.get("params") or {}
             self._s1_params = S1Params(**raw_p)
             self._s1_baseline = dict(doc.get("oosBaseline") or {})
+            next_tf = "4h" if str(self._s1_baseline.get("timeframe") or "1h") == "4h" else "1h"
             if self.drift_monitor is not None:
                 self.drift_monitor.update_baseline(self._s1_baseline)
-            await self._emit_log("INFO", f"已校验并加载策略一参数包: {profile_id}")
+            await self._emit_log("INFO", f"已校验并加载策略一参数包: {profile_id} ({next_tf})")
         except ProfileTamperedError as exc:
             self._s1_params = S1Params()
             self._s1_baseline = {}
@@ -765,6 +781,10 @@ class TradingEngine:
             self._s1_params = S1Params()
             self._s1_baseline = {}
             self._logger.warning("load_s1_profile_failed", profile_id=profile_id, error=str(exc))
+        if next_tf != prev_tf:
+            self._s1_timeframe = next_tf
+            self.last_s1_hour_key = -1
+            self.last_s1_trail_hour_key = -1
 
     async def _pause_strategy_for_drift(self, strategy_id: str) -> None:
         if strategy_id == "s1_donchian" and self.config.enable_s1_donchian:
@@ -1196,8 +1216,11 @@ class TradingEngine:
 
     async def _manage_s1_trailing_stops(self, force: bool = False) -> None:
         """独立维护已有 S1 持仓的保本与追踪移损，不受策略暂停或 L3 停开新仓阻塞。"""
-        hour_key = int((time.time() - 15) // 3600)
-        if not force and hour_key == self.last_s1_trail_hour_key:
+        tf = self._s1_timeframe
+        step_sec = self._s1_interval_sec()
+        step_ms = step_sec * 1000
+        bar_key = int((time.time() - 15) // step_sec)
+        if not force and bar_key == self.last_s1_trail_hour_key:
             return
         snap = await self.broker.fetch_account_snapshot(self._price_map_decimal())
         s1_positions = [
@@ -1205,21 +1228,21 @@ class TradingEngine:
             for sym, pos in snap["raw_positions"].items()
             if pos.get("strategy") == "s1_donchian"
         ]
-        self.last_s1_trail_hour_key = hour_key
+        self.last_s1_trail_hour_key = bar_key
         if not s1_positions:
             return
         now_ms = int(time.time() * 1000)
         for sym, pos in s1_positions:
             try:
-                candles = await self.rest.fetch_ohlcv(sym, "1h", limit=250, market="futures")
+                candles = await self.rest.fetch_ohlcv(sym, tf, limit=250, market="futures")
             except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError) as exc:
                 self._logger.warning("s1_trail_fetch_error", symbol=sym, error=str(exc))
                 continue
-            bar_idx = self._closed_bar_idx(candles, 3_600_000, now_ms)
+            bar_idx = self._closed_bar_idx(candles, step_ms, now_ms)
             if bar_idx < self._s1_params.warmup_bars:
                 continue
             bar = candles[bar_idx]
-            if int(bar["ts"]) + 3_600_000 <= int(pos.get("opened_at_ms") or 0):
+            if int(bar["ts"]) <= int(pos.get("opened_at_ms") or 0):
                 continue
             pos["peak_price"] = max(float(pos.get("peak_price") or pos["entry_price"]), float(bar["high"]))
             pos["trough_price"] = min(float(pos.get("trough_price") or pos["entry_price"]), float(bar["low"]))
@@ -1244,10 +1267,13 @@ class TradingEngine:
     async def _scan_s1_pool(self, ticker_map: dict[str, dict[str, Any]], force: bool) -> None:
         if not self.config.enable_s1_donchian:
             return
-        hour_key = int((time.time() - 15) // 3600)
-        if not force and hour_key == self.last_s1_hour_key:
+        tf = self._s1_timeframe
+        step_sec = self._s1_interval_sec()
+        step_ms = step_sec * 1000
+        bar_key = int((time.time() - 15) // step_sec)
+        if not force and bar_key == self.last_s1_hour_key:
             return
-        self.last_s1_hour_key = hour_key
+        self.last_s1_hour_key = bar_key
 
         candidates: list[str] = []
         seen: set[str] = set()
@@ -1276,10 +1302,12 @@ class TradingEngine:
 
         async def _fetch_sym(sym: str) -> tuple[str, list[dict[str, Any]]]:
             async with sem:
-                bars = await self.rest.fetch_ohlcv(sym, "1h", limit=250, market="futures")
+                bars = await self.rest.fetch_ohlcv(sym, tf, limit=250, market="futures")
                 return sym, bars
 
         results = await asyncio.gather(*[_fetch_sym(s) for s in candidates], return_exceptions=True)
+        drift_scale = self.drift_monitor.risk_scale if self.drift_monitor is not None else 1.0
+        triggered: list[tuple[str, Any]] = []
         for fetch_res in results:
             if isinstance(fetch_res, BaseException):
                 if isinstance(fetch_res, asyncio.CancelledError):
@@ -1287,7 +1315,7 @@ class TradingEngine:
                 self._logger.warning("s1_fetch_error", error=str(fetch_res))
                 continue
             sym, candles = fetch_res
-            bar_idx = self._closed_bar_idx(candles, 3_600_000, now_ms)
+            bar_idx = self._closed_bar_idx(candles, step_ms, now_ms)
             if bar_idx < self._s1_params.warmup_bars:
                 continue
             pos = pos_map.get(sym)
@@ -1295,8 +1323,6 @@ class TradingEngine:
                 continue
             if self.risk_state.get("system_halted") or self.risk_state.get("daily_breaker_active"):
                 continue
-
-            drift_scale = self.drift_monitor.risk_scale if self.drift_monitor is not None else 1.0
             if drift_scale <= 0.0:
                 continue
 
@@ -1307,23 +1333,49 @@ class TradingEngine:
                 bar_idx=bar_idx,
                 params=self._s1_params,
             )
-            if sig.action not in ("OPEN_LONG", "OPEN_SHORT"):
-                continue
+            if sig.action in ("OPEN_LONG", "OPEN_SHORT"):
+                triggered.append((sym, sig))
 
-            eff_cfg = (
-                self.config.model_copy(
-                    update={
-                        "risk_per_trade_pct": max(0.2, float(self.config.risk_per_trade_pct) * drift_scale),
-                        "max_notional_equity_ratio": max(0.1, float(self.config.max_notional_equity_ratio) * drift_scale),
-                    }
-                )
-                if drift_scale < 0.999
-                else self.config
+        # 与组合回测 portfolio_sim.py 同序排队：按 (-adx14, symbol)
+        triggered.sort(key=lambda item: (-float((item[1].meta or {}).get("adx14") or 0.0), item[0]))
+
+        eff_cfg = (
+            self.config.model_copy(
+                update={
+                    "risk_per_trade_pct": max(0.2, float(self.config.risk_per_trade_pct) * drift_scale),
+                    "max_notional_equity_ratio": max(0.1, float(self.config.max_notional_equity_ratio) * drift_scale),
+                }
             )
+            if drift_scale < 0.999
+            else self.config
+        )
 
+        for sym, sig in triggered:
             side = "LONG" if sig.action == "OPEN_LONG" else "SHORT"
             mp_info = self.mark_prices.get(sym) or {}
             async with self._entry_lock:
+                raw_ref = float(
+                    mp_info.get("mark_price")
+                    or (ticker_map.get(sym) or {}).get("price")
+                    or sig.entry_price
+                )
+                ref_px = raw_ref if raw_ref > 0 else float(sig.entry_price)
+                if (side == "LONG" and sig.stop_loss >= ref_px) or (
+                    side == "SHORT" and sig.stop_loss <= ref_px
+                ):
+                    await self._emit_log(
+                        "RISK",
+                        f"[S1] {sym} {side} 实时价 {ref_px:.4f} 已越过止损 {sig.stop_loss:.4f}，放弃入场",
+                        symbol=sym,
+                    )
+                    continue
+                if abs(ref_px - sig.stop_loss) / ref_px > self._s1_params.max_sl_pct / 100.0:
+                    await self._emit_log(
+                        "RISK",
+                        f"[S1] {sym} {side} 实时止损距超 {self._s1_params.max_sl_pct:g}% 上限，放弃入场",
+                        symbol=sym,
+                    )
+                    continue
                 snap = await self.broker.fetch_account_snapshot(self._price_map_decimal(), force=True)
                 pos_map = dict(snap["raw_positions"])
                 ok, notional, _, msg = check_entry_risk(
@@ -1332,7 +1384,7 @@ class TradingEngine:
                     positions=pos_map,
                     symbol=sym,
                     side=side,
-                    entry_price=sig.entry_price,
+                    entry_price=ref_px,
                     stop_loss_price=sig.stop_loss,
                     total_equity=float(snap["total_equity"]),
                     available_margin=float(snap["available_balance"]),
@@ -1346,7 +1398,7 @@ class TradingEngine:
                     await self._emit_log("RISK", f"[S1] {sym} {side} 被风控拦截: {msg}", symbol=sym)
                     continue
 
-                qty = D(notional) / D(sig.entry_price)
+                qty = D(notional) / D(ref_px)
                 req = OrderRequest(
                     client_order_id=gen_client_order_id("s1", "opn"),
                     symbol=sym,
@@ -1359,7 +1411,7 @@ class TradingEngine:
                     reason=sig.reason,
                     meta=sig.meta,
                 )
-                res = await self.broker.place_order(req, D(sig.entry_price))
+                res = await self.broker.place_order(req, D(ref_px))
                 if res.ok:
                     self._today_pnl_dirty = True
                     await self._emit_log("ORDER", f"[S1] 开{'多' if side == 'LONG' else '空'} {sym} @ {res.price}", symbol=sym)
@@ -1565,10 +1617,11 @@ class TradingEngine:
         while not self._stop_event.is_set():
             try:
                 # 无论策略运行/暂停状态，只要存在 S1 持仓即持续维护追踪移损
-                if int((time.time() - 15) // 3600) != self.last_s1_trail_hour_key:
+                s1_bar_key = self._s1_bar_key()
+                if s1_bar_key != self.last_s1_trail_hour_key:
                     await self._manage_s1_trailing_stops(force=False)
                 if self.running and not self.risk_state.get("system_halted"):
-                    need_s1 = self.config.enable_s1_donchian and int((time.time() - 15) // 3600) != self.last_s1_hour_key
+                    need_s1 = self.config.enable_s1_donchian and s1_bar_key != self.last_s1_hour_key
                     need_s2 = (
                         (self.config.enable_s2a_squeeze_long or self.config.enable_s2b_exhaustion_short)
                         and int((time.time() - 15) // 900) != self.last_s2_quarter_key
@@ -2008,6 +2061,7 @@ class TradingEngine:
 
             if act == "ACTIVATE_PROFILE":
                 pid = str(p.get("profileId") or "").strip()
+                prev_tf = self._s1_timeframe
                 if pid:
                     try:
                         doc = await self.profile_store.load_and_verify_profile(pid)
@@ -2019,17 +2073,30 @@ class TradingEngine:
                     self.config.active_s1_profile_id = pid
                     self._s1_params = S1Params(**(doc.get("params") or {}))
                     self._s1_baseline = dict(doc.get("oosBaseline") or {})
+                    next_tf = "4h" if str(self._s1_baseline.get("timeframe") or "1h") == "4h" else "1h"
                 else:
                     self.config.active_s1_profile_id = None
                     self._s1_params = S1Params()
                     self._s1_baseline = {}
+                    next_tf = "1h"
+                if next_tf != prev_tf:
+                    self._s1_timeframe = next_tf
+                    self.last_s1_hour_key = -1
+                    self.last_s1_trail_hour_key = -1
                 if not p.get("persisted"):
                     await self.repo.save_bot_config(self.config, source="activate_profile")
                 if self.drift_monitor is not None:
                     self.drift_monitor.update_baseline(self._s1_baseline)
                     await self.drift_monitor.reset()
-                await self._emit_log("INFO", f"已校验并激活策略一参数包: {self.config.active_s1_profile_id or 'DEFAULT'}")
-                return BusReply(cmd.cmd_id, True, data={"activeProfileId": self.config.active_s1_profile_id})
+                await self._emit_log(
+                    "INFO",
+                    f"已校验并激活策略一参数包: {self.config.active_s1_profile_id or 'DEFAULT'} ({self._s1_timeframe})",
+                )
+                return BusReply(
+                    cmd.cmd_id,
+                    True,
+                    data={"activeProfileId": self.config.active_s1_profile_id, "timeframe": self._s1_timeframe},
+                )
 
             if act == "RESET_DRIFT":
                 if self.drift_monitor is not None:

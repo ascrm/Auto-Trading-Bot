@@ -18,6 +18,7 @@ export interface OptimizerProposal {
   trialsPerRound: number;
   isDays: number;
   oosDays: number;
+  embargoDays?: number;
   minOosTrades: number;
   useAi: boolean;
   enableShort: boolean;

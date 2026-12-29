@@ -76,9 +76,13 @@ function useEChart() {
 export function WfaEvolutionCharts({
   trial,
   rounds,
+  modeLabel,
+  earlyStopLabel,
 }: {
   trial: OptimizerTrial | null;
   rounds: OptimizerRound[];
+  modeLabel?: string;
+  earlyStopLabel?: string;
 }) {
   const eqChart = useEChart();
   const rndChart = useEChart();
@@ -266,16 +270,21 @@ export function WfaEvolutionCharts({
   return (
     <div className="inspector-grid-2">
       <div className="rounded-md border border-line bg-panel p-3">
-        <div className="mb-1 flex items-center justify-between">
+        <div className="mb-1 flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-ink">WFA 拼接样本外净值与回撤</span>
-          <span className="num text-[11px] text-muted">{trial?.trialId || "--"}</span>
+          <span className="num truncate text-[11px] text-muted">
+            {modeLabel ? `${modeLabel} · ` : ""}
+            {trial?.trialId || "--"}
+          </span>
         </div>
         <div ref={eqChart.ref} className="h-[290px] w-full" />
       </div>
       <div className="rounded-md border border-line bg-panel p-3">
-        <div className="mb-1 flex items-center justify-between">
+        <div className="mb-1 flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-ink">轮次迭代演进（综合分 / 高原均值 / OOS收益）</span>
-          <span className="num text-[11px] text-muted">{rounds.length} 轮</span>
+          <span className="num shrink-0 text-[11px] text-muted">
+            {rounds.length} 轮{earlyStopLabel ? ` · ${earlyStopLabel}` : ""}
+          </span>
         </div>
         <div ref={rndChart.ref} className="h-[290px] w-full" />
       </div>

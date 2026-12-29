@@ -2,12 +2,208 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from typing import Any
 
 import aiosqlite
 
+from binance_bot.core.risk import (
+    calc_position_sizing,
+    check_entry_risk,
+    check_funding_rate_filter,
+    evaluate_drawdown_guards,
+)
+from binance_bot.core.strategy import (
+    S1Params,
+    _check_derivatives_freshness,
+    evaluate_position_exit,
+    evaluate_s1_entry,
+    evaluate_s1_trailing_sl,
+    evaluate_s2a_entry,
+    evaluate_s2b_entry,
+)
 from binance_bot.optimizer.ledger import OptimizationLedger
+from binance_bot.optimizer.portfolio_sim import (
+    _apply_slippage,
+    _isolated_liq_price,
+    simulate_s1_portfolio,
+)
+from binance_bot.optimizer.search import S1_PARAM_SPECS
+
+STRATEGY_IMPL_SECTIONS: tuple[str, ...] = (
+    "s1_spec",
+    "s1_entry",
+    "s1_exit",
+    "s2a_entry",
+    "s2b_entry",
+    "position_exit",
+    "risk_sizing",
+    "portfolio_execution",
+)
+
+
+def build_s1_strategy_spec(params: S1Params | None = None) -> dict[str, Any]:
+    """基于真实 S1Params 与白名单生成紧凑的 S1 算法规格（供自动优化 AI 与对话助手共用）。"""
+    p = params or S1Params()
+    tunable_keys = tuple(S1_PARAM_SPECS.keys())
+    return {
+        "strategy": "s1_donchian",
+        "tunableParams": list(tunable_keys),
+        "lockedParams": {
+            "ema_period": p.ema_period,
+            "dc_exit_period": p.dc_exit_period,
+            "atr_period": p.atr_period,
+            "adx_period": p.adx_period,
+            "vol_ma_period": p.vol_ma_period,
+            "vol_multiplier": p.vol_multiplier,
+            "max_stretch_atr": p.max_stretch_atr,
+            "min_sl_pct": p.min_sl_pct,
+            "max_sl_pct": p.max_sl_pct,
+            "breakeven_r": p.breakeven_r,
+            "cooldown_hours": p.cooldown_hours,
+        },
+        "entryRules": {
+            "signalBar": "仅使用已闭合 K 线，次根开盘价成交（NEXT_BAR_OPEN）",
+            "preFilters": [
+                f"volume > {p.vol_multiplier:g} * vol_ma{p.vol_ma_period}（不含当前根）",
+                f"adx{p.adx_period} > adx_threshold",
+            ],
+            "longCondition": (
+                f"close > ema{p.ema_period} 且 close > dc_entry_high（不含当前根）"
+                f" 且 (close - ema{p.ema_period})/atr{p.atr_period} < {p.max_stretch_atr:g}"
+            ),
+            "shortCondition": (
+                f"仅 enable_short=True 时生效；close < ema{p.ema_period} 且 close < dc_entry_low"
+                f" 且 (ema{p.ema_period} - close)/atr{p.atr_period} < {p.max_stretch_atr:g}"
+            ),
+            "initialStopLoss": (
+                f"sl_dist = init_sl_atr_mult * atr{p.atr_period}；"
+                f"若 sl_pct < {p.min_sl_pct:g}% 则硬钳位到 {p.min_sl_pct:g}%；"
+                f"若 sl_pct > {p.max_sl_pct:g}% 则直接放弃入场（返回 HOLD，不做钳位）"
+            ),
+        },
+        "exitAndTrailingRules": {
+            "longTrailing": (
+                f"candidate = max(dc{p.dc_exit_period}_low, peak_high - trailing_atr_mult * atr{p.atr_period})"
+            ),
+            "shortTrailing": (
+                f"candidate = min(dc{p.dc_exit_period}_high, trough_low + trailing_atr_mult * atr{p.atr_period})"
+            ),
+            "breakeven": (
+                f"浮盈达 {p.breakeven_r:g}R 后将止损推至 entry*1.0015(多)/entry*0.9985(空)"
+            ),
+            "ratchetDeadband": "非保本触发时需优于当前止损 0.2% 以上才移损；开仓当根不移损；多单止损<=close*0.999，空单>=close*1.001",
+            "cooldown": f"仅止损平仓触发 {p.cooldown_hours:g}h 同币同向冷却",
+        },
+        "parameterCouplingAndBlindSpots": [
+            f"init_sl_atr_mult 受锁死 [{p.min_sl_pct:g}%, {p.max_sl_pct:g}%] 双边截断：低波币撞 {p.min_sl_pct:g}% 下限成无效调节，高波/4h 撞 {p.max_sl_pct:g}% 上限直接弃单致样本骤降。",
+            f"trailing_atr_mult 与锁死 dc_exit_period={p.dc_exit_period} 存在竞争：放宽 trailing_atr_mult 超过 dc{p.dc_exit_period} 边界后落入死区，可能制造“假平坦高原”。",
+            f"锁死 breakeven_r={p.breakeven_r:g} 仅保本 0.15%，扣除双边手续费+滑点（>=0.30%）后实际呈微亏平仓，切勿误判为 trailing_atr_mult 过紧。",
+            "vol_multiplier、ema_period、max_stretch_atr、dc_exit_period 均锁死不可调；若诊断确认瓶颈来自锁死结构规则而非 4 个可调参数，应果断输出 STOP_NO_EDGE。",
+        ],
+    }
+
+
+def _extract_portfolio_loop_source() -> str:
+    full_src = inspect.getsource(simulate_s1_portfolio)
+    start_marker = "# 1. 在新 K 线开盘价执行"
+    end_marker = "# 窗口末尾按最新收盘价盯市"
+    start_idx = full_src.find(start_marker)
+    end_idx = full_src.find(end_marker)
+    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+        line_start = full_src.rfind("\n", 0, start_idx)
+        return full_src[line_start + 1 : end_idx].rstrip()
+    return full_src[:9000]
+
+
+def get_strategy_implementation(section: str) -> dict[str, Any]:
+    """按固定枚举白名单读取策略与风控的真实 Python 源码切片（严禁访问任意文件路径）。"""
+    clean = str(section or "").strip()
+    if clean == "s1_spec":
+        return {"section": clean, "source": "dynamic:S1Params+S1_PARAM_SPECS", "spec": build_s1_strategy_spec()}
+
+    if clean == "s1_entry":
+        code = inspect.getsource(S1Params) + "\n\n" + inspect.getsource(evaluate_s1_entry)
+        return {
+            "section": clean,
+            "file": "backend/src/binance_bot/core/strategy.py",
+            "symbols": ["S1Params", "evaluate_s1_entry"],
+            "tunableS1Params": list(S1_PARAM_SPECS.keys()),
+            "code": code,
+        }
+
+    if clean == "s1_exit":
+        return {
+            "section": clean,
+            "file": "backend/src/binance_bot/core/strategy.py",
+            "symbols": ["evaluate_s1_trailing_sl"],
+            "code": inspect.getsource(evaluate_s1_trailing_sl),
+        }
+
+    if clean == "s2a_entry":
+        code = inspect.getsource(_check_derivatives_freshness) + "\n\n" + inspect.getsource(evaluate_s2a_entry)
+        return {
+            "section": clean,
+            "file": "backend/src/binance_bot/core/strategy.py",
+            "symbols": ["_check_derivatives_freshness", "evaluate_s2a_entry"],
+            "code": code,
+        }
+
+    if clean == "s2b_entry":
+        code = inspect.getsource(_check_derivatives_freshness) + "\n\n" + inspect.getsource(evaluate_s2b_entry)
+        return {
+            "section": clean,
+            "file": "backend/src/binance_bot/core/strategy.py",
+            "symbols": ["_check_derivatives_freshness", "evaluate_s2b_entry"],
+            "code": code,
+        }
+
+    if clean == "position_exit":
+        return {
+            "section": clean,
+            "file": "backend/src/binance_bot/core/strategy.py",
+            "symbols": ["evaluate_position_exit"],
+            "code": inspect.getsource(evaluate_position_exit),
+        }
+
+    if clean == "risk_sizing":
+        code = "\n\n".join(
+            [
+                inspect.getsource(calc_position_sizing),
+                inspect.getsource(check_funding_rate_filter),
+                inspect.getsource(evaluate_drawdown_guards),
+                inspect.getsource(check_entry_risk),
+            ]
+        )
+        return {
+            "section": clean,
+            "file": "backend/src/binance_bot/core/risk.py",
+            "symbols": [
+                "calc_position_sizing",
+                "check_funding_rate_filter",
+                "evaluate_drawdown_guards",
+                "check_entry_risk",
+            ],
+            "code": code,
+        }
+
+    if clean == "portfolio_execution":
+        code = "\n\n".join(
+            [
+                inspect.getsource(_apply_slippage),
+                inspect.getsource(_isolated_liq_price),
+                "# simulate_s1_portfolio 核心撮合与风控主循环\n" + _extract_portfolio_loop_source(),
+            ]
+        )
+        return {
+            "section": clean,
+            "file": "backend/src/binance_bot/optimizer/portfolio_sim.py",
+            "symbols": ["_apply_slippage", "_isolated_liq_price", "simulate_s1_portfolio(core_loop)"],
+            "code": code,
+        }
+
+    return {"error": f"不支持的 section={clean}，可选值：{', '.join(STRATEGY_IMPL_SECTIONS)}"}
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {

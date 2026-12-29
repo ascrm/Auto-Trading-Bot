@@ -188,6 +188,7 @@ class StrategyProfileStore:
         holdout_metrics: dict[str, Any],
         holdout_stress: dict[str, Any],
         dataset_fingerprint: str,
+        timeframe: str = "1h",
         assumed_slippage_rate: float = 0.0010,
     ) -> dict[str, Any]:
         ts = int(time.time() * 1000)
@@ -202,6 +203,7 @@ class StrategyProfileStore:
             "datasetFingerprint": dataset_fingerprint,
             "params": asdict(s1_params),
             "oosBaseline": {
+                "timeframe": str(timeframe or "1h"),
                 "expectancyR": float(oos_metrics.get("expectancyR") or 0.0),
                 "stdR": float(oos_metrics.get("stdR") or 1.0),
                 "profitFactor": float(oos_metrics.get("profitFactor") or 1.0),

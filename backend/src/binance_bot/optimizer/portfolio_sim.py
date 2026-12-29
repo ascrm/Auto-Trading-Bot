@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import math
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,10 +14,10 @@ from binance_bot.config.settings import BotConfig
 from binance_bot.core.risk import (
     calc_position_sizing,
     check_funding_rate_filter,
-    evaluate_drawdown_guards,
 )
 from binance_bot.core.strategy import (
     S1Params,
+    calc_donchian,
     compute_chart_indicators,
     evaluate_s1_entry,
     evaluate_s1_trailing_sl,
@@ -52,11 +53,104 @@ def _isolated_liq_price(entry: float, side: str, leverage: int) -> float:
 
 def _downsample_curve(curve: list[dict[str, Any]], max_points: int = 360) -> list[dict[str, Any]]:
     if len(curve) <= max_points:
-        return curve
-    step = (len(curve) - 1) / float(max_points - 1)
-    sampled = [curve[round(i * step)] for i in range(max_points)]
-    sampled[-1] = curve[-1]
-    return sampled
+        raw = curve
+    else:
+        step = (len(curve) - 1) / float(max_points - 1)
+        raw = [curve[round(i * step)] for i in range(max_points)]
+        raw[-1] = curve[-1]
+    return [
+        pt if "time" in pt else {"ts": pt["ts"], "time": _fmt_ts(int(pt["ts"])), "equity": pt["equity"]}
+        for pt in raw
+    ]
+
+
+def _update_drawdown_guards_fast(
+    risk_state: dict[str, Any],
+    total_equity: float,
+    utc_date_str: str,
+    daily_max_loss_pct: float,
+    max_drawdown_pct: float,
+) -> None:
+    """热循环专用纯浮点回撤守卫（公式与 core.risk.evaluate_drawdown_guards 完全一致）。"""
+    equity = total_equity if math.isfinite(total_equity) and total_equity > 0.0 else 0.0
+    saved_peak = float(risk_state.get("peak_equity") or 0.0)
+    peak = equity if equity > saved_peak else saved_peak
+
+    saved_date = str(risk_state.get("daily_utc_date") or "")
+    daily_start = float(risk_state.get("daily_start_equity") or 0.0)
+    if equity > 0.0 and (saved_date != utc_date_str or daily_start <= 0.0):
+        daily_start = equity
+        saved_date = utc_date_str
+
+    if equity <= 0.0 and peak <= 0.0:
+        risk_state["peak_equity"] = 0.0
+        risk_state["daily_start_equity"] = daily_start
+        risk_state["daily_utc_date"] = saved_date or utc_date_str
+        risk_state["daily_loss_pct"] = 0.0
+        risk_state["drawdown_pct"] = 0.0
+        risk_state["daily_breaker_active"] = False
+        risk_state["system_halted"] = bool(risk_state.get("system_halted"))
+        risk_state["halt_reason"] = str(risk_state.get("halt_reason") or "")
+        risk_state["kill_switch_triggered"] = False
+        return
+
+    daily_loss_pct = (
+        max(0.0, (daily_start - equity) / daily_start * 100.0)
+        if daily_start > 0.0 and equity > 0.0
+        else 0.0
+    )
+    drawdown_pct = max(0.0, (peak - equity) / peak * 100.0) if peak > 0.0 else 0.0
+    system_halted = bool(risk_state.get("system_halted"))
+
+    risk_state["peak_equity"] = peak
+    risk_state["daily_start_equity"] = daily_start
+    risk_state["daily_utc_date"] = saved_date or utc_date_str
+    risk_state["daily_loss_pct"] = daily_loss_pct
+    risk_state["drawdown_pct"] = drawdown_pct
+    risk_state["daily_breaker_active"] = daily_loss_pct >= daily_max_loss_pct
+    risk_state["system_halted"] = system_halted
+    risk_state["halt_reason"] = str(risk_state.get("halt_reason") or "")
+    risk_state["kill_switch_triggered"] = (not system_halted) and (drawdown_pct >= max_drawdown_pct)
+
+
+def build_s1_indicator_cache(
+    symbol_candles: dict[str, list[dict[str, Any]]],
+    dc_entry_periods: Iterable[int] | None = None,
+    base_params: S1Params | None = None,
+) -> dict[str, Any]:
+    """预计算锁死的 5 个 S1 基础指标与指定离散档位 dc_entry_period 通道（可跨进程 pickle 共享）。"""
+    p = base_params or S1Params()
+    base_key = (p.ema_period, p.dc_exit_period, p.atr_period, p.adx_period, p.vol_ma_period)
+    periods = sorted({int(x) for x in (dc_entry_periods or ()) if int(x) >= 1})
+    base_map: dict[str, dict[str, list[float | None]]] = {}
+    dc_entry_map: dict[tuple[str, int], tuple[list[float | None], list[float | None]]] = {}
+
+    for sym, bars in symbol_candles.items():
+        if len(bars) < p.warmup_bars + 2:
+            continue
+        ind = compute_chart_indicators(
+            bars,
+            ema_period=p.ema_period,
+            dc_entry_period=p.dc_entry_period,
+            dc_exit_period=p.dc_exit_period,
+            atr_period=p.atr_period,
+            adx_period=p.adx_period,
+            vol_ma_period=p.vol_ma_period,
+        )
+        base_map[sym] = {
+            "ema200": ind["ema200"],
+            "dc10_high": ind["dc10_high"],
+            "dc10_low": ind["dc10_low"],
+            "atr14": ind["atr14"],
+            "adx14": ind["adx14"],
+            "vol_ma20": ind["vol_ma20"],
+        }
+        for period in periods:
+            if period == p.dc_entry_period:
+                dc_entry_map[(sym, period)] = (ind["dc20_high"], ind["dc20_low"])
+            else:
+                dc_entry_map[(sym, period)] = calc_donchian(bars, period)
+    return {"base_key": base_key, "base": base_map, "dc_entry": dc_entry_map}
 
 
 def _compute_metrics(
@@ -118,8 +212,11 @@ def _compute_metrics(
     if len(r_mults) >= 2:
         var_r_m = sum((x - expectancy_r) ** 2 for x in r_mults) / len(r_mults)
         std_r_m = math.sqrt(var_r_m)
+        sample_std = math.sqrt(sum((x - expectancy_r) ** 2 for x in r_mults) / (len(r_mults) - 1))
+        t_stat = (expectancy_r / (sample_std / math.sqrt(len(r_mults)))) if sample_std > 1e-12 else 0.0
     else:
         std_r_m = 1.0
+        t_stat = 0.0
 
     max_consec_losses = 0
     cur_losses = 0
@@ -143,6 +240,7 @@ def _compute_metrics(
         "profitFactor": round(min(pf, 9.99), 3),
         "expectancyR": round(expectancy_r, 4),
         "stdR": round(std_r_m, 4),
+        "tStat": round(t_stat, 3),
         "closedTrades": n_closed,
         "maxConsecutiveLosses": max_consec_losses,
         "finalEquity": round(final_equity, 2),
@@ -150,7 +248,12 @@ def _compute_metrics(
     }
 
 
-def _aggregate_attributions(closed_trades: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+def _aggregate_attributions(
+    closed_trades: list[dict[str, Any]],
+    *,
+    open_unrealized_pnl: float = 0.0,
+    open_positions_count: int = 0,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     gross_pnl = sum(float(t["gross_pnl"]) for t in closed_trades)
     fee_usdt = sum(float(t["fee_usdt"]) for t in closed_trades)
     slippage_usdt = sum(float(t["slippage_usdt"]) for t in closed_trades)
@@ -164,6 +267,8 @@ def _aggregate_attributions(closed_trades: list[dict[str, Any]]) -> tuple[dict[s
         "slippageUsdt": round(slippage_usdt, 4),
         "fundingNetUsdt": round(funding_usdt, 4),
         "netPnlUsdt": round(net_pnl, 4),
+        "openUnrealizedPnlUsdt": round(open_unrealized_pnl, 4),
+        "openPositionCount": int(open_positions_count),
     }
 
     total_loss_abs = sum(abs(float(t["net_pnl"])) for t in closed_trades if float(t["net_pnl"]) < 0)
@@ -264,6 +369,10 @@ def simulate_s1_portfolio(
     enable_short: bool = True,
     trade_prefix: str = "p",
     cancel_check: Callable[[], bool] | None = None,
+    carry_state: dict[str, Any] | None = None,
+    close_open_on_end: bool = False,
+    allow_last_bar_signal: bool = False,
+    indicator_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """多币种共享资金池与并发上限的次根开盘成交（next_open）组合回放器。"""
     eff_cfg = RiskInvariantGuard.enforce(cfg, slippage_rate=cfg.slippage_rate)
@@ -278,70 +387,80 @@ def simulate_s1_portfolio(
     fund_ptrs: dict[str, int] = {}
     cur_funding: dict[str, float | None] = {}
 
+    params_base_key = (
+        params.ema_period,
+        params.dc_exit_period,
+        params.atr_period,
+        params.adx_period,
+        params.vol_ma_period,
+    )
+    use_cache = indicator_cache is not None and indicator_cache.get("base_key") == params_base_key
+
     for sym, bars in symbol_candles.items():
         if len(bars) < warmup_bars + 2:
             continue
-        indicators_by_sym[sym] = compute_chart_indicators(
-            bars,
-            ema_period=params.ema_period,
-            dc_entry_period=params.dc_entry_period,
-            dc_exit_period=params.dc_exit_period,
-            atr_period=params.atr_period,
-            adx_period=params.adx_period,
-            vol_ma_period=params.vol_ma_period,
-        )
+        if use_cache and indicator_cache is not None and sym in indicator_cache["base"]:
+            dc_entry_map = indicator_cache["dc_entry"]
+            dc_key = (sym, int(params.dc_entry_period))
+            dc_pair = dc_entry_map.get(dc_key)
+            if dc_pair is None:
+                dc_pair = calc_donchian(bars, int(params.dc_entry_period))
+                dc_entry_map[dc_key] = dc_pair
+            base_ind = indicator_cache["base"][sym]
+            indicators_by_sym[sym] = {
+                "ema200": base_ind["ema200"],
+                "dc20_high": dc_pair[0],
+                "dc20_low": dc_pair[1],
+                "dc10_high": base_ind["dc10_high"],
+                "dc10_low": base_ind["dc10_low"],
+                "atr14": base_ind["atr14"],
+                "adx14": base_ind["adx14"],
+                "vol_ma20": base_ind["vol_ma20"],
+            }
+        else:
+            indicators_by_sym[sym] = compute_chart_indicators(
+                bars,
+                ema_period=params.ema_period,
+                dc_entry_period=params.dc_entry_period,
+                dc_exit_period=params.dc_exit_period,
+                atr_period=params.atr_period,
+                adx_period=params.adx_period,
+                vol_ma_period=params.vol_ma_period,
+            )
         for b in bars:
             ts = int(b["ts"])
             if eval_start_ms <= ts < eval_end_ms:
                 timeline_set.add(ts)
         f_list = funding_sorted_map.get(sym) or []
         f_ts = [x[0] for x in f_list]
-        pos_idx = bisect.bisect_left(f_ts, eval_start_ms)
+        pos_idx = bisect.bisect_right(f_ts, eval_start_ms)
         fund_ptrs[sym] = pos_idx
         cur_funding[sym] = f_list[pos_idx - 1][1] if pos_idx > 0 else None
 
-    timeline = sorted(timeline_set)
-    if len(timeline) < 2:
-        empty_metrics = _compute_metrics(
-            initial_usdt=initial_usdt,
-            final_equity=initial_usdt,
-            max_drawdown_pct=0.0,
-            equity_curve=[],
-            closed_trades=[],
-            step_ms=step_ms,
-            eval_start_ms=eval_start_ms,
-            eval_end_ms=eval_end_ms,
-        )
-        cost, reg, sym_a = _aggregate_attributions([])
-        return {
-            "metrics": empty_metrics,
-            "costBreakdown": cost,
-            "regimeAttribution": reg,
-            "symbolBreakdown": sym_a,
-            "equityCurve": [],
-            "rawEquityCurve": [],
-            "trades": [],
+    if carry_state is not None:
+        cash = float(carry_state["cash"])
+        positions: dict[str, dict[str, Any]] = copy.deepcopy(carry_state.get("positions") or {})
+        pending_entries: list[dict[str, Any]] = copy.deepcopy(carry_state.get("pending_entries") or [])
+        cooldowns: dict[str, int] = dict(carry_state.get("cooldowns") or {})
+        last_close_by_sym: dict[str, float] = dict(carry_state.get("last_close_by_sym") or {})
+        risk_state: dict[str, Any] = dict(carry_state.get("risk_state") or {})
+        trade_seq = int(carry_state.get("trade_seq") or 0)
+    else:
+        cash = float(initial_usdt)
+        positions = {}
+        pending_entries = []
+        cooldowns = {}
+        last_close_by_sym = {}
+        risk_state = {
+            "peak_equity": cash,
+            "daily_start_equity": cash,
+            "daily_utc_date": "",
+            "daily_breaker_active": False,
+            "system_halted": False,
+            "halt_reason": "",
+            "kill_switch_triggered": False,
         }
-
-    cash = float(initial_usdt)
-    positions: dict[str, dict[str, Any]] = {}
-    pending_entries: list[dict[str, Any]] = []
-    cooldowns: dict[str, int] = {}
-    last_close_by_sym: dict[str, float] = {}
-    risk_state: dict[str, Any] = {
-        "peak_equity": cash,
-        "daily_start_equity": cash,
-        "daily_utc_date": "",
-        "daily_breaker_active": False,
-        "system_halted": False,
-        "halt_reason": "",
-        "kill_switch_triggered": False,
-    }
-    peak_equity = cash
-    max_drawdown_pct = 0.0
-    equity_curve: list[dict[str, Any]] = []
-    closed_trades: list[dict[str, Any]] = []
-    trade_seq = 0
+        trade_seq = 0
 
     def _pos_upnl(pos: dict[str, Any], px: float) -> float:
         qty = float(pos["qty"])
@@ -355,8 +474,62 @@ def simulate_s1_portfolio(
             eq += _pos_upnl(pos, px)
         return eq
 
+    def _open_unrealized_net() -> float:
+        return sum(
+            _pos_upnl(pos, last_close_by_sym.get(sym, float(pos["entry_price"])))
+            - float(pos["entry_fee_share"])
+            + float(pos["funding_acc"])
+            for sym, pos in positions.items()
+        )
+
     def _used_margin() -> float:
         return sum(float(p["margin"]) for p in positions.values())
+
+    def _snapshot_end_state() -> dict[str, Any]:
+        return {
+            "cash": cash,
+            "positions": copy.deepcopy(positions),
+            "pending_entries": copy.deepcopy(pending_entries),
+            "cooldowns": dict(cooldowns),
+            "last_close_by_sym": dict(last_close_by_sym),
+            "risk_state": dict(risk_state),
+            "trade_seq": trade_seq,
+        }
+
+    start_equity = _total_equity()
+    peak_equity = start_equity
+    max_drawdown_pct = 0.0
+    equity_curve: list[dict[str, Any]] = []
+    closed_trades: list[dict[str, Any]] = []
+
+    timeline = sorted(timeline_set)
+    if len(timeline) < 2:
+        final_eq = _total_equity()
+        empty_metrics = _compute_metrics(
+            initial_usdt=start_equity,
+            final_equity=final_eq,
+            max_drawdown_pct=0.0,
+            equity_curve=[],
+            closed_trades=[],
+            step_ms=step_ms,
+            eval_start_ms=eval_start_ms,
+            eval_end_ms=eval_end_ms,
+        )
+        cost, reg, sym_a = _aggregate_attributions(
+            [],
+            open_unrealized_pnl=_open_unrealized_net(),
+            open_positions_count=len(positions),
+        )
+        return {
+            "metrics": empty_metrics,
+            "costBreakdown": cost,
+            "regimeAttribution": reg,
+            "symbolBreakdown": sym_a,
+            "equityCurve": [],
+            "rawEquityCurve": [],
+            "trades": [],
+            "endState": _snapshot_end_state(),
+        }
 
     def _close_position(sym: str, bar_ts: int, raw_price: float, reason: str, is_sl: bool, *, is_liq: bool = False) -> None:
         nonlocal cash
@@ -381,6 +554,9 @@ def simulate_s1_portfolio(
             net_no_fund = upnl - fee - entry_fee
             cash += upnl - fee
         net_with_fund = net_no_fund + funding_trade
+        total_fee = entry_fee + fee
+        total_slip = entry_slip + exit_slip
+        gross_pre_slip = net_no_fund + total_fee + total_slip
         init_r = float(pos["init_r_usdt"])
         r_mult = (net_with_fund / init_r) if init_r > 0 else 0.0
         hold_h = max(0.0, (bar_ts - int(pos["opened_at_ms"])) / 3_600_000.0)
@@ -397,10 +573,10 @@ def simulate_s1_portfolio(
                 "exit_price": round(fill_px, 6),
                 "qty": round(qty, 6),
                 "notional": round(float(pos["notional"]), 4),
-                "fee_usdt": round(entry_fee + fee, 6),
-                "slippage_usdt": round(entry_slip + exit_slip, 6),
+                "fee_usdt": round(total_fee, 6),
+                "slippage_usdt": round(total_slip, 6),
                 "funding_usdt": round(funding_trade, 6),
-                "gross_pnl": round(upnl, 6),
+                "gross_pnl": round(gross_pre_slip, 6),
                 "net_pnl": round(net_with_fund, 6),
                 "r_multiple": round(r_mult, 4),
                 "entry_atr_pct": round(float(pos["entry_atr_pct"]), 4),
@@ -414,6 +590,10 @@ def simulate_s1_portfolio(
             cooldowns[f"s1:{sym}:{pos['side']}"] = bar_ts + cooldown_ms
 
     active_symbols = sorted(indicators_by_sym.keys())
+    daily_loss_limit = float(eff_cfg.daily_max_loss_pct)
+    max_dd_limit = float(eff_cfg.max_drawdown_pct)
+    last_day_num = -1
+    last_day_str = ""
 
     for t_idx, ts in enumerate(timeline):
         if cancel_check is not None and t_idx % 48 == 0 and cancel_check():
@@ -563,7 +743,11 @@ def simulate_s1_portfolio(
 
         # 3. 组合级两级净值回撤熔断
         eq = _total_equity()
-        risk_state = evaluate_drawdown_guards(eff_cfg, risk_state, eq, _utc_date(ts))
+        day_num = ts // _DAY_MS
+        if day_num != last_day_num:
+            last_day_num = day_num
+            last_day_str = _utc_date(ts)
+        _update_drawdown_guards_fast(risk_state, eq, last_day_str, daily_loss_limit, max_dd_limit)
         if risk_state["kill_switch_triggered"]:
             for sym in list(positions.keys()):
                 _close_position(sym, ts, last_close_by_sym.get(sym, float(positions[sym]["entry_price"])), "触发峰值最大回撤熔断全平", False)
@@ -574,11 +758,11 @@ def simulate_s1_portfolio(
         peak_equity = max(peak_equity, eq)
         if peak_equity > 0:
             max_drawdown_pct = max(max_drawdown_pct, (peak_equity - eq) / peak_equity * 100.0)
-        equity_curve.append({"ts": ts, "time": _fmt_ts(ts), "equity": round(eq, 4)})
+        equity_curve.append({"ts": ts, "equity": round(eq, 4)})
 
         # 4. 在当前闭合 K 线上评估新信号，排入下一根开盘执行队列
         if (
-            t_idx < len(timeline) - 1
+            (allow_last_bar_signal or t_idx < len(timeline) - 1)
             and not risk_state["system_halted"]
             and not risk_state["daily_breaker_active"]
             and len(positions) < int(eff_cfg.max_concurrent_positions)
@@ -589,12 +773,40 @@ def simulate_s1_portfolio(
                 bar_idx = ts_index_map[sym].get(ts)
                 if bar_idx is None or bar_idx < warmup_bars:
                     continue
+                ind_sym = indicators_by_sym[sym]
+                bar_c = symbol_candles[sym][bar_idx]
+                c_val = float(bar_c["close"])
+                ema_v = ind_sym["ema200"][bar_idx]
+                dc_h_v = ind_sym["dc20_high"][bar_idx]
+                dc_l_v = ind_sym["dc20_low"][bar_idx]
+                atr_v = ind_sym["atr14"][bar_idx]
+                adx_v = ind_sym["adx14"][bar_idx]
+                vol_ma_v = ind_sym["vol_ma20"][bar_idx]
+                if (
+                    ema_v is None
+                    or dc_h_v is None
+                    or dc_l_v is None
+                    or atr_v is None
+                    or adx_v is None
+                    or vol_ma_v is None
+                    or atr_v <= 0.0
+                    or c_val <= 0.0
+                ):
+                    continue
+                if params.vol_multiplier > 0.0 and float(bar_c["volume"]) <= params.vol_multiplier * vol_ma_v:
+                    continue
+                if params.adx_threshold > 0.0 and adx_v <= params.adx_threshold:
+                    continue
+                long_hit = c_val > ema_v and c_val > dc_h_v
+                short_hit = enable_short and c_val < ema_v and c_val < dc_l_v
+                if not long_hit and not short_hit:
+                    continue
                 entry_sig = evaluate_s1_entry(
                     sym,
                     symbol_candles[sym],
                     enable_short=enable_short,
                     bar_idx=bar_idx,
-                    indicators=indicators_by_sym[sym],
+                    indicators=ind_sym,
                     params=params,
                 )
                 if entry_sig.action in ("OPEN_LONG", "OPEN_SHORT"):
@@ -613,9 +825,19 @@ def simulate_s1_portfolio(
                     )
 
     # 窗口末尾按最新收盘价盯市计入期末净值，不强制伪造平仓记录灌水 closedTrades
+    if close_open_on_end and positions and timeline:
+        end_bar_ts = timeline[-1]
+        for sym in list(positions.keys()):
+            close_px = last_close_by_sym.get(sym, float(positions[sym]["entry_price"]))
+            _close_position(sym, end_bar_ts, close_px, "窗口期末平仓", False)
     final_equity = _total_equity()
+    if close_open_on_end and equity_curve:
+        peak_equity = max(peak_equity, final_equity)
+        if peak_equity > 0:
+            max_drawdown_pct = max(max_drawdown_pct, (peak_equity - final_equity) / peak_equity * 100.0)
+        equity_curve[-1]["equity"] = round(final_equity, 4)
     metrics = _compute_metrics(
-        initial_usdt=initial_usdt,
+        initial_usdt=start_equity,
         final_equity=final_equity,
         max_drawdown_pct=max_drawdown_pct,
         equity_curve=equity_curve,
@@ -624,7 +846,11 @@ def simulate_s1_portfolio(
         eval_start_ms=eval_start_ms,
         eval_end_ms=eval_end_ms,
     )
-    cost_attr, reg_attr, sym_attr = _aggregate_attributions(closed_trades)
+    cost_attr, reg_attr, sym_attr = _aggregate_attributions(
+        closed_trades,
+        open_unrealized_pnl=_open_unrealized_net(),
+        open_positions_count=len(positions),
+    )
     return {
         "metrics": metrics,
         "costBreakdown": cost_attr,
@@ -633,6 +859,7 @@ def simulate_s1_portfolio(
         "equityCurve": _downsample_curve(equity_curve),
         "rawEquityCurve": equity_curve,
         "trades": closed_trades,
+        "endState": _snapshot_end_state(),
     }
 
 
@@ -643,32 +870,36 @@ def build_wfa_folds(
     is_days: int = 90,
     oos_days: int = 30,
     step_days: int = 30,
+    embargo_days: int = 0,
     warmup_ms: int = 210 * 3_600_000,
 ) -> list[tuple[int, int, int, int]]:
-    """在 Dev 区间内构造滚动 IS/OOS 窗口；区间偏短时自动缩窗保证至少产出 3 折。"""
+    """在 Dev 区间内构造滚动 IS/OOS 窗口（支持 IS/OOS 间隔离期）；区间偏短时自动缩窗保证至少产出 3 折。"""
     usable_start = int(dev_start_ms) + int(warmup_ms)
     total_days = max(0.0, (int(dev_end_ms) - usable_start) / _DAY_MS)
     eff_is = is_days
     eff_oos = oos_days
     eff_step = step_days
+    eff_embargo = max(0, min(int(embargo_days), 14))
 
-    if total_days < eff_is + eff_oos * 3:
-        eff_oos = max(14, int(total_days * 0.16))
-        eff_is = max(30, int(total_days * 0.42))
+    if total_days < eff_is + eff_embargo + eff_oos * 3:
+        avail_days = max(0.0, total_days - eff_embargo)
+        eff_oos = max(14, int(avail_days * 0.16))
+        eff_is = max(30, int(avail_days * 0.42))
         eff_step = eff_oos
 
     folds: list[tuple[int, int, int, int]] = []
     cursor = usable_start
-    while cursor + (eff_is + eff_oos) * _DAY_MS <= int(dev_end_ms):
+    while cursor + (eff_is + eff_embargo + eff_oos) * _DAY_MS <= int(dev_end_ms):
         is_s = cursor
         is_e = cursor + eff_is * _DAY_MS
-        oos_s = is_e
+        oos_s = is_e + eff_embargo * _DAY_MS
         oos_e = oos_s + eff_oos * _DAY_MS
         folds.append((int(is_s), int(is_e), int(oos_s), int(oos_e)))
         cursor += eff_step * _DAY_MS
-    if not folds and int(dev_end_ms) > usable_start + 30 * _DAY_MS:
-        mid = usable_start + int((int(dev_end_ms) - usable_start) * 0.65)
-        folds.append((usable_start, mid, mid, int(dev_end_ms)))
+    if not folds and int(dev_end_ms) > usable_start + (30 + eff_embargo) * _DAY_MS:
+        usable_span = int(dev_end_ms) - usable_start - eff_embargo * _DAY_MS
+        mid = usable_start + int(usable_span * 0.65)
+        folds.append((usable_start, mid, mid + eff_embargo * _DAY_MS, int(dev_end_ms)))
     return folds
 
 
@@ -730,17 +961,30 @@ def run_wfa_evaluation(
     trial_id: str = "trial",
     compute_stress: bool = True,
     cancel_check: Callable[[], bool] | None = None,
+    indicator_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """执行完整 Walk-Forward 滚动验证、拼接样本外曲线与压力测试。"""
     step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
+    eff_ind_cache = (
+        indicator_cache
+        if indicator_cache is not None
+        else build_s1_indicator_cache(symbol_candles, (params.dc_entry_period,), params)
+    )
     fold_records: list[dict[str, Any]] = []
     is_metrics_list: list[dict[str, Any]] = []
     oos_metrics_list: list[dict[str, Any]] = []
     oos_trades_all: list[dict[str, Any]] = []
     stitched_oos_curve: list[dict[str, Any]] = []
     stitched_eq = float(initial_usdt)
+    oos_carry: dict[str, Any] | None = None
+    last_oos_open_unrealized = 0.0
+    last_oos_open_count = 0
+    cross_fold_details: list[dict[str, Any]] = []
 
     for f_idx, (is_s, is_e, oos_s, oos_e) in enumerate(folds):
+        has_next = f_idx + 1 < len(folds)
+        next_is_contiguous = has_next and int(folds[f_idx + 1][2]) == int(oos_e)
+        halted_before = bool(((oos_carry or {}).get("risk_state") or {}).get("system_halted"))
         is_res = simulate_s1_portfolio(
             symbol_candles=symbol_candles,
             ts_index_map=ts_index_map,
@@ -755,6 +999,7 @@ def run_wfa_evaluation(
             enable_short=enable_short,
             trade_prefix=f"{trial_id}_is_f{f_idx}",
             cancel_check=cancel_check,
+            indicator_cache=eff_ind_cache,
         )
         oos_res = simulate_s1_portfolio(
             symbol_candles=symbol_candles,
@@ -770,9 +1015,32 @@ def run_wfa_evaluation(
             enable_short=enable_short,
             trade_prefix=f"{trial_id}_oos_f{f_idx}",
             cancel_check=cancel_check,
+            carry_state=oos_carry,
+            close_open_on_end=(has_next and not next_is_contiguous),
+            allow_last_bar_signal=next_is_contiguous,
+            indicator_cache=eff_ind_cache,
         )
+        oos_carry = oos_res.get("endState") if next_is_contiguous else None
+        end_risk = (oos_res.get("endState") or {}).get("risk_state") or {}
+        halted_after = bool(end_risk.get("system_halted"))
+        triggered_halt = halted_after and not halted_before
+        oos_cost = oos_res.get("costBreakdown") or {}
+        last_oos_open_unrealized = float(oos_cost.get("openUnrealizedPnlUsdt") or 0.0)
+        last_oos_open_count = int(oos_cost.get("openPositionCount") or 0)
         is_m = is_res["metrics"]
         oos_m = oos_res["metrics"]
+        cross_fold_details.append(
+            {
+                "foldIndex": f_idx,
+                "oosReturnPct": float(oos_m["totalReturnPct"]),
+                "oosMaxDdPct": float(oos_m["maxDrawdownPct"]),
+                "oosTrades": int(oos_m["closedTrades"]),
+                "oosProfitFactor": float(oos_m["profitFactor"]),
+                "halted": halted_after,
+                "triggeredHalt": triggered_halt,
+                "haltedByPrevFold": halted_before,
+            }
+        )
         is_metrics_list.append(is_m)
         oos_metrics_list.append(oos_m)
         stitched_eq = float(oos_m["finalEquity"])
@@ -825,7 +1093,11 @@ def run_wfa_evaluation(
         oos_start,
         oos_end,
     )
-    cost_attr, reg_attr, sym_attr = _aggregate_attributions(oos_trades_all)
+    cost_attr, reg_attr, sym_attr = _aggregate_attributions(
+        oos_trades_all,
+        open_unrealized_pnl=last_oos_open_unrealized,
+        open_positions_count=last_oos_open_count,
+    )
 
     pos_folds = sum(1 for f in fold_records if float(f["oos_return_pct"]) > 0)
     pos_fold_ratio = pos_folds / max(1, len(fold_records))
@@ -850,11 +1122,14 @@ def run_wfa_evaluation(
         }
     )
 
-    if compute_stress and folds:
+    if compute_stress and folds and int(oos_summary.get("closedTrades") or 0) > 0:
         cfg_2x = RiskInvariantGuard.enforce(cfg, slippage_rate=max(0.0020, float(cfg.slippage_rate) * 2.0))
         eq_2x = float(initial_usdt)
+        carry_2x: dict[str, Any] | None = None
         trades_2x: list[dict[str, Any]] = []
         for f_idx, (_, _, oos_s, oos_e) in enumerate(folds):
+            has_next_2x = f_idx + 1 < len(folds)
+            next_is_contiguous_2x = has_next_2x and int(folds[f_idx + 1][2]) == int(oos_e)
             r2 = simulate_s1_portfolio(
                 symbol_candles=symbol_candles,
                 ts_index_map=ts_index_map,
@@ -869,7 +1144,12 @@ def run_wfa_evaluation(
                 enable_short=enable_short,
                 trade_prefix=f"{trial_id}_2x_f{f_idx}",
                 cancel_check=cancel_check,
+                carry_state=carry_2x,
+                close_open_on_end=(has_next_2x and not next_is_contiguous_2x),
+                allow_last_bar_signal=next_is_contiguous_2x,
+                indicator_cache=eff_ind_cache,
             )
+            carry_2x = r2.get("endState") if next_is_contiguous_2x else None
             eq_2x = float(r2["metrics"]["finalEquity"])
             trades_2x.extend(r2["trades"])
         ret_2x = (eq_2x - initial_usdt) / initial_usdt * 100.0 if initial_usdt > 0 else 0.0
@@ -878,6 +1158,195 @@ def run_wfa_evaluation(
         pf_2x = min(9.99, gw / gl) if gl > 0 else (9.99 if gw > 0 else 0.0)
         stress["doubleSlippageReturnPct"] = round(ret_2x, 2)
         stress["doubleSlippageProfitFactor"] = round(pf_2x, 3)
+
+    indep_trades_all: list[dict[str, Any]] = []
+    if compute_stress and folds:
+        indep_metrics_list: list[dict[str, Any]] = []
+        indep_folds_detail: list[dict[str, Any]] = []
+        indep_stitched_curve: list[dict[str, Any]] = []
+        indep_running_eq = float(initial_usdt)
+
+        for f_idx, (_, _, oos_s, oos_e) in enumerate(folds):
+            ind_res = simulate_s1_portfolio(
+                symbol_candles=symbol_candles,
+                ts_index_map=ts_index_map,
+                regime_map=regime_map,
+                funding_sorted_map=funding_sorted_map,
+                params=params,
+                cfg=cfg,
+                initial_usdt=initial_usdt,
+                eval_start_ms=oos_s,
+                eval_end_ms=oos_e,
+                timeframe=timeframe,
+                enable_short=enable_short,
+                trade_prefix=f"{trial_id}_ind_f{f_idx}",
+                cancel_check=cancel_check,
+                carry_state=None,
+                close_open_on_end=True,
+                allow_last_bar_signal=False,
+                indicator_cache=eff_ind_cache,
+            )
+            ind_m = ind_res["metrics"]
+            ind_end_risk = (ind_res.get("endState") or {}).get("risk_state") or {}
+            ind_halted = bool(ind_end_risk.get("system_halted"))
+            fold_final = float(ind_m["finalEquity"])
+            scale = (indep_running_eq / initial_usdt) if initial_usdt > 0 else 1.0
+            raw_ind_curve = ind_res.get("rawEquityCurve") or ind_res["equityCurve"]
+            for pt in raw_ind_curve:
+                indep_stitched_curve.append(
+                    {"ts": pt["ts"], "equity": round(float(pt["equity"]) * scale, 4)}
+                )
+            if initial_usdt > 0:
+                indep_running_eq *= fold_final / initial_usdt
+            indep_metrics_list.append(ind_m)
+            for tr in ind_res["trades"]:
+                tr["fold_index"] = f_idx
+                indep_trades_all.append(tr)
+            fr = fold_records[f_idx]
+            indep_folds_detail.append(
+                {
+                    "foldIndex": f_idx,
+                    "isStartMs": int(fr["is_start_ms"]),
+                    "isEndMs": int(fr["is_end_ms"]),
+                    "oosStartMs": int(fr["oos_start_ms"]),
+                    "oosEndMs": int(fr["oos_end_ms"]),
+                    "isReturnPct": float(fr["is_return_pct"]),
+                    "oosReturnPct": float(ind_m["totalReturnPct"]),
+                    "oosMaxDdPct": float(ind_m["maxDrawdownPct"]),
+                    "oosTrades": int(ind_m["closedTrades"]),
+                    "oosProfitFactor": float(ind_m["profitFactor"]),
+                    "halted": ind_halted,
+                    "triggeredHalt": ind_halted,
+                    "haltedByPrevFold": False,
+                }
+            )
+
+        indep_summary = _merge_fold_metrics(
+            indep_metrics_list,
+            initial_usdt,
+            indep_stitched_curve,
+            indep_trades_all,
+            step_ms,
+            oos_start,
+            oos_end,
+        )
+        indep_cost, indep_regime, indep_symbol = _aggregate_attributions(
+            indep_trades_all,
+            open_unrealized_pnl=0.0,
+            open_positions_count=0,
+        )
+        indep_pos_ratio = sum(1 for d in indep_folds_detail if float(d["oosReturnPct"]) > 0) / max(
+            1, len(indep_folds_detail)
+        )
+        indep_pos_syms = sum(1 for s in indep_symbol if float(s["netPnlUsdt"]) > 0)
+        indep_pos_sym_ratio = indep_pos_syms / max(1, len(indep_symbol)) if indep_symbol else 0.0
+        indep_total_sym_pos_profit = sum(
+            float(s["netPnlUsdt"]) for s in indep_symbol if float(s["netPnlUsdt"]) > 0
+        )
+        indep_max_sym_share = (
+            max((float(s["netPnlUsdt"]) for s in indep_symbol if float(s["netPnlUsdt"]) > 0), default=0.0)
+            / indep_total_sym_pos_profit
+            if indep_total_sym_pos_profit > 0
+            else 1.0
+        )
+        indep_stress = compute_ex_top5_stress(indep_trades_all, initial_usdt)
+        indep_stress.update(
+            {
+                "positiveFoldRatio": round(indep_pos_ratio, 4),
+                "positiveSymbolRatio": round(indep_pos_sym_ratio, 4),
+                "maxSymbolProfitShare": round(indep_max_sym_share, 4),
+                "doubleSlippageReturnPct": float(indep_summary["totalReturnPct"]),
+                "doubleSlippageProfitFactor": float(indep_summary["profitFactor"]),
+            }
+        )
+        if indep_trades_all:
+            cfg_2x_ind = RiskInvariantGuard.enforce(
+                cfg, slippage_rate=max(0.0020, float(cfg.slippage_rate) * 2.0)
+            )
+            indep_eq_2x = float(initial_usdt)
+            indep_trades_2x: list[dict[str, Any]] = []
+            for f_idx, (_, _, oos_s, oos_e) in enumerate(folds):
+                ir2 = simulate_s1_portfolio(
+                    symbol_candles=symbol_candles,
+                    ts_index_map=ts_index_map,
+                    regime_map=regime_map,
+                    funding_sorted_map=funding_sorted_map,
+                    params=params,
+                    cfg=cfg_2x_ind,
+                    initial_usdt=initial_usdt,
+                    eval_start_ms=oos_s,
+                    eval_end_ms=oos_e,
+                    timeframe=timeframe,
+                    enable_short=enable_short,
+                    trade_prefix=f"{trial_id}_ind2x_f{f_idx}",
+                    cancel_check=cancel_check,
+                    carry_state=None,
+                    close_open_on_end=True,
+                    allow_last_bar_signal=False,
+                    indicator_cache=eff_ind_cache,
+                )
+                if initial_usdt > 0:
+                    indep_eq_2x *= float(ir2["metrics"]["finalEquity"]) / initial_usdt
+                indep_trades_2x.extend(ir2["trades"])
+            indep_ret_2x = (
+                (indep_eq_2x - initial_usdt) / initial_usdt * 100.0 if initial_usdt > 0 else 0.0
+            )
+            igw = sum(float(t["net_pnl"]) for t in indep_trades_2x if float(t["net_pnl"]) > 0)
+            igl = abs(sum(float(t["net_pnl"]) for t in indep_trades_2x if float(t["net_pnl"]) < 0))
+            indep_pf_2x = min(9.99, igw / igl) if igl > 0 else (9.99 if igw > 0 else 0.0)
+            indep_stress["doubleSlippageReturnPct"] = round(indep_ret_2x, 2)
+            indep_stress["doubleSlippageProfitFactor"] = round(indep_pf_2x, 3)
+
+        indep_equity_curve = _downsample_curve(indep_stitched_curve)
+        cross_halted_indices = [d["foldIndex"] for d in cross_fold_details if d["halted"]]
+        first_halted_idx = next(
+            (d["foldIndex"] for d in cross_fold_details if d["triggeredHalt"]),
+            None,
+        )
+        indep_halted_indices = [d["foldIndex"] for d in indep_folds_detail if d["halted"]]
+        indep_max_single_dd = max(
+            (float(d["oosMaxDdPct"]) for d in indep_folds_detail),
+            default=0.0,
+        )
+
+        stress["haltModeComparison"] = {
+            "crossFoldHalt": {
+                "label": "跨Fold熔断（模拟实盘）",
+                "totalReturnPct": float(oos_summary["totalReturnPct"]),
+                "annualizedReturnPct": float(oos_summary["annualizedReturnPct"]),
+                "maxDrawdownPct": float(oos_summary["maxDrawdownPct"]),
+                "profitFactor": float(oos_summary["profitFactor"]),
+                "winRatePct": float(oos_summary["winRatePct"]),
+                "expectancyR": float(oos_summary["expectancyR"]),
+                "tStat": float(oos_summary["tStat"]),
+                "closedTrades": int(oos_summary["closedTrades"]),
+                "positiveFoldRatio": round(pos_fold_ratio, 4),
+                "haltedFoldIndices": cross_halted_indices,
+                "firstHaltedFoldIndex": first_halted_idx,
+                "folds": cross_fold_details,
+            },
+            "perFoldIndependent": {
+                "label": "分Fold独立评估（不跨折熔断）",
+                "totalReturnPct": float(indep_summary["totalReturnPct"]),
+                "annualizedReturnPct": float(indep_summary["annualizedReturnPct"]),
+                "maxDrawdownPct": float(indep_summary["maxDrawdownPct"]),
+                "maxSingleFoldDdPct": round(indep_max_single_dd, 2),
+                "profitFactor": float(indep_summary["profitFactor"]),
+                "winRatePct": float(indep_summary["winRatePct"]),
+                "expectancyR": float(indep_summary["expectancyR"]),
+                "tStat": float(indep_summary["tStat"]),
+                "closedTrades": int(indep_summary["closedTrades"]),
+                "positiveFoldRatio": round(indep_pos_ratio, 4),
+                "haltedFoldIndices": indep_halted_indices,
+                "folds": indep_folds_detail,
+                "oosMetrics": indep_summary,
+                "costBreakdown": indep_cost,
+                "stress": indep_stress,
+                "regimeAttribution": indep_regime,
+                "symbolBreakdown": indep_symbol,
+                "equityCurve": indep_equity_curve,
+            },
+        }
 
     return {
         "isMetrics": is_summary,
@@ -889,6 +1358,7 @@ def run_wfa_evaluation(
         "folds": fold_records,
         "equityCurve": _downsample_curve(stitched_oos_curve),
         "oosTrades": oos_trades_all,
+        "independentOosTrades": indep_trades_all,
     }
 
 

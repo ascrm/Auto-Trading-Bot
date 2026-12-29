@@ -6,6 +6,7 @@ import {
   getBacktestStrategyName,
   normalizeBacktestStrategyId,
 } from "@/components/backtest/strategyMeta";
+import { StrategyId, StrategyName } from "@/constants/strategies";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/segmented-control";
@@ -151,8 +152,8 @@ function HistoryDrawerContent({
             onValueChange={setStrategyFilter}
             options={[
               { value: "ALL", label: "全部" },
-              { value: "s1_donchian", label: "顺势突破" },
-              { value: "s2_oi_funding", label: "资金异动" },
+              { value: StrategyId.S1_TREND_BREAKOUT, label: StrategyName.S1_TREND_BREAKOUT },
+              { value: StrategyId.S2_CAPITAL_FLOW, label: StrategyName.S2_CAPITAL_FLOW },
             ]}
           />
         </div>

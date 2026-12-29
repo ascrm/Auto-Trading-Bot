@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -29,7 +30,8 @@ _SYSTEM_PROMPT = """你是一名极度谨慎、反对过拟合的币安 U 本位
    - ref_type="NEIGHBORHOOD"：metric_or_field 使用 neighborPositiveRatio / neighborMeanScore / spikePenalty / paramSensitivity.<param>.minus15Pct
    - ref_type="STRESS_TEST"：metric_or_field 使用 doubleSlippageReturnPct / withoutTop5PctTradesReturnPct / feeShareOfGrossPct
 3. 禁止输出单点参数（必须保证 new_max - new_min >= 2*step，且对齐步长、落在 [hardMin, hardMax] 内，每侧边界变化不超过原区间宽度 60%）。
-4. 最终回复必须且只能是一个严格符合要求的 JSON 对象（不要用 markdown 或额外解释文字包裹，禁止输出以下清单之外的多余字段）：
+4. 结合上下文中的 `strategySpec`（真实策略规则与锁死参数耦合盲区）提出假设：重点排查 `init_sl_atr_mult` 是否撞上 `min_sl_pct` 钳位或 `max_sl_pct` 弃单线、`trailing_atr_mult` 是否落入锁死 `dc_exit_period` 竞争死区、`breakeven_r` 保本微亏等结构机理；**若瓶颈来自锁死结构规则而非 4 个可调参数，应果断返回 `STOP_NO_EDGE`**，严禁脱离真实 SQLite `evidence_refs` 空谈理论。
+5. 最终回复必须且只能是一个严格符合要求的 JSON 对象（不要用 markdown 或额外解释文字包裹，禁止输出以下清单之外的多余字段）：
    - `round_id`: 整数轮次索引（当前轮次 `roundIndex`，例如 `0`、`1`、`2`），严禁填 `session_id` 或 `trial_id` 字符串。
    - `action`: `"REFINE_SEARCH_SPACE"` | `"STOP_AND_PROMOTE"` | `"STOP_NO_EDGE"`。
    - `diagnosis_summary`: 精炼中文诊断摘要（20~1500 字符）。
@@ -94,11 +96,43 @@ class AIOptimizerAdvisor:
         else:
             payload["response_format"] = {"type": "json_object"}
 
-        async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as resp:
-            body_text = await resp.text()
-            if resp.status >= 400:
-                raise RuntimeError(f"AI 接口 HTTP {resp.status}: {body_text[:280]}")
-            return json.loads(body_text)
+        retry_delays = (1.5, 3.0)
+        last_exc: Exception | None = None
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                async with session.post(url, headers=headers, json=payload, proxy=self.proxy) as resp:
+                    body_text = await resp.text()
+                    if resp.status in (429, 500, 502, 503, 504):
+                        err = RuntimeError(f"AI 接口 HTTP {resp.status}: {body_text[:280]}")
+                        if attempt < len(retry_delays):
+                            last_exc = err
+                            self._logger.warning(
+                                "ai_advisor_http_retry",
+                                status=resp.status,
+                                attempt=attempt + 1,
+                                delay_sec=retry_delays[attempt],
+                            )
+                            await asyncio.sleep(retry_delays[attempt])
+                            continue
+                        raise err
+                    if resp.status >= 400:
+                        raise RuntimeError(f"AI 接口 HTTP {resp.status}: {body_text[:280]}")
+                    return json.loads(body_text)
+            except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt < len(retry_delays):
+                    self._logger.warning(
+                        "ai_advisor_network_retry",
+                        attempt=attempt + 1,
+                        delay_sec=retry_delays[attempt],
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(retry_delays[attempt])
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("AI 接口请求失败")
 
     async def advise_next_round(
         self,

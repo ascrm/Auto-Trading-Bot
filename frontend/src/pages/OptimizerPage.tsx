@@ -20,6 +20,7 @@ import {
   activateStrategyProfile,
   cancelOptimizerSession,
   deleteAgentThread,
+  deleteOptimizerSession,
   fetchAgentThreads,
   fetchDriftStatus,
   fetchOptimizerMeta,
@@ -50,6 +51,7 @@ import { useOptimizerStore } from "@/stores/useOptimizerStore";
 import type { AgentChatThread } from "@/types/agent";
 import type { OptimizerSessionSummary, SearchSpaceOverride } from "@/types/optimizer";
 import { cn } from "@/utils/cn";
+import { formatStrategyName } from "@/utils/format";
 import { formatTime } from "@/utils/format";
 import { isImeComposing } from "@/utils/keyboard";
 
@@ -166,9 +168,12 @@ export function OptimizerPage() {
   const queryClient = useQueryClient();
 
   const activeSessionId = useOptimizerStore((s) => s.activeSessionId);
+  const reportSessionId = useOptimizerStore((s) => s.reportSessionId);
   const liveProgressBySession = useOptimizerStore((s) => s.liveProgressBySession);
   const rightPanelOpen = useOptimizerStore((s) => s.rightPanelOpen);
   const setActiveSessionId = useOptimizerStore((s) => s.setActiveSessionId);
+  const setReportSessionId = useOptimizerStore((s) => s.setReportSessionId);
+  const viewedSessionId = reportSessionId ?? activeSessionId;
   const clearLiveProgress = useOptimizerStore((s) => s.clearLiveProgress);
   const toggleRightPanel = useOptimizerStore((s) => s.toggleRightPanel);
   const openDriftModal = useOptimizerStore((s) => s.openDriftModal);
@@ -199,12 +204,16 @@ export function OptimizerPage() {
     readStoredThreadId()
   );
   const threadRestoreHandledRef = useRef(false);
+  const sessionInitRef = useRef(false);
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
 
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [canceling, setCanceling] = useState(false);
+  const [pendingDeleteSession, setPendingDeleteSession] =
+    useState<OptimizerSessionSummary | null>(null);
+  const [deletingSession, setDeletingSession] = useState(false);
   const [pendingDeleteThread, setPendingDeleteThread] =
     useState<AgentChatThread | null>(null);
   const [deletingThread, setDeletingThread] = useState(false);
@@ -392,9 +401,9 @@ export function OptimizerPage() {
   });
 
   const detailQuery = useQuery({
-    queryKey: ["optimizer-detail", activeSessionId],
-    queryFn: () => fetchOptimizerSessionDetail(activeSessionId as string),
-    enabled: Boolean(activeSessionId) && rightPanelOpen,
+    queryKey: ["optimizer-detail", viewedSessionId],
+    queryFn: () => fetchOptimizerSessionDetail(viewedSessionId as string),
+    enabled: Boolean(viewedSessionId) && rightPanelOpen,
     refetchInterval: (q) =>
       rightPanelOpen && q.state.data?.status === "RUNNING" ? 4000 : false,
   });
@@ -449,7 +458,13 @@ export function OptimizerPage() {
   ]);
 
   useEffect(() => {
-    if (!activeSessionId && sessions.length > 0) {
+    if (sessionInitRef.current) return;
+    if (activeSessionId) {
+      sessionInitRef.current = true;
+      return;
+    }
+    if (sessions.length > 0) {
+      sessionInitRef.current = true;
       const running = sessions.find((s) => s.status === "RUNNING");
       setActiveSessionId((running ?? sessions[0]).sessionId);
     }
@@ -574,9 +589,12 @@ export function OptimizerPage() {
     }
   };
 
-  const handleSwitchLinkedSession = async (sessionId: string) => {
+  const handleSwitchLinkedSession = async (sessionId: string, syncReport = true) => {
     const nextId = sessionId === "__none__" ? null : sessionId;
     setActiveSessionId(nextId);
+    if (syncReport) {
+      setReportSessionId(nextId);
+    }
     if (activeThreadId) {
       try {
         await updateAgentThread(activeThreadId, {
@@ -618,12 +636,14 @@ export function OptimizerPage() {
       const cfg = detail.config ?? {};
       openCreateModal({
         title: `复用配置 (${sessionId.slice(-6)})`,
+        timeframe: detail.timeframe || "1h",
         symbols: detail.symbols,
         lookbackMonths: Number(cfg.lookbackMonths ?? 12),
         maxRounds: Number(cfg.maxRounds ?? 3),
         trialsPerRound: Number(cfg.trialsPerRound ?? 20),
         isDays: Number(cfg.isDays ?? 90),
         oosDays: Number(cfg.oosDays ?? 30),
+        embargoDays: Number(cfg.embargoDays ?? 0),
         minOosTrades: Number(cfg.minOosTrades ?? 80),
         useAi: cfg.useAi !== false,
         enableShort: cfg.enableShort !== false,
@@ -656,11 +676,35 @@ export function OptimizerPage() {
     }
   };
 
+  const handleConfirmDeleteSession = async () => {
+    if (!pendingDeleteSession) return;
+    const sid = pendingDeleteSession.sessionId;
+    setDeletingSession(true);
+    try {
+      await deleteOptimizerSession(sid);
+      clearLiveProgress(sid);
+      if (reportSessionId === sid) {
+        setReportSessionId(null);
+      }
+      if (activeSessionId === sid) {
+        await handleSwitchLinkedSession("__none__", false);
+      }
+      setPendingDeleteSession(null);
+      queryClient.removeQueries({ queryKey: ["optimizer-detail", sid] });
+      void queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
+      toast.info(`已删除优化实验 ${sid}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除优化实验失败");
+    } finally {
+      setDeletingSession(false);
+    }
+  };
+
   const handleUnsealHoldout = async (): Promise<boolean> => {
-    if (!activeSessionId) return false;
+    if (!viewedSessionId) return false;
     setUnsealing(true);
     try {
-      const res = await unsealOptimizerHoldout(activeSessionId);
+      const res = await unsealOptimizerHoldout(viewedSessionId);
       toast[res.passed ? "success" : "warning"](
         res.passed
           ? "盲测通过，已签发候选策略参数包"
@@ -668,7 +712,7 @@ export function OptimizerPage() {
       );
       void queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
       void queryClient.invalidateQueries({
-        queryKey: ["optimizer-detail", activeSessionId],
+        queryKey: ["optimizer-detail", viewedSessionId],
       });
       void queryClient.invalidateQueries({ queryKey: ["optimizer-profiles"] });
       return true;
@@ -690,7 +734,7 @@ export function OptimizerPage() {
       void queryClient.invalidateQueries({ queryKey: ["optimizer-meta"] });
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
       void queryClient.invalidateQueries({
-        queryKey: ["optimizer-detail", activeSessionId],
+        queryKey: ["optimizer-detail", viewedSessionId],
       });
       return true;
     } catch (err) {
@@ -718,6 +762,7 @@ export function OptimizerPage() {
 
   const handleAskAudit = (sessionId: string) => {
     setActiveSessionId(sessionId);
+    setReportSessionId(sessionId);
     setPendingPrompt(
       `请对优化会话 ${sessionId} 做一次完整的反过拟合深度审计（检查 IS/OOS 衰减、高原正期望率、2x 滑点压测、最差亏损单及盲测状态）。`
     );
@@ -1057,7 +1102,7 @@ export function OptimizerPage() {
                     ? "border-warn/50 bg-warn/15 text-warn hover:bg-warn/20"
                     : "border-line bg-elevated/60 text-ink hover:border-line-strong"
               )}
-              title="查看实盘退化监控、参数包与硬风控红线"
+              title="查看实盘退化监控、参数包、S1 全量参数与硬风控红线"
             >
               {driftAbnormal ? (
                 <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
@@ -1197,16 +1242,17 @@ export function OptimizerPage() {
         <div style={{ width: effectiveRightWidth }} className="h-full shrink-0">
           <AntiOverfitReportDrawer
             detail={detailQuery.data ?? null}
-            isLoading={Boolean(activeSessionId && detailQuery.isLoading)}
+            isLoading={Boolean(viewedSessionId && detailQuery.isLoading)}
             sessions={sessions}
             activeSessionId={activeSessionId}
             hasActiveThread={Boolean(activeThreadId)}
             profiles={profilesQuery.data ?? []}
             unsealing={unsealing}
             activatingId={activatingId}
-            onSelectSession={(sid) => setActiveSessionId(sid)}
+            onSelectSession={(sid) => setReportSessionId(sid)}
             onLinkToThread={(sid) => void handleLinkSessionWithCard(sid)}
             onReuseConfig={(sid) => void handleReuseConfig(sid)}
+            onDeleteSession={(s) => setPendingDeleteSession(s)}
             onOpenCreateModal={() => openCreateModal(null)}
             onUnseal={handleUnsealHoldout}
             onActivateProfile={handleActivateProfile}
@@ -1215,10 +1261,11 @@ export function OptimizerPage() {
         </div>
       </div>
 
-      {/* 系统状态与风控中心弹窗（三 Tab：退化监控 / 参数包 / 硬风控红线） */}
+      {/* 系统状态与风控中心弹窗（四 Tab：退化监控 / 参数包 / S1 参数与引擎规格 / 硬风控红线） */}
       <DriftAndProfilesModal
         drift={driftQuery.data}
         profiles={profilesQuery.data ?? []}
+        meta={metaQuery.data}
         lockedRiskInvariants={metaQuery.data?.lockedRiskInvariants ?? {}}
         resettingDrift={resettingDrift}
         activatingId={activatingId}
@@ -1230,7 +1277,36 @@ export function OptimizerPage() {
       <CreateOptimizerModal
         meta={metaQuery.data}
         threadId={activeThreadId}
-        onLaunched={(sid) => setActiveSessionId(sid)}
+        onLaunched={(sid) => {
+          setActiveSessionId(sid);
+          setReportSessionId(sid);
+        }}
+      />
+
+      {/* 删除优化实验记录二次确认弹窗 */}
+      <ConfirmActionDialog
+        open={pendingDeleteSession !== null}
+        onOpenChange={(o) => !o && setPendingDeleteSession(null)}
+        tone="danger"
+        title="确认删除优化实验记录？"
+        description="删除后该实验的轮次、候选试验、WFA 折与 OOS 交易明细将被永久清除且不可恢复。已签发的策略参数包及已消费的盲测防重叠审计记录会继续保留。"
+        summary={
+          pendingDeleteSession ? (
+            <div className="space-y-1 text-xs">
+              <div className="font-mono font-medium text-ink">
+                {pendingDeleteSession.sessionId}
+              </div>
+              <div className="num text-[11px] text-muted">
+                {formatStrategyName(pendingDeleteSession.strategy)} ·{" "}
+                {pendingDeleteSession.symbols.length} 币种 ·{" "}
+                {pendingDeleteSession.timeframe} · {pendingDeleteSession.status}
+              </div>
+            </div>
+          ) : undefined
+        }
+        confirmText="确认删除"
+        loading={deletingSession}
+        onConfirm={() => void handleConfirmDeleteSession()}
       />
 
       {/* 取消运行中任务确认弹窗 */}

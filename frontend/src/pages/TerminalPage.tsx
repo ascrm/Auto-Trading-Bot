@@ -115,7 +115,7 @@ const INDICATOR_GROUPS: Array<{
     title: "主图叠加",
     items: [
       { key: "ema200", label: "EMA200" },
-      { key: "dc20", label: "DC20 (唐奇安通道)" },
+      { key: "dc20", label: "DC20 (价格突破通道)" },
       { key: "ma", label: "MA (7/25/99)" },
       { key: "boll", label: "BOLL" },
     ],

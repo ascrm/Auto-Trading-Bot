@@ -189,7 +189,7 @@ def simulate_s1_backtest(
     regime_labels: list[str] | None = None,
     symbol_rules: Any | None = None,
 ) -> dict:
-    """策略一历史回测：与实盘共用唐奇安指标、以损定仓、滑点手续费、资金费率与两级回撤风控。"""
+    """策略一历史回测：与实盘共用通道突破指标、以损定仓、滑点手续费、资金费率与两级回撤风控。"""
     if initial_usdt < 10.0:
         raise ValueError("初始资金不能低于 10 USDT")
     exec_mode = str(execution_model or "close").lower()
@@ -612,7 +612,7 @@ def simulate_s1_backtest(
     if trades:
         note = f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 {timeframe} K线 · 触发 {len(trades)} 笔成交"
     else:
-        note = f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 {timeframe} K线 · 未触发唐奇安突破信号"
+        note = f"区间 {start_t} ~ {end_t} · 评估 {bars} 根 {timeframe} K线 · 未触发顺势突破信号"
     return _finalize_summary(
         symbol=symbol,
         strategy="s1_donchian",

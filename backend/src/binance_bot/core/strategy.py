@@ -1,9 +1,26 @@
+from collections import deque
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 S1_COOLDOWN_MS = 4 * 3600 * 1000
 S2B_COOLDOWN_MS = 12 * 3600 * 1000
 S2A_MAX_HOLD_MS = 4 * 3600 * 1000
 S2B_MAX_HOLD_MS = 12 * 3600 * 1000
+
+
+class StrategyId(StrEnum):
+    S1_TREND_BREAKOUT = "s1_donchian"
+    S2_CAPITAL_FLOW = "s2_oi_funding"
+    S2_BOTH = "s2_both"
+    S2A_SQUEEZE_LONG = "s2a_squeeze_long"
+    S2B_EXHAUSTION_SHORT = "s2b_exhaustion_short"
+
+
+class StrategyName(StrEnum):
+    S1_TREND_BREAKOUT = "顺势突破追踪"
+    S2_CAPITAL_FLOW = "主力资金异动"
+    S2A_SQUEEZE_LONG = "主力资金异动 · 轧空做多"
+    S2B_EXHAUSTION_SHORT = "主力资金异动 · 撤退做空"
 
 
 @dataclass
@@ -206,17 +223,34 @@ def calc_adx(candles: list[dict], period: int = 14) -> list[float | None]:
 
 
 def calc_donchian(candles: list[dict], period: int) -> tuple[list[float | None], list[float | None]]:
-    """计算不包含当前 K 线的前 N 根唐奇安通道上下轨。"""
+    """计算不包含当前 K 线的前 N 根价格突破通道上下轨（O(N) 单调队列）。"""
     n = len(candles)
     highs: list[float | None] = [None] * n
     lows: list[float | None] = [None] * n
     if period < 1 or n <= period:
         return highs, lows
 
-    for i in range(period, n):
-        window = candles[i - period : i]
-        highs[i] = max(float(c["high"]) for c in window)
-        lows[i] = min(float(c["low"]) for c in window)
+    raw_highs = [float(c["high"]) for c in candles]
+    raw_lows = [float(c["low"]) for c in candles]
+    dq_max: deque[int] = deque()
+    dq_min: deque[int] = deque()
+    for j in range(n):
+        if j >= period:
+            cutoff = j - period
+            if dq_max[0] < cutoff:
+                dq_max.popleft()
+            if dq_min[0] < cutoff:
+                dq_min.popleft()
+            highs[j] = raw_highs[dq_max[0]]
+            lows[j] = raw_lows[dq_min[0]]
+        h = raw_highs[j]
+        while dq_max and raw_highs[dq_max[-1]] <= h:
+            dq_max.pop()
+        dq_max.append(j)
+        lo = raw_lows[j]
+        while dq_min and raw_lows[dq_min[-1]] >= lo:
+            dq_min.pop()
+        dq_min.append(j)
     return highs, lows
 
 
@@ -286,7 +320,7 @@ def evaluate_s1_entry(
     indicators: dict[str, list[float | None]] | None = None,
     params: S1Params | None = None,
 ) -> TradeSignal:
-    """策略一：多币种唐奇安趋势突破入场评估（基于已闭合 K 线）。"""
+    """策略一（顺势突破追踪）：多币种通道突破入场评估（基于已闭合 K 线）。"""
     p = params or S1Params()
     warmup = p.warmup_bars
     n = len(candles)
@@ -330,7 +364,7 @@ def evaluate_s1_entry(
         or atr14 <= 0
         or close <= 0
     ):
-        return _hold_signal("s1_donchian", symbol, candle_ts, "唐奇安指标初始化中")
+        return _hold_signal("s1_donchian", symbol, candle_ts, "突破通道指标初始化中")
 
     if p.vol_multiplier > 0 and volume <= p.vol_multiplier * vol_ma20:
         return _hold_signal("s1_donchian", symbol, candle_ts, "未放量，继续观望", atr14)
@@ -412,7 +446,7 @@ def evaluate_s1_entry(
             meta={"ema200": ema200, "adx14": adx14, "stretch_atr": stretch},
         )
 
-    return _hold_signal("s1_donchian", symbol, candle_ts, "未触发唐奇安突破", atr14)
+    return _hold_signal("s1_donchian", symbol, candle_ts, "未触发顺势突破", atr14)
 
 
 def evaluate_s1_trailing_sl(

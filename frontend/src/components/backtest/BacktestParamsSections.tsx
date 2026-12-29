@@ -7,6 +7,7 @@ import {
   mergeS1Params,
   mergeS2Params,
 } from "@/components/backtest/strategyMeta";
+import { StrategyName } from "@/constants/strategies";
 import { NumberInput } from "@/components/ui/number-input";
 import { Switch } from "@/components/ui/switch";
 import { useWatchlistStore } from "@/stores/useWatchlistStore";
@@ -644,7 +645,7 @@ export function BacktestParamsSections({
             {isS2 ? (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-ink">主力轧空（2A 做多）</span>
+                  <span className="text-xs text-ink">{StrategyName.S2A_SQUEEZE_LONG}</span>
                   <Controller
                     control={control}
                     name="enable2a"
@@ -658,7 +659,7 @@ export function BacktestParamsSections({
                   />
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-ink">高位撤退（2B 做空）</span>
+                  <span className="text-xs text-ink">{StrategyName.S2B_EXHAUSTION_SHORT}</span>
                   <Controller
                     control={control}
                     name="enable2b"
@@ -914,7 +915,7 @@ export function BacktestParamsSections({
               )}
             >
               <div className="flex items-center justify-between text-[10px] font-medium tracking-wide text-muted">
-                <span>2A 主力轧空（做多）</span>
+                <span>{StrategyName.S2A_SQUEEZE_LONG}</span>
                 {!values.enable2a ? <span>未开启</span> : null}
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -944,7 +945,7 @@ export function BacktestParamsSections({
               )}
             >
               <div className="flex items-center justify-between text-[10px] font-medium tracking-wide text-muted">
-                <span>2B 高位撤退（做空）</span>
+                <span>{StrategyName.S2B_EXHAUSTION_SHORT}</span>
                 {!values.enable2b ? <span>未开启</span> : null}
               </div>
               <div className="grid grid-cols-2 gap-2">

@@ -545,6 +545,7 @@ class CreateOptimizerSessionRequest(CamelModel):
     trialsPerRound: int = Field(default=24, ge=8, le=60)
     isDays: int = Field(default=90, ge=30, le=180)
     oosDays: int = Field(default=30, ge=14, le=60)
+    embargoDays: int = Field(default=0, ge=0, le=14)
     minOosTrades: int = Field(default=80, ge=20, le=200)
     useAi: bool = True
     enableShort: bool = True
@@ -563,9 +564,14 @@ class CreateOptimizerSessionResponse(CamelModel):
 
 
 class OptimizerMetaResponseDTO(CamelModel):
+    mode: str = "PAPER"
     strategy: str
+    supportedTimeframes: list[str] = Field(default_factory=lambda: ["1h", "4h"])
     tunableParamSpecs: dict[str, Any] = Field(default_factory=dict)
     lockedRiskInvariants: dict[str, Any] = Field(default_factory=dict)
+    optimizerCapabilities: dict[str, Any] = Field(default_factory=dict)
+    strategiesEnabled: dict[str, bool] = Field(default_factory=dict)
+    runtimeRiskConfig: dict[str, Any] = Field(default_factory=dict)
     activeS1ProfileId: str = ""
     activeS1ProfileStatus: str = "DEFAULT"
     activeS1Params: dict[str, Any] = Field(default_factory=dict)
@@ -610,6 +616,11 @@ class OptimizerSessionDetailDTO(OptimizerSessionSummaryDTO):
 
 class CancelOptimizerSessionResponse(CamelModel):
     canceled: bool
+    sessionId: str
+
+
+class DeleteOptimizerSessionResponse(CamelModel):
+    deleted: bool
     sessionId: str
 
 

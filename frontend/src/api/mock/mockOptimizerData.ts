@@ -35,6 +35,7 @@ const MOCK_TRIAL_BASE = {
     profitFactor: 1.41,
     expectancyR: 0.24,
     stdR: 1.15,
+    tStat: 3.72,
     closedTrades: 318,
     maxConsecutiveLosses: 7,
   },
@@ -50,6 +51,7 @@ const MOCK_TRIAL_BASE = {
     profitFactor: 1.25,
     expectancyR: 0.17,
     stdR: 1.18,
+    tStat: 1.75,
     closedTrades: 148,
     maxConsecutiveLosses: 8,
     initialUsdt: 500,
@@ -166,6 +168,7 @@ let mockDetail: OptimizerSessionDetail = {
     rejectReasons: [],
     checks: [
       { name: "OOS 最小成交笔数", passed: true, actual: 148, threshold: ">= 80" },
+      { name: "OOS 期望 t 检验", passed: true, actual: "t=1.75", threshold: ">= 1.50" },
       { name: "OOS 最大回撤红线", passed: true, actual: "13.80%", threshold: "<= 18.0%" },
       { name: "盈利 Fold 占比", passed: true, actual: "75.0%", threshold: ">= 60%" },
       { name: "正收益币种占比", passed: true, actual: "70.0%", threshold: ">= 60%" },
@@ -186,7 +189,7 @@ let mockDetail: OptimizerSessionDetail = {
     {
       roundIndex: 0,
       searchSpace: {
-        dc_entry_period: { label: "唐奇安入场周期", min: 12, max: 48, step: 2, hardMin: 12, hardMax: 48 },
+        dc_entry_period: { label: "突破入场周期", min: 12, max: 48, step: 2, hardMin: 12, hardMax: 48 },
         adx_threshold: { label: "ADX 过滤阈值", min: 14, max: 32, step: 2, hardMin: 14, hardMax: 32 },
         init_sl_atr_mult: { label: "初始止损 ATR 倍数", min: 1.5, max: 3.5, step: 0.25, hardMin: 1.5, hardMax: 3.5 },
         trailing_atr_mult: { label: "追踪止盈 ATR 倍数", min: 1.8, max: 4.5, step: 0.25, hardMin: 1.8, hardMax: 4.5 },
@@ -202,7 +205,7 @@ let mockDetail: OptimizerSessionDetail = {
     {
       roundIndex: 1,
       searchSpace: {
-        dc_entry_period: { label: "唐奇安入场周期", min: 16, max: 36, step: 2, hardMin: 12, hardMax: 48 },
+        dc_entry_period: { label: "突破入场周期", min: 16, max: 36, step: 2, hardMin: 12, hardMax: 48 },
         adx_threshold: { label: "ADX 过滤阈值", min: 18, max: 30, step: 2, hardMin: 14, hardMax: 32 },
         init_sl_atr_mult: { label: "初始止损 ATR 倍数", min: 1.75, max: 3.0, step: 0.25, hardMin: 1.5, hardMax: 3.5 },
         trailing_atr_mult: { label: "追踪止盈 ATR 倍数", min: 2.0, max: 4.0, step: 0.25, hardMin: 1.8, hardMax: 4.5 },
@@ -218,7 +221,7 @@ let mockDetail: OptimizerSessionDetail = {
     {
       roundIndex: 2,
       searchSpace: {
-        dc_entry_period: { label: "唐奇安入场周期", min: 20, max: 30, step: 2, hardMin: 12, hardMax: 48 },
+        dc_entry_period: { label: "突破入场周期", min: 20, max: 30, step: 2, hardMin: 12, hardMax: 48 },
         adx_threshold: { label: "ADX 过滤阈值", min: 20, max: 28, step: 2, hardMin: 14, hardMax: 32 },
         init_sl_atr_mult: { label: "初始止损 ATR 倍数", min: 2.0, max: 2.75, step: 0.25, hardMin: 1.5, hardMax: 3.5 },
         trailing_atr_mult: { label: "追踪止盈 ATR 倍数", min: 2.5, max: 3.5, step: 0.25, hardMin: 1.8, hardMax: 4.5 },
@@ -378,7 +381,12 @@ const MOCK_ACTIVE_S1_PARAMS: Record<string, number> = {
   adx_period: 14,
   adx_threshold: 20,
   vol_ma_period: 20,
+  vol_multiplier: 1.2,
+  max_stretch_atr: 8.0,
   init_sl_atr_mult: 2.0,
+  min_sl_pct: 1.5,
+  max_sl_pct: 5.0,
+  breakeven_r: 1.5,
   trailing_atr_mult: 2.5,
   cooldown_hours: 4,
 };
@@ -392,14 +400,16 @@ const MOCK_LOCKED_RISK: Record<string, string | number> = {
   dailyMaxLossPct: 6.0,
   maxDrawdownPct: 20.0,
   feeRate: 0.0005,
+  minFeeRate: 0.0005,
   slippageRate: 0.001,
+  minSlippageRate: 0.001,
   shortFundingBlockRate: -0.002,
   executionModel: "NEXT_BAR_OPEN",
 };
 
 const MOCK_TUNABLE_SPECS: OptimizerMetaResponse["tunableParamSpecs"] = {
   dc_entry_period: {
-    label: "唐奇安入场周期",
+    label: "突破入场周期",
     isInt: true,
     min: 12,
     max: 48,
@@ -480,9 +490,43 @@ let mockDriftState: DriftStatus = {
 
 export function getMockOptimizerMeta(): OptimizerMetaResponse {
   return {
+    mode: "PAPER",
     strategy: "s1_donchian",
+    supportedTimeframes: ["1h", "4h"],
     tunableParamSpecs: { ...MOCK_TUNABLE_SPECS },
     lockedRiskInvariants: { ...MOCK_LOCKED_RISK },
+    optimizerCapabilities: {
+      supportedStrategies: ["s1_donchian"],
+      supportedTimeframes: ["1h", "4h"],
+      s2SwitchesAffectOptimizer: false,
+      enableShortFalseMeansLongOnly: true,
+      defaultEmbargoDays: 0,
+      embargoDaysRange: [0, 14],
+      minOosTStat: 1.5,
+      warmupBars: 210,
+      capitalAllocationModel:
+        "多币种共享保证金池 + 以损定仓(2%风险/笔, 上限80%净值名义, 最多3并发仓, 同K线按ADX14降序排队)",
+      samplingDeterminism: "优先 Optuna TPE，无则确定性网格/LHS；每轮与邻域种子固定可复现",
+      plateauFormula:
+        "J = 0.30*center + 0.45*neighborMean + 0.25*neighborQ20 - 0.50*max(0, center - neighborMean)",
+    },
+    strategiesEnabled: {
+      s1_donchian: true,
+      s1_enable_short: true,
+      s2a_squeeze_long: false,
+      s2b_exhaustion_short: false,
+    },
+    runtimeRiskConfig: {
+      paper_initial_usdt: 500,
+      leverage: 3,
+      risk_per_trade_pct: 2.0,
+      max_notional_equity_ratio: 0.8,
+      max_concurrent_positions: 3,
+      daily_max_loss_pct: 6.0,
+      max_drawdown_pct: 20.0,
+      fee_rate: 0.0005,
+      slippage_rate: 0.001,
+    },
     activeS1ProfileId: mockActiveProfileId,
     activeS1ProfileStatus: mockActiveProfileId ? "ACTIVE" : "DEFAULT",
     activeS1Params: { ...mockActiveS1Params },
@@ -546,6 +590,22 @@ export function cancelMockOptimizerSession(sessionId: string): { canceled: boole
   return { canceled: true };
 }
 
+export function deleteMockOptimizerSession(sessionId: string): { deleted: boolean; sessionId: string } {
+  ensureMockStore();
+  const existing = mockSessionDetails.get(sessionId);
+  if (!existing) throw new Error(`未找到优化会话: ${sessionId}`);
+  if (existing.status === "RUNNING") {
+    throw new Error("优化任务正在运行中，请先取消任务后再删除");
+  }
+  const timers = mockTimers.get(sessionId);
+  if (timers) {
+    for (const tid of timers) window.clearTimeout(tid);
+    mockTimers.delete(sessionId);
+  }
+  mockSessionDetails.delete(sessionId);
+  return { deleted: true, sessionId };
+}
+
 export function createMockOptimizerSession(req: CreateOptimizerSessionRequest): { sessionId: string; status: string } {
   ensureMockStore();
   const createdTs = Date.now();
@@ -554,6 +614,7 @@ export function createMockOptimizerSession(req: CreateOptimizerSessionRequest): 
   const created: OptimizerSessionDetail = {
     ...mockDetail,
     sessionId: newId,
+    timeframe: req.timeframe || "1h",
     symbols: req.symbols,
     maxRounds,
     currentRound: 0,

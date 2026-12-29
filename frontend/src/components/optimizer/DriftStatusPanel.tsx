@@ -1,19 +1,31 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
   Lock,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Unlock,
 } from "lucide-react";
 import { ConfirmActionDialog } from "@/components/optimizer/ConfirmActionDialog";
+import {
+  RUNTIME_RISK_META,
+  S1_ALL_PARAM_META,
+  S1_PARAM_META_MAP,
+  STRATEGY_SWITCH_LABELS,
+  formatS1ParamValue,
+} from "@/components/optimizer/s1ParamMeta";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type {
   DriftStatus,
   OptimizerHoldoutAudit,
+  OptimizerMetaResponse,
   OptimizerSessionDetail,
   StrategyProfile,
 } from "@/types/optimizer";
@@ -48,8 +60,10 @@ export const RISK_LABEL_MAP: Record<string, string> = {
   maxConcurrentPositions: "最大并发持仓数",
   dailyMaxLossPct: "单日最大亏损",
   maxDrawdownPct: "账户最大回撤红线",
-  feeRate: "保守手续费下界",
-  slippageRate: "保守滑点下界",
+  feeRate: "生效手续费率",
+  minFeeRate: "手续费下界",
+  slippageRate: "生效滑点率",
+  minSlippageRate: "滑点下界",
   shortFundingBlockRate: "做空资金费拦截线",
   executionModel: "撮合时序模型",
 };
@@ -62,7 +76,9 @@ export function formatRiskValue(key: string, val: string | number): string {
     if (key.endsWith("Pct")) return `${val}%`;
     if (
       key === "feeRate" ||
+      key === "minFeeRate" ||
       key === "slippageRate" ||
+      key === "minSlippageRate" ||
       key === "shortFundingBlockRate"
     ) {
       return `${(val * 100).toFixed(2)}%`;
@@ -89,7 +105,14 @@ const RISK_GROUPS: Array<{ title: string; keys: string[] }> = [
   },
   {
     title: "撮合与保守成本模型",
-    keys: ["executionModel", "feeRate", "slippageRate", "shortFundingBlockRate"],
+    keys: [
+      "executionModel",
+      "feeRate",
+      "minFeeRate",
+      "slippageRate",
+      "minSlippageRate",
+      "shortFundingBlockRate",
+    ],
   },
 ];
 
@@ -257,82 +280,167 @@ export function HoldoutVaultSection({
           </div>
 
           {audit.status === "CONSUMED" ? (
-            <div className="overflow-x-auto rounded-md border border-line/70">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-elevated/80 text-[11px] text-muted">
-                  <tr>
-                    <th className="px-3 py-2 font-medium">指标</th>
-                    <th className="px-3 py-2 text-right font-medium">
-                      Dev WFA 样本外预期
-                    </th>
-                    <th className="px-3 py-2 text-right font-medium">
-                      Holdout 盲测真实表现
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line-subtle">
-                  <tr>
-                    <td className="px-3 py-2 text-muted">净收益率</td>
-                    <td className="num px-3 py-2 text-right">
-                      {oosM?.totalReturnPct?.toFixed(2) ?? "--"}%
-                    </td>
-                    <td
-                      className={cn(
-                        "num px-3 py-2 text-right font-semibold",
-                        (hoM?.totalReturnPct ?? 0) > 0 ? "text-up" : "text-down"
-                      )}
-                    >
-                      {hoM?.totalReturnPct?.toFixed(2) ?? "--"}%
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="px-3 py-2 text-muted">最大回撤</td>
-                    <td className="num px-3 py-2 text-right">
-                      {oosM?.maxDrawdownPct?.toFixed(2) ?? "--"}%
-                    </td>
-                    <td
-                      className={cn(
-                        "num px-3 py-2 text-right font-semibold",
-                        (hoM?.maxDrawdownPct ?? 100) <= 18 ? "text-up" : "text-down"
-                      )}
-                    >
-                      {hoM?.maxDrawdownPct?.toFixed(2) ?? "--"}%
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="px-3 py-2 text-muted">Profit Factor</td>
-                    <td className="num px-3 py-2 text-right">
-                      {oosM?.profitFactor?.toFixed(2) ?? "--"}
-                    </td>
-                    <td className="num px-3 py-2 text-right">
-                      {hoM?.profitFactor?.toFixed(2) ?? "--"}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="px-3 py-2 text-muted">2x 滑点压测收益</td>
-                    <td className="num px-3 py-2 text-right">
-                      {detail?.bestTrial?.stress?.doubleSlippageReturnPct?.toFixed(2) ??
-                        "--"}
-                      %
-                    </td>
-                    <td className="num px-3 py-2 text-right">
-                      {hoS?.doubleSlippageReturnPct?.toFixed(2) ?? "--"}%
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="px-3 py-2 text-muted">剔除前5%暴利收益</td>
-                    <td className="num px-3 py-2 text-right">
-                      {detail?.bestTrial?.stress?.withoutTop5PctTradesReturnPct?.toFixed(
-                        2
-                      ) ?? "--"}
-                      %
-                    </td>
-                    <td className="num px-3 py-2 text-right">
-                      {hoS?.withoutTop5PctTradesReturnPct?.toFixed(2) ?? "--"}%
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+            <div className="space-y-3">
+              {(audit.candidateTrialId ||
+                Object.keys(audit.candidateParams ?? {}).length > 0) ? (
+                <div className="rounded-md border border-line/70 bg-control/60 px-3 py-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="text-muted">
+                      解封候选 Trial：
+                      <strong className="ml-1 font-mono text-ink">
+                        {audit.candidateTrialId || "--"}
+                      </strong>
+                    </span>
+                    {Object.entries(audit.candidateParams ?? {}).map(([k, v]) => (
+                      <span key={k} className="num text-muted">
+                        {S1_PARAM_META_MAP[k]?.label ?? k}=
+                        <strong className="text-accent-soft">{v}</strong>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="overflow-x-auto rounded-md border border-line/70">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-elevated/80 text-[11px] text-muted">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">指标</th>
+                      <th className="px-3 py-2 text-right font-medium">
+                        Dev WFA 样本外预期
+                      </th>
+                      <th className="px-3 py-2 text-right font-medium">
+                        Holdout 盲测真实表现
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line-subtle">
+                    <tr>
+                      <td className="px-3 py-2 text-muted">净收益率</td>
+                      <td className="num px-3 py-2 text-right">
+                        {oosM?.totalReturnPct?.toFixed(2) ?? "--"}%
+                      </td>
+                      <td
+                        className={cn(
+                          "num px-3 py-2 text-right font-semibold",
+                          (hoM?.totalReturnPct ?? 0) > 0 ? "text-up" : "text-down"
+                        )}
+                      >
+                        {hoM?.totalReturnPct?.toFixed(2) ?? "--"}%
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">年化收益率</td>
+                      <td className="num px-3 py-2 text-right">
+                        {oosM?.annualizedReturnPct?.toFixed(2) ?? "--"}%
+                      </td>
+                      <td className="num px-3 py-2 text-right">
+                        {hoM?.annualizedReturnPct?.toFixed(2) ?? "--"}%
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">最大回撤</td>
+                      <td className="num px-3 py-2 text-right">
+                        {oosM?.maxDrawdownPct?.toFixed(2) ?? "--"}%
+                      </td>
+                      <td
+                        className={cn(
+                          "num px-3 py-2 text-right font-semibold",
+                          (hoM?.maxDrawdownPct ?? 100) <= 18 ? "text-up" : "text-down"
+                        )}
+                      >
+                        {hoM?.maxDrawdownPct?.toFixed(2) ?? "--"}%
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">Profit Factor</td>
+                      <td className="num px-3 py-2 text-right">
+                        {oosM?.profitFactor?.toFixed(2) ?? "--"}
+                      </td>
+                      <td className="num px-3 py-2 text-right">
+                        {hoM?.profitFactor?.toFixed(2) ?? "--"}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">夏普 / 索提诺 / 卡尔玛</td>
+                      <td className="num px-3 py-2 text-right">
+                        {oosM?.sharpeRatio?.toFixed(2) ?? "--"} /{" "}
+                        {oosM?.sortinoRatio?.toFixed(2) ?? "--"} /{" "}
+                        {oosM?.calmarRatio?.toFixed(2) ?? "--"}
+                      </td>
+                      <td className="num px-3 py-2 text-right">
+                        {hoM?.sharpeRatio?.toFixed(2) ?? "--"} /{" "}
+                        {hoM?.sortinoRatio?.toFixed(2) ?? "--"} /{" "}
+                        {hoM?.calmarRatio?.toFixed(2) ?? "--"}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">胜率 / 盈亏比</td>
+                      <td className="num px-3 py-2 text-right">
+                        {oosM?.winRatePct?.toFixed(2) ?? "--"}% /{" "}
+                        {oosM?.payoffRatio?.toFixed(2) ?? "--"}
+                      </td>
+                      <td className="num px-3 py-2 text-right">
+                        {hoM?.winRatePct?.toFixed(2) ?? "--"}% /{" "}
+                        {hoM?.payoffRatio?.toFixed(2) ?? "--"}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">期望 R / R 标准差 / t 检验</td>
+                      <td className="num px-3 py-2 text-right">
+                        {oosM?.expectancyR?.toFixed(3) ?? "--"} /{" "}
+                        {oosM?.stdR?.toFixed(3) ?? "--"} /{" "}
+                        {oosM?.tStat !== undefined ? oosM.tStat.toFixed(2) : "--"}
+                      </td>
+                      <td className="num px-3 py-2 text-right">
+                        {hoM?.expectancyR?.toFixed(3) ?? "--"} /{" "}
+                        {hoM?.stdR?.toFixed(3) ?? "--"} /{" "}
+                        {hoM?.tStat !== undefined ? hoM.tStat.toFixed(2) : "--"}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">成交笔数 / 最大连亏</td>
+                      <td className="num px-3 py-2 text-right">
+                        {oosM?.closedTrades ?? "--"} 笔 /{" "}
+                        {oosM?.maxConsecutiveLosses ?? "--"} 笔
+                      </td>
+                      <td className="num px-3 py-2 text-right">
+                        {hoM?.closedTrades ?? "--"} 笔 /{" "}
+                        {hoM?.maxConsecutiveLosses ?? "--"} 笔
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">2x 滑点压测（收益 / PF）</td>
+                      <td className="num px-3 py-2 text-right">
+                        {detail?.bestTrial?.stress?.doubleSlippageReturnPct?.toFixed(2) ??
+                          "--"}
+                        % /{" "}
+                        {detail?.bestTrial?.stress?.doubleSlippageProfitFactor?.toFixed(2) ??
+                          "--"}
+                      </td>
+                      <td className="num px-3 py-2 text-right">
+                        {hoS?.doubleSlippageReturnPct?.toFixed(2) ?? "--"}% /{" "}
+                        {hoS?.doubleSlippageProfitFactor?.toFixed(2) ?? "--"}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 text-muted">剔除前5%暴利（收益 / PF）</td>
+                      <td className="num px-3 py-2 text-right">
+                        {detail?.bestTrial?.stress?.withoutTop5PctTradesReturnPct?.toFixed(
+                          2
+                        ) ?? "--"}
+                        % /{" "}
+                        {detail?.bestTrial?.stress?.withoutTop5PctProfitFactor?.toFixed(2) ??
+                          "--"}
+                      </td>
+                      <td className="num px-3 py-2 text-right">
+                        {hoS?.withoutTop5PctTradesReturnPct?.toFixed(2) ?? "--"}% /{" "}
+                        {hoS?.withoutTop5PctProfitFactor?.toFixed(2) ?? "--"}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
           ) : (
             <p className="text-xs leading-relaxed text-muted">
@@ -588,6 +696,101 @@ export function DriftMonitorSection({
         </div>
       </div>
 
+      {/* 补充监控指标与样本外基线全量 */}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="rounded-lg border border-line bg-control/60 p-3">
+          <div className="mb-2 text-xs font-semibold text-ink">实盘补充监控统计</div>
+          <div className="divide-y divide-line-subtle text-xs">
+            <div className="flex items-center justify-between gap-2 py-1 first:pt-0">
+              <span className="text-muted">有效统计样本笔数</span>
+              <span className="num text-ink">{m?.sampleTrades ?? "--"} 笔</span>
+            </div>
+            <div className="flex items-center justify-between gap-2 py-1">
+              <span className="text-muted">近 20 笔胜率</span>
+              <span className="num text-ink">
+                {m?.rolling20WinRatePct !== undefined
+                  ? `${m.rolling20WinRatePct.toFixed(2)}%`
+                  : "--"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 py-1">
+              <span className="text-muted">近 20 笔均值 R</span>
+              <span className="num text-ink">
+                {m?.rolling20AvgR !== undefined ? `${m.rolling20AvgR.toFixed(4)}R` : "--"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 py-1">
+              <span className="text-muted">策略累计回撤</span>
+              <span className="num text-ink">
+                {m?.strategyDrawdownPct !== undefined
+                  ? `${m.strategyDrawdownPct.toFixed(2)}%`
+                  : "--"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 py-1">
+              <span className="text-muted">近 30 笔负期望检验 p 值</span>
+              <span className="num text-ink">
+                {m?.negativeExpPValue !== null && m?.negativeExpPValue !== undefined
+                  ? m.negativeExpPValue.toFixed(4)
+                  : "--"}
+              </span>
+            </div>
+            {drift?.l2StreakLosses !== undefined ? (
+              <div className="flex items-center justify-between gap-2 py-1">
+                <span className="text-muted">L2 降仓后连亏计数</span>
+                <span className="num text-ink">{drift.l2StreakLosses} 笔</span>
+              </div>
+            ) : null}
+            {drift?.resetAtTs ? (
+              <div className="flex items-center justify-between gap-2 py-1 last:pb-0">
+                <span className="text-muted">上次重置时间</span>
+                <span className="num text-[11px] text-ink">
+                  {formatFullTime(drift.resetAtTs)}
+                </span>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-line bg-control/60 p-3">
+          <div className="mb-2 text-xs font-semibold text-ink">样本外基线（drift.baseline）</div>
+          {Object.keys(drift?.baseline ?? {}).length === 0 ? (
+            <div className="flex h-[108px] items-center justify-center text-xs text-muted">
+              当前未绑定激活参数包基线（使用默认兜底基线）
+            </div>
+          ) : (
+            <div className="divide-y divide-line-subtle text-xs">
+              {Object.entries(drift?.baseline ?? {}).map(([k, v]) => {
+                const labelMap: Record<string, string> = {
+                  timeframe: "K 线周期",
+                  expectancyR: "期望 R",
+                  stdR: "R 标准差",
+                  profitFactor: "Profit Factor",
+                  winRatePct: "胜率",
+                  maxConsecutiveLosses: "最大连亏",
+                  oosMaxDrawdownPct: "OOS 最大回撤",
+                  assumedSlippageRate: "假设滑点率",
+                };
+                const display =
+                  typeof v === "number"
+                    ? k === "assumedSlippageRate"
+                      ? `${(v * 100).toFixed(3)}%`
+                      : k === "winRatePct" || k === "oosMaxDrawdownPct"
+                        ? `${v.toFixed(2)}%`
+                        : String(v)
+                    : String(v);
+                return (
+                  <div key={k} className="flex items-center justify-between gap-2 py-1 first:pt-0 last:pb-0">
+                    <span className="text-muted">{labelMap[k] ?? k}</span>
+                    <span className="num text-ink">{display}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
       {drift?.triggers?.length ? (
         <div className="space-y-1.5">
           {drift.triggers.map((t, idx) => (
@@ -682,6 +885,16 @@ export function StrategyProfilesSection({
   embedded?: boolean;
 }) {
   const [pendingProfile, setPendingProfile] = useState<StrategyProfile | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+
+  const toggleExpand = (profileId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(profileId)) next.delete(profileId);
+      else next.add(profileId);
+      return next;
+    });
+  };
 
   const content = (
     <>
@@ -718,51 +931,177 @@ export function StrategyProfilesSection({
                   pf.profileId.length > 18
                     ? `${pf.profileId.slice(0, 8)}…${pf.profileId.slice(-6)}`
                     : pf.profileId;
+                const expanded = expandedIds.has(pf.profileId);
+                const hoMetrics = pf.holdoutSummary?.metrics;
+                const hoStress = pf.holdoutSummary?.stress;
                 return (
-                  <tr key={pf.profileId} className="hover:bg-hover/40">
-                    <td
-                      title={pf.profileId}
-                      className="whitespace-nowrap px-3 py-2 font-mono text-ink"
-                    >
-                      {shortId}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2">
-                      <Badge variant={pf.integrityOk === false ? "down" : stMeta.variant}>
-                        {pf.integrityOk === false ? "校验异常" : stMeta.label}
-                      </Badge>
-                    </td>
-                    <td className="num whitespace-nowrap px-3 py-2 text-[11px] text-muted">
-                      DC={pf.params.dc_entry_period} · ADX={pf.params.adx_threshold} · SL=
-                      {pf.params.init_sl_atr_mult} · TR={pf.params.trailing_atr_mult}
-                    </td>
-                    <td className="num whitespace-nowrap px-3 py-2 text-right text-ink">
-                      {pf.holdoutSummary?.metrics?.totalReturnPct?.toFixed(2) ?? "--"}% /{" "}
-                      {pf.holdoutSummary?.metrics?.maxDrawdownPct?.toFixed(2) ?? "--"}%
-                    </td>
-                    <td className="num whitespace-nowrap px-3 py-2 text-[11px] text-muted">
-                      {pf.integrityOk === false ? (
-                        <span className="text-down">校验失败</span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-up">
-                          <CheckCircle2 className="h-3 w-3" /> {pf.sha256.slice(0, 8)}…
-                        </span>
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 text-right">
-                      {pf.status === "CANDIDATE" && pf.integrityOk !== false ? (
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          loading={activatingId === pf.profileId}
-                          onClick={() => setPendingProfile(pf)}
-                        >
-                          激活为 S1 参数
-                        </Button>
-                      ) : pf.status === "ACTIVE" ? (
-                        <span className="text-[11px] font-medium text-up">当前运行中</span>
-                      ) : null}
-                    </td>
-                  </tr>
+                  <Fragment key={pf.profileId}>
+                    <tr className="hover:bg-hover/40">
+                      <td
+                        title={pf.profileId}
+                        className="whitespace-nowrap px-3 py-2 font-mono text-ink"
+                      >
+                        {shortId}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2">
+                        <Badge variant={pf.integrityOk === false ? "down" : stMeta.variant}>
+                          {pf.integrityOk === false ? "校验异常" : stMeta.label}
+                        </Badge>
+                      </td>
+                      <td className="num whitespace-nowrap px-3 py-2 text-[11px] text-muted">
+                        {pf.oosBaseline?.timeframe ? (
+                          <span className="mr-1.5 rounded border border-line/80 bg-elevated/70 px-1 py-0 text-[10px] text-ink">
+                            {pf.oosBaseline.timeframe}
+                          </span>
+                        ) : null}
+                        DC={pf.params.dc_entry_period} · ADX={pf.params.adx_threshold} · SL=
+                        {pf.params.init_sl_atr_mult} · TR={pf.params.trailing_atr_mult}
+                      </td>
+                      <td className="num whitespace-nowrap px-3 py-2 text-right text-ink">
+                        {hoMetrics?.totalReturnPct?.toFixed(2) ?? "--"}% /{" "}
+                        {hoMetrics?.maxDrawdownPct?.toFixed(2) ?? "--"}%
+                      </td>
+                      <td className="num whitespace-nowrap px-3 py-2 text-[11px] text-muted">
+                        {pf.integrityOk === false ? (
+                          <span className="text-down">校验失败</span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-up">
+                            <CheckCircle2 className="h-3 w-3" /> {pf.sha256.slice(0, 8)}…
+                          </span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => toggleExpand(pf.profileId)}
+                          >
+                            {expanded ? (
+                              <ChevronDown className="h-3 w-3" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3" />
+                            )}
+                            {expanded ? "收起" : "详情"}
+                          </Button>
+                          {pf.status === "CANDIDATE" && pf.integrityOk !== false ? (
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              loading={activatingId === pf.profileId}
+                              onClick={() => setPendingProfile(pf)}
+                            >
+                              激活为 S1 参数
+                            </Button>
+                          ) : pf.status === "ACTIVE" ? (
+                            <span className="text-[11px] font-medium text-up">当前运行中</span>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                    {expanded ? (
+                      <tr className="bg-canvas/70">
+                        <td colSpan={6} className="space-y-3 px-4 py-3 text-[11px]">
+                          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                            <div>
+                              <span className="text-muted">完整 ID：</span>
+                              <span className="break-all font-mono text-ink">{pf.profileId}</span>
+                            </div>
+                            <div>
+                              <span className="text-muted">策略 / 版本：</span>
+                              <span className="num text-ink">
+                                {formatStrategyName(pf.strategy)} · v{pf.version}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-muted">来源会话：</span>
+                              <span className="break-all font-mono text-ink">{pf.sessionId || "--"}</span>
+                            </div>
+                            <div>
+                              <span className="text-muted">来源 Trial：</span>
+                              <span className="break-all font-mono text-ink">{pf.trialId || "--"}</span>
+                            </div>
+                            <div>
+                              <span className="text-muted">创建时间：</span>
+                              <span className="num text-ink">
+                                {pf.createdAtTs ? formatFullTime(pf.createdAtTs) : "--"}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-muted">激活时间：</span>
+                              <span className="num text-ink">
+                                {pf.activatedAtTs ? formatFullTime(pf.activatedAtTs) : "未激活"}
+                              </span>
+                            </div>
+                            <div className="sm:col-span-2 lg:col-span-3">
+                              <span className="text-muted">数据集指纹：</span>
+                              <span className="num break-all font-mono text-ink">
+                                {pf.datasetFingerprint || "--"}
+                              </span>
+                            </div>
+                            <div className="sm:col-span-2 lg:col-span-3">
+                              <span className="text-muted">完整签名：</span>
+                              <span className="num break-all font-mono text-ink">
+                                {pf.sha256 || "--"}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5 border-t border-line-subtle pt-2.5">
+                            <div className="font-semibold text-muted">完整 15 维 S1 参数</div>
+                            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 md:grid-cols-5">
+                              {S1_ALL_PARAM_META.map((item) => (
+                                <div
+                                  key={item.key}
+                                  className="rounded border border-line/60 bg-control/60 px-2 py-1"
+                                >
+                                  <div className="truncate text-[10px] text-muted">{item.label}</div>
+                                  <div className="num font-medium text-ink">
+                                    {formatS1ParamValue(pf.params[item.key], item.unit)}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="grid gap-3 border-t border-line-subtle pt-2.5 md:grid-cols-2">
+                            <div className="space-y-1">
+                              <div className="font-semibold text-muted">样本外基线（oosBaseline）</div>
+                              <div className="grid grid-cols-2 gap-x-3 gap-y-1 rounded border border-line/60 bg-control/60 p-2">
+                                {Object.entries(pf.oosBaseline ?? {}).map(([k, v]) => (
+                                  <div key={k} className="flex justify-between gap-2">
+                                    <span className="truncate text-muted">{k}</span>
+                                    <span className="num shrink-0 text-ink">
+                                      {k === "assumedSlippageRate" && typeof v === "number"
+                                        ? `${(v * 100).toFixed(3)}%`
+                                        : String(v)}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="font-semibold text-muted">盲测摘要（holdoutSummary）</div>
+                              <div className="grid grid-cols-2 gap-x-3 gap-y-1 rounded border border-line/60 bg-control/60 p-2">
+                                {Object.entries(hoMetrics ?? {}).map(([k, v]) => (
+                                  <div key={`m-${k}`} className="flex justify-between gap-2">
+                                    <span className="truncate text-muted">{k}</span>
+                                    <span className="num shrink-0 text-ink">{String(v)}</span>
+                                  </div>
+                                ))}
+                                {Object.entries(hoStress ?? {}).map(([k, v]) => (
+                                  <div key={`s-${k}`} className="flex justify-between gap-2">
+                                    <span className="truncate text-muted">{k}</span>
+                                    <span className="num shrink-0 text-ink">{String(v)}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    ) : null}
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -821,6 +1160,250 @@ export function StrategyProfilesSection({
       </div>
       {content}
     </section>
+  );
+}
+
+export function ActiveParamsAndSpecsSection({
+  meta,
+}: {
+  meta?: OptimizerMetaResponse;
+}) {
+  if (!meta) {
+    return (
+      <div className="flex h-[180px] items-center justify-center rounded-lg border border-dashed border-line bg-control/40 text-xs text-muted">
+        正在读取 S1 全量参数与优化器规格…
+      </div>
+    );
+  }
+
+  const activeParams = meta.activeS1Params ?? {};
+  const specs = meta.tunableParamSpecs ?? {};
+  const tunableItems = S1_ALL_PARAM_META.filter((p) => p.tunable);
+  const lockedItems = S1_ALL_PARAM_META.filter((p) => !p.tunable);
+  const knownKeys = new Set(S1_ALL_PARAM_META.map((p) => p.key));
+  const extraParamEntries = Object.entries(activeParams).filter(([k]) => !knownKeys.has(k));
+  const caps = meta.optimizerCapabilities;
+  const switches = meta.strategiesEnabled ?? {};
+  const runtimeRisk = meta.runtimeRiskConfig ?? {};
+
+  return (
+    <div className="space-y-4">
+      {/* 顶部摘要条 */}
+      <div className="space-y-2 rounded-lg border border-line bg-control/60 p-3.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="default">{formatTradingMode(meta.mode || "PAPER").badge}</Badge>
+          <span className="text-muted">
+            激活参数包：
+            <strong className="ml-1 font-mono text-ink">
+              {meta.activeS1ProfileId || "内置默认 (S1Params)"}
+            </strong>
+          </span>
+          <Badge
+            variant={
+              meta.activeS1ProfileStatus.startsWith("TAMPERED")
+                ? "down"
+                : meta.activeS1ProfileStatus.startsWith("MISSING")
+                  ? "warn"
+                  : "up"
+            }
+            className="text-[10px]"
+          >
+            {meta.activeS1ProfileStatus}
+          </Badge>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          <span className="text-[11px] text-muted">默认合约池 ({meta.defaultPool.length})：</span>
+          {meta.defaultPool.map((sym) => (
+            <span
+              key={sym}
+              className="rounded border border-line/70 bg-elevated/70 px-1.5 py-0.5 font-mono text-[10px] text-ink"
+            >
+              {sym.replace("USDT", "")}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {/* 可优化 4 维白名单 */}
+      <section className="space-y-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+          <SlidersHorizontal className="h-3.5 w-3.5 text-accent-soft" />
+          <span>可优化 4 维白名单（当前生效值 vs 硬边界）</span>
+        </div>
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          {tunableItems.map((item) => {
+            const spec = specs[item.key];
+            return (
+              <div
+                key={item.key}
+                className="rounded-lg border border-accent/35 bg-accent/5 p-3 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium text-ink">{item.label}</div>
+                    <div className="font-mono text-[10.5px] text-muted">{item.key}</div>
+                  </div>
+                  <div className="num shrink-0 text-sm font-semibold text-accent-soft">
+                    {formatS1ParamValue(activeParams[item.key], item.unit)}
+                  </div>
+                </div>
+                {spec ? (
+                  <div className="num mt-2 flex flex-wrap gap-x-3 gap-y-0.5 border-t border-line/60 pt-1.5 text-[10.5px] text-muted">
+                    <span>默认 {spec.default}</span>
+                    <span>
+                      硬界 [{spec.hardMin}, {spec.hardMax}]
+                    </span>
+                    <span>步长 {spec.step}</span>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 锁死 11 维底座参数 */}
+      <section className="space-y-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+          <Lock className="h-3.5 w-3.5 text-muted" />
+          <span>锁死 11 维底座参数（优化器不可修改）</span>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+          {lockedItems.map((item) => (
+            <div
+              key={item.key}
+              className="rounded-md border border-line bg-control/60 px-3 py-2 text-xs"
+            >
+              <div className="truncate text-muted">{item.label}</div>
+              <div className="truncate font-mono text-[10px] text-muted/80">{item.key}</div>
+              <div className="num mt-1 text-sm font-semibold text-ink">
+                {formatS1ParamValue(activeParams[item.key], item.unit)}
+              </div>
+            </div>
+          ))}
+          {extraParamEntries.map(([k, v]) => (
+            <div
+              key={k}
+              className="rounded-md border border-line bg-control/60 px-3 py-2 text-xs"
+            >
+              <div className="truncate font-mono text-[10.5px] text-muted">{k}</div>
+              <div className="num mt-1 text-sm font-semibold text-ink">{String(v)}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* 策略开关与运行时风控配置 */}
+      <div className="grid gap-3 md:grid-cols-2">
+        <section className="rounded-lg border border-line bg-control/60 p-3.5">
+          <div className="mb-2.5 text-xs font-semibold text-ink">
+            运行时策略开关（strategiesEnabled）
+          </div>
+          <div className="divide-y divide-line-subtle text-xs">
+            {Object.entries(switches).map(([k, enabled]) => {
+              const info = STRATEGY_SWITCH_LABELS[k];
+              return (
+                <div key={k} className="flex items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0">
+                  <div className="min-w-0">
+                    <div className="truncate text-ink">{info?.label ?? k}</div>
+                    <div className="font-mono text-[10px] text-muted">
+                      {k}
+                      {info?.note ? ` · ${info.note}` : ""}
+                    </div>
+                  </div>
+                  <Badge variant={enabled ? "up" : "muted"} className="shrink-0 text-[10px]">
+                    {enabled ? "开启" : "关闭"}
+                  </Badge>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="rounded-lg border border-line bg-control/60 p-3.5">
+          <div className="mb-2.5 text-xs font-semibold text-ink">
+            当前系统风控配置（runtimeRiskConfig）
+          </div>
+          <div className="divide-y divide-line-subtle text-xs">
+            {RUNTIME_RISK_META.filter((item) => item.key in runtimeRisk).map((item) => (
+              <div
+                key={item.key}
+                className="flex items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0"
+              >
+                <span className="text-muted">
+                  {item.label}
+                  <span className="ml-1 font-mono text-[10px] text-muted/75">({item.key})</span>
+                </span>
+                <span className="num font-medium text-ink">
+                  {item.format(runtimeRisk[item.key])}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      {/* 优化器能力与计算口径 */}
+      {caps ? (
+        <section className="rounded-lg border border-line bg-control/60 p-3.5 text-xs">
+          <div className="mb-2.5 flex items-center gap-1.5 font-semibold text-ink">
+            <Cpu className="h-3.5 w-3.5 text-accent-soft" />
+            <span>优化器引擎能力与计算口径（optimizerCapabilities）</span>
+          </div>
+          <div className="divide-y divide-line-subtle">
+            <div className="flex flex-wrap justify-between gap-2 py-1.5 first:pt-0">
+              <span className="text-muted">支持策略 / 周期</span>
+              <span className="num text-ink">
+                {(caps.supportedStrategies ?? []).join(", ") || "--"} ·{" "}
+                {(caps.supportedTimeframes ?? []).join(" / ") || "--"}
+              </span>
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 py-1.5">
+              <span className="text-muted">S2 开关是否影响优化器</span>
+              <span className="text-ink">
+                {caps.s2SwitchesAffectOptimizer ? "是" : "否（仅作用于实盘/模拟盘扫描）"}
+              </span>
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 py-1.5">
+              <span className="text-muted">关闭做空语义</span>
+              <span className="text-ink">
+                {caps.enableShortFalseMeansLongOnly
+                  ? "enableShort=false 即严格纯做多（Long-Only）"
+                  : "--"}
+              </span>
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 py-1.5">
+              <span className="text-muted">WFA 隔离期 / 预热 / t 检验门槛</span>
+              <span className="num text-ink">
+                默认 {caps.defaultEmbargoDays ?? 0}d（范围{" "}
+                {(caps.embargoDaysRange ?? [0, 14]).join("~")}d）· 预热 {caps.warmupBars ?? "--"} 根 · t ≥{" "}
+                {caps.minOosTStat?.toFixed(2) ?? "--"}
+              </span>
+            </div>
+            {caps.capitalAllocationModel ? (
+              <div className="space-y-0.5 py-1.5">
+                <div className="text-muted">资金分配模型</div>
+                <div className="leading-relaxed text-ink">{caps.capitalAllocationModel}</div>
+              </div>
+            ) : null}
+            {caps.samplingDeterminism ? (
+              <div className="space-y-0.5 py-1.5">
+                <div className="text-muted">采样与复现性</div>
+                <div className="leading-relaxed text-ink">{caps.samplingDeterminism}</div>
+              </div>
+            ) : null}
+            {caps.plateauFormula ? (
+              <div className="space-y-0.5 py-1.5 last:pb-0">
+                <div className="text-muted">高原综合分公式</div>
+                <div className="num break-all rounded bg-canvas px-2 py-1 font-mono text-[11px] text-accent-soft">
+                  {caps.plateauFormula}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+    </div>
   );
 }
 

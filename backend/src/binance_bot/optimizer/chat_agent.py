@@ -24,10 +24,14 @@ from binance_bot.logging_setup import get_logger, redact_text
 from binance_bot.optimizer.ledger import OptimizationLedger
 from binance_bot.optimizer.portfolio_sim import build_wfa_folds
 from binance_bot.optimizer.profiles import ProfileTamperedError, StrategyProfileStore
+from binance_bot.optimizer.read_tools import STRATEGY_IMPL_SECTIONS, get_strategy_implementation
+from binance_bot.optimizer.scoring import MIN_OOS_T_STAT
 from binance_bot.optimizer.search import (
     S1_PARAM_SPECS,
+    SUPPORTED_S1_TIMEFRAMES,
     apply_search_space_override,
     build_initial_s1_space,
+    build_optimizer_capabilities,
 )
 from binance_bot.optimizer.vault import DatasetSplitter, RiskInvariantGuard, check_holdout_overlap
 
@@ -89,8 +93,17 @@ _CHAT_SYSTEM_PROMPT = """你是部署在 Binance USDⓈ-M U 本位永续合约�
 2. **证据驱动的冷酷审计**：只要用户问到“当前配置、某次优化会话、过拟合风险、最差亏损单、能否上实盘、退化监控状态、参数包”等具体事实时，**必须先调用只读工具读取真实 SQLite 数据再作答**，严禁编造任何数字或交易 ID！
 3. **人机共决提案机制**：当用户希望发起新优化实验、基于某次诊断结果收窄搜索空间、或设计对比实验方案时，调用 `propose_optimizer_run` 生成经过严格校验的结构化提案卡片。该工具**不会自动启动任务**，必须由用户在前端卡片上人工点击「确认并启动优化」。
 4. **严格只读与防盲测泄露**：你无权下单、无权修改配置或风控参数、无权解封 Holdout 盲测锁箱、无权激活参数包；若某会话的盲测状态仍是 `SEALED`，明确告知盲测未解封并尊重隔离。
-5. **反过拟合审计视角**：评估优化会话时重点检查：① IS 与 OOS 衰减/剪刀差；② 邻域高原正期望率是否 >=80% 且无孤岛尖峰；③ 2x 滑点与剔除前 5% 暴利单后是否仍盈利；④ 跨币种盈利占比与单币集中度；⑤ OOS 笔数统计显著性；⑥ AI 历史校验是否有过拒单/幻觉记录。宁可劝用户淘汰不达标策略，也绝不鼓励强行上实盘。
-6. 输出简洁精炼的中文 Markdown（善用短列表、表格、加粗关键结论与数字对比）。"""
+5. **反过拟合审计视角**：评估优化会话时重点检查：① IS 与 OOS 衰减/剪刀差；② 邻域高原正期望率是否 >=80% 且无孤岛尖峰；③ 2x 滑点与剔除前 5% 暴利单后是否仍盈利；④ 跨币种盈利占比与单币集中度；⑤ OOS 笔数与期望 `t` 检验统计显著性（门禁 `t >= 1.50`）；⑥ AI 历史校验是否有过拒单/幻觉记录。宁可劝用户淘汰不达标策略，也绝不鼓励强行上实盘。
+6. **系统真实能力与计算口径铁律**（禁止凭空猜测）：
+   - 优化器当前仅支持策略一 `s1_donchian`，支持 K 线周期 `1h` 与 `4h`；系统设置中的 `s2a_squeeze_long` / `s2b_exhaustion_short` 仅作用于实盘/模拟盘扫描，**不影响优化器**，禁止建议用户开启 S2 开关以等待优化器支持 S2。
+   - `enableShort=false` 即严格纯做多（Long-Only，`DOWNTREND` 不会触发多单），可直接通过提案验证关闭空头。
+   - 成本口径：引擎实际执行 `feeRate = max(0.0005, runtime.fee_rate)` 与 `slippageRate = max(0.0010, runtime.slippage_rate)`，请同时核对 `lockedRiskInvariants` 的生效值与下界值（`minFeeRate`/`minSlippageRate`）；若 `runtime.fee_rate` 高于永续 Taker 费率（如 `0.001`），需指出是用户系统配置偏高而非回测少算。
+   - 仓位与撮合：多币种共享保证金池、次根开盘成交（`NEXT_BAR_OPEN`）、同根 K 线多信号按 `ADX14` 降序排队、最多 3 并发仓、单笔按总净值 2% 风险额以损定仓（上限 80% 净值名义敞口）。
+   - 预热与复现性：自动前推 210 根 K 线预热（不污染样本），轮次与邻域采样使用固定确定性种子，同数据指纹可复现。
+   - 评分与门禁：单点效用融合 Calmar(35%)/Sortino(25%)/PF(20%)/压力测试(20%) 并扣减回撤/衰减/集中度/样本量惩罚；高原综合分 `J = 0.30*center + 0.45*neighborMean + 0.25*neighborQ20 - 0.50*max(0, center - neighborMean)`；硬门禁共 12 项（含 OOS 期望 `t >= 1.50`），`4h` 下样本频率约降为 `1h` 的 1/4，提案 `4h` 时须提醒用户兼顾 `lookbackMonths`（建议 18~24 月）与 `oosDays`。
+   - 双口径熔断与高原拆分：审计 WFA 逐折与高原结果时，必须核对 `bestTrial.stress.haltModeComparison`（`crossFoldHalt` 模拟实盘熔断 vs `perFoldIndependent` 分折独立评估），区分「因上折触发 20% 熔断导致后续折停机（`haltedByPrevFold=true`）」与「策略真实无信号/边缘衰减」；同时核对 `neighborhood.neighborProfitableRatio`（纯正收益占比）与 `neighborDdPassRatio`（回撤≤20%占比），避免将“盈利但略超 20% 回撤”误判为亏损孤岛。
+7. **策略源码只读审计**：当用户询问策略内部算法/实现细节，或需要判断参数调整无效、样本骤降、保本微亏、该继续调参还是 `STOP_NO_EDGE` 时，调用 `get_strategy_implementation` 按白名单切片读取真实源码，严禁凭记忆猜公式；坚持“源码解释机理，数据决定结论”，任何数值与交易 ID 仍必须来自只读账本工具。
+8. 输出简洁精炼的中文 Markdown（善用短列表、表格、加粗关键结论与数字对比）。"""
 
 CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -139,6 +152,12 @@ CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10},
                     "regime": {"type": "string", "enum": ["UPTREND", "DOWNTREND", "SIDEWAYS"]},
                     "symbol": {"type": "string"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["cross_fold_halt", "per_fold_independent"],
+                        "default": "cross_fold_halt",
+                        "description": "查询口径：cross_fold_halt(模拟实盘跨折熔断) 或 per_fold_independent(分折独立不跨折熔断)",
+                    },
                 },
                 "required": ["session_id"],
                 "additionalProperties": False,
@@ -168,6 +187,31 @@ CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_strategy_implementation",
+            "description": "按固定枚举白名单只读读取策略算法、风控定仓与多币种组合撮合的真实 Python 源码切片（严禁访问任意文件）。解释策略内部机理或排查参数死区/硬截断/结构瓶颈时按需调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": list(STRATEGY_IMPL_SECTIONS),
+                        "description": (
+                            "切片标识：s1_spec(结构化S1规则与耦合盲区摘要)、s1_entry(S1入场源码与S1Params)、"
+                            "s1_exit(S1追踪与保本移损源码)、s2a_entry(2A轧空做多入场源码)、"
+                            "s2b_entry(2B撤退做空入场源码)、position_exit(统一硬止损/固定止盈/2A与2B退场源码)、"
+                            "risk_sizing(以损定仓/费率拦截/回撤熔断源码)、"
+                            "portfolio_execution(多币种组合次根开盘撮合与风控主循环源码)"
+                        ),
+                    }
+                },
+                "required": ["section"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "propose_optimizer_run",
             "description": "仅用于只读校验并生成「防过拟合优化启动提案卡片」供用户人工确认；本工具不会自动启动优化任务。",
             "parameters": {
@@ -179,15 +223,32 @@ CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "items": {"type": "string"},
                         "description": "USDT 永续合约标的池，至少 3 个，例如 [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\"]",
                     },
+                    "timeframe": {
+                        "type": "string",
+                        "enum": ["1h", "4h"],
+                        "default": "1h",
+                        "description": "K 线周期（1h 或 4h）",
+                    },
                     "rationale": {"type": "string", "description": "提出该方案或收缩搜索空间的诊断依据"},
                     "lookbackMonths": {"type": "integer", "minimum": 6, "maximum": 24, "default": 12},
                     "maxRounds": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
                     "trialsPerRound": {"type": "integer", "minimum": 8, "maximum": 60, "default": 20},
                     "isDays": {"type": "integer", "minimum": 30, "maximum": 180, "default": 90},
                     "oosDays": {"type": "integer", "minimum": 14, "maximum": 60, "default": 30},
+                    "embargoDays": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 14,
+                        "default": 0,
+                        "description": "可选：WFA 中 IS 与 OOS 之间的隔离天数（0~14，默认 0）",
+                    },
                     "minOosTrades": {"type": "integer", "minimum": 20, "maximum": 200, "default": 80},
                     "useAi": {"type": "boolean", "default": True},
-                    "enableShort": {"type": "boolean", "default": True},
+                    "enableShort": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否允许做空信号；设为 false 即严格纯做多（Long-Only）",
+                    },
                     "initialUsdt": {"type": "number", "minimum": 100, "maximum": 100000, "default": 500},
                     "searchSpaceOverride": {
                         "type": "object",
@@ -260,7 +321,8 @@ class AgentChatTools:
                 "activeS1ProfileStatus": profile_status,
                 "activeS1Params": active_params,
                 "tunableS1ParamSpecs": S1_PARAM_SPECS,
-                "lockedRiskInvariants": RiskInvariantGuard.locked_dict(),
+                "lockedRiskInvariants": RiskInvariantGuard.locked_dict(cfg),
+                "optimizerCapabilities": build_optimizer_capabilities(MIN_OOS_T_STAT),
                 "strategiesEnabled": {
                     "s1_donchian": cfg.enable_s1_donchian,
                     "s1_enable_short": cfg.s1_enable_short,
@@ -320,12 +382,24 @@ class AgentChatTools:
                 }
                 for a in (detail.get("aiDecisions") or [])
             ]
+            best_stress = dict(best.get("stress") or {})
+            hmc = best_stress.get("haltModeComparison")
+            if isinstance(hmc, dict):
+                hmc_copy = dict(hmc)
+                indep = hmc_copy.get("perFoldIndependent")
+                if isinstance(indep, dict):
+                    indep_copy = dict(indep)
+                    indep_copy.pop("equityCurve", None)
+                    hmc_copy["perFoldIndependent"] = indep_copy
+                best_stress["haltModeComparison"] = hmc_copy
             return {
                 "sessionId": detail["sessionId"],
                 "strategy": detail["strategy"],
                 "timeframe": detail["timeframe"],
                 "symbols": detail["symbols"],
                 "status": detail["status"],
+                "datasetFingerprint": detail.get("datasetFingerprint", ""),
+                "config": detail.get("config") or {},
                 "currentRound": detail["currentRound"],
                 "maxRounds": detail["maxRounds"],
                 "bestTrialId": detail["bestTrialId"],
@@ -336,7 +410,7 @@ class AgentChatTools:
                     "isMetrics": best.get("isMetrics"),
                     "oosMetrics": best.get("oosMetrics"),
                     "costBreakdown": best.get("costBreakdown"),
-                    "stress": best.get("stress"),
+                    "stress": best_stress,
                     "regimeAttribution": best.get("regimeAttribution"),
                     "symbolBreakdown": (best.get("symbolBreakdown") or [])[:15],
                     "neighborhoodSummary": nb,
@@ -360,15 +434,17 @@ class AgentChatTools:
             if not tid:
                 return {"error": "该会话尚无最优 Trial"}
             limit = max(1, min(int(args.get("limit") or 10), 20))
+            mode_arg = str(args.get("mode") or "cross_fold_halt").strip()
+            split = "oos_independent" if mode_arg == "per_fold_independent" else "oos"
             rows = await self.ledger.get_worst_trades(
                 sid,
                 tid,
-                split="oos",
+                split=split,
                 limit=limit,
                 regime=args.get("regime"),
                 symbol=args.get("symbol"),
             )
-            return {"sessionId": sid, "trialId": tid, "split": "oos", "worstTrades": rows}
+            return {"sessionId": sid, "trialId": tid, "mode": mode_arg, "split": split, "worstTrades": rows}
 
         if tool_name == "get_profiles_and_drift_status":
             fallback = await asyncio.to_thread(load_config)
@@ -399,6 +475,10 @@ class AgentChatTools:
             runs = await self.repo.list_backtest_runs(limit=limit)
             return {"backtests": runs}
 
+        if tool_name == "get_strategy_implementation":
+            section = str(args.get("section") or "").strip()
+            return get_strategy_implementation(section)
+
         if tool_name == "propose_optimizer_run":
             fallback = await asyncio.to_thread(load_config)
             cfg = await self.repo.ensure_bot_config_seeded(fallback)
@@ -416,25 +496,32 @@ class AgentChatTools:
             if len(clean_symbols) < 3:
                 return {"ok": False, "error": "防过拟合要求跨币池验证，请至少提供 3 个永续合约标的"}
 
+            timeframe = str(args.get("timeframe") or "1h").strip()
+            if timeframe not in SUPPORTED_S1_TIMEFRAMES:
+                return {
+                    "ok": False,
+                    "error": f"当前仅支持 {', '.join(SUPPORTED_S1_TIMEFRAMES)} 周期",
+                }
             lookback_months = max(6, min(int(args.get("lookbackMonths") or 12), 24))
             max_rounds = max(1, min(int(args.get("maxRounds") or 3), 5))
             trials_per_round = max(8, min(int(args.get("trialsPerRound") or 20), 60))
             is_days = max(30, min(int(args.get("isDays") or 90), 180))
             oos_days = max(14, min(int(args.get("oosDays") or 30), 60))
+            embargo_days = max(0, min(int(args.get("embargoDays") or 0), 14))
             min_oos_trades = max(20, min(int(args.get("minOosTrades") or 80), 200))
             use_ai = bool(args.get("useAi", True))
             enable_short = bool(args.get("enableShort", cfg.s1_enable_short))
             initial_usdt = max(100.0, min(float(args.get("initialUsdt") or cfg.paper_initial_usdt or 500.0), 100000.0))
 
             now_ms = int(time.time() * 1000)
-            step_ms = TIMEFRAME_MS["1h"]
+            step_ms = TIMEFRAME_MS[timeframe]
             end_ms = (now_ms // step_ms) * step_ms - step_ms
             start_ms = end_ms - lookback_months * 30 * 86_400_000
             try:
                 split_spec = DatasetSplitter.split(
                     strategy="s1_donchian",
                     symbols=clean_symbols,
-                    timeframe="1h",
+                    timeframe=timeframe,
                     start_ms=start_ms,
                     end_ms=end_ms,
                     holdout_ratio=0.20,
@@ -446,6 +533,7 @@ class AgentChatTools:
                     is_days=is_days,
                     oos_days=oos_days,
                     step_days=oos_days,
+                    embargo_days=embargo_days,
                     warmup_ms=split_spec.warmup_ms,
                 )
                 if len(folds) < 2:
@@ -493,13 +581,14 @@ class AgentChatTools:
                 "title": title,
                 "rationale": rationale,
                 "strategy": "s1_donchian",
-                "timeframe": "1h",
+                "timeframe": timeframe,
                 "symbols": clean_symbols,
                 "lookbackMonths": lookback_months,
                 "maxRounds": max_rounds,
                 "trialsPerRound": trials_per_round,
                 "isDays": is_days,
                 "oosDays": oos_days,
+                "embargoDays": embargo_days,
                 "minOosTrades": min_oos_trades,
                 "useAi": use_ai,
                 "enableShort": enable_short,

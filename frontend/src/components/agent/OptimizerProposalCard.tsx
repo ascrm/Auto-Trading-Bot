@@ -27,6 +27,7 @@ export function OptimizerProposalCard({
   );
   const markProposalSubmitted = useOptimizerStore((s) => s.markProposalSubmitted);
   const setActiveSessionId = useOptimizerStore((s) => s.setActiveSessionId);
+  const setReportSessionId = useOptimizerStore((s) => s.setReportSessionId);
   const openCreateModal = useOptimizerStore((s) => s.openCreateModal);
   const openReportDrawer = useOptimizerStore((s) => s.openReportDrawer);
   const [submitting, setSubmitting] = useState(false);
@@ -46,6 +47,7 @@ export function OptimizerProposalCard({
         trialsPerRound: proposal.trialsPerRound,
         isDays: proposal.isDays,
         oosDays: proposal.oosDays,
+        embargoDays: proposal.embargoDays ?? 0,
         minOosTrades: proposal.minOosTrades,
         useAi: proposal.useAi,
         enableShort: proposal.enableShort,
@@ -55,6 +57,7 @@ export function OptimizerProposalCard({
       });
       markProposalSubmitted(proposal.proposalId, res.sessionId);
       setActiveSessionId(res.sessionId);
+      setReportSessionId(res.sessionId);
       void queryClient.invalidateQueries({ queryKey: ["optimizer-sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["agent-threads"] });
       if (threadId) {
@@ -82,6 +85,7 @@ export function OptimizerProposalCard({
       trialsPerRound: proposal.trialsPerRound,
       isDays: proposal.isDays,
       oosDays: proposal.oosDays,
+      embargoDays: proposal.embargoDays ?? 0,
       minOosTrades: proposal.minOosTrades,
       useAi: proposal.useAi,
       enableShort: proposal.enableShort,
@@ -133,16 +137,16 @@ export function OptimizerProposalCard({
 
         <div className="mt-2.5 grid grid-cols-2 gap-2 rounded-md border border-line/70 bg-control/80 px-2.5 py-2 text-[11px] text-muted sm:grid-cols-4">
           <div>
-            回溯：<strong className="num text-ink">{proposal.lookbackMonths} 个月</strong>
+            周期/回溯：<strong className="num text-ink">{proposal.timeframe || "1h"} · {proposal.lookbackMonths} 个月</strong>
           </div>
           <div>
             Dev/Blind：<strong className="num text-ink">{proposal.devDays}d / {proposal.holdoutDays}d</strong>
           </div>
           <div>
-            轮次：<strong className="num text-ink">{proposal.maxRounds}×{proposal.trialsPerRound}</strong>
+            方向/隔离：<strong className="text-ink">{proposal.enableShort ? "多空双边" : "仅做多"}{proposal.embargoDays ? ` · 隔离 ${proposal.embargoDays}d` : ""}</strong>
           </div>
           <div>
-            AI 诊断：<strong className="text-ink">{proposal.useAi ? "开启" : "关闭"}</strong>
+            轮次/AI：<strong className="num text-ink">{proposal.maxRounds}×{proposal.trialsPerRound} · {proposal.useAi ? "开" : "关"}</strong>
           </div>
         </div>
 

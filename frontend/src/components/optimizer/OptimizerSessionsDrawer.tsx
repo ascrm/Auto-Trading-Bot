@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { CopyPlus, Link2, Loader2, Search } from "lucide-react";
+import { CopyPlus, Link2, Loader2, Search, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { useOptimizerStore } from "@/stores/useOptimizerStore";
 import type { OptimizerSessionSummary } from "@/types/optimizer";
 import { cn } from "@/utils/cn";
-import { formatTime } from "@/utils/format";
+import { formatStrategyName, formatTime } from "@/utils/format";
 
 type StatusFilter = "ALL" | "RUNNING" | "PASSED" | "FAILED";
 
@@ -26,20 +26,21 @@ const STATUS_BADGE: Record<
 
 export interface OptimizerSessionsListProps {
   sessions: OptimizerSessionSummary[];
-  activeSessionId: string | null;
-  hasActiveThread: boolean;
+  linkedSessionId: string | null;
+  hasActiveThread?: boolean;
   onSelectSession: (sessionId: string) => void;
   onLinkToThread: (sessionId: string) => void;
   onReuseConfig: (sessionId: string) => void;
+  onDeleteSession: (session: OptimizerSessionSummary) => void;
 }
 
 export function OptimizerSessionsList({
   sessions,
-  activeSessionId,
-  hasActiveThread,
+  linkedSessionId,
   onSelectSession,
   onLinkToThread,
   onReuseConfig,
+  onDeleteSession,
 }: OptimizerSessionsListProps) {
   const liveProgressBySession = useOptimizerStore((s) => s.liveProgressBySession);
 
@@ -82,7 +83,7 @@ export function OptimizerSessionsList({
   const virtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 96,
+    estimateSize: () => 86,
     overscan: 8,
   });
 
@@ -132,7 +133,7 @@ export function OptimizerSessionsList({
                 label: effStatus,
                 variant: "default" as const,
               };
-              const isActive = activeSessionId === item.sessionId;
+              const isLinked = linkedSessionId === item.sessionId;
               const isRunning = effStatus === "RUNNING";
               return (
                 <div
@@ -149,6 +150,7 @@ export function OptimizerSessionsList({
                   <div
                     role="button"
                     tabIndex={0}
+                    title="点击查看评估报告"
                     onClick={() => onSelectSession(item.sessionId)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
@@ -158,7 +160,7 @@ export function OptimizerSessionsList({
                     }}
                     className={cn(
                       "flex h-full cursor-pointer flex-col justify-between border-b border-l-2 border-b-line/60 px-3.5 py-2.5 text-left transition-colors hover:bg-hover/45 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent/60",
-                      isActive ? "border-l-accent bg-accent/10" : "border-l-transparent"
+                      isLinked ? "border-l-accent bg-accent/10" : "border-l-transparent"
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -173,7 +175,7 @@ export function OptimizerSessionsList({
 
                     <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
                       <span className="truncate">
-                        {item.symbols.length} 币种 · {item.timeframe} ·{" "}
+                        {formatStrategyName(item.strategy)} · {item.symbols.length} 币种 · {item.timeframe} ·{" "}
                         <span className={cn("num", isRunning && "text-accent-soft")}>
                           {isRunning && live
                             ? `运行 ${live.progress}%`
@@ -186,29 +188,55 @@ export function OptimizerSessionsList({
                     </div>
 
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10.5px] text-muted/75">点击查看评估报告</span>
-                      <div className="flex items-center gap-1.5">
-                        {hasActiveThread ? (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onLinkToThread(item.sessionId);
-                            }}
-                            className="inline-flex items-center gap-1 rounded border border-accent/40 bg-accent/10 px-2 py-0.5 text-[10.5px] text-accent-soft transition-colors hover:bg-accent/20"
-                          >
-                            <Link2 className="h-3 w-3" /> 关联对话
-                          </button>
-                        ) : null}
+                      <span className="min-w-0 truncate text-[10px] font-medium text-accent-soft">
+                        {isLinked ? "当前对话已关联" : ""}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
                         <button
                           type="button"
+                          title={
+                            isLinked
+                              ? "已关联当前对话（点击重新发送关联卡片）"
+                              : "关联到当前对话"
+                          }
+                          aria-label="关联到当前对话"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onLinkToThread(item.sessionId);
+                          }}
+                          className={cn(
+                            "inline-flex h-6 w-6 items-center justify-center rounded border transition-colors",
+                            isLinked
+                              ? "border-accent/55 bg-accent/15 text-accent-soft hover:bg-accent/25"
+                              : "border-line bg-control text-muted hover:border-accent/50 hover:text-accent-soft"
+                          )}
+                        >
+                          <Link2 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="复用此实验配置新建任务"
+                          aria-label="复用配置"
                           onClick={(e) => {
                             e.stopPropagation();
                             onReuseConfig(item.sessionId);
                           }}
-                          className="inline-flex items-center gap-1 rounded border border-line bg-control px-2 py-0.5 text-[10.5px] text-muted transition-colors hover:border-line-strong hover:text-ink"
+                          className="inline-flex h-6 w-6 items-center justify-center rounded border border-line bg-control text-muted transition-colors hover:border-line-strong hover:text-ink"
                         >
-                          <CopyPlus className="h-3 w-3" /> 复用配置
+                          <CopyPlus className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          title={isRunning ? "任务运行中，请先取消后再删除" : "删除此优化实验记录"}
+                          aria-label="删除实验记录"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteSession(item);
+                          }}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded border border-line bg-control text-muted transition-colors hover:border-down/50 hover:bg-down/10 hover:text-down disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     </div>

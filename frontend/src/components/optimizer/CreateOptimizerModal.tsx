@@ -23,7 +23,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { NumberInput } from "@/components/ui/number-input";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
+import { StrategyName } from "@/constants/strategies";
 import { useOptimizerStore } from "@/stores/useOptimizerStore";
 import type {
   OptimizerMetaResponse,
@@ -35,7 +37,9 @@ import { cn } from "@/utils/cn";
 function estimateWfaFolds(
   lookbackMonths: number,
   isDays: number,
-  oosDays: number
+  oosDays: number,
+  timeframe: string,
+  embargoDays: number
 ): {
   devDays: number;
   holdoutDays: number;
@@ -44,23 +48,26 @@ function estimateWfaFolds(
   const totalDays = lookbackMonths * 30;
   const holdoutDays = Math.round(totalDays * 0.2);
   const devDays = totalDays - holdoutDays;
-  const warmupDays = 210 / 24;
+  const tfHours = timeframe === "4h" ? 4 : 1;
+  const warmupDays = (210 * tfHours) / 24;
   const usableDays = Math.max(0, devDays - warmupDays);
+  const effEmbargo = Math.max(0, Math.min(14, Math.floor(embargoDays)));
 
   let effIs = isDays;
   let effOos = oosDays;
-  if (usableDays < effIs + effOos * 3) {
-    effOos = Math.max(14, Math.floor(usableDays * 0.16));
-    effIs = Math.max(30, Math.floor(usableDays * 0.42));
+  if (usableDays < effIs + effEmbargo + effOos * 3) {
+    const availDays = Math.max(0, usableDays - effEmbargo);
+    effOos = Math.max(14, Math.floor(availDays * 0.16));
+    effIs = Math.max(30, Math.floor(availDays * 0.42));
   }
   const effStep = effOos;
   let folds = 0;
   let cursor = 0;
-  while (cursor + effIs + effOos <= usableDays) {
+  while (cursor + effIs + effEmbargo + effOos <= usableDays) {
     folds += 1;
     cursor += effStep;
   }
-  if (folds === 0 && usableDays > 30) folds = 1;
+  if (folds === 0 && usableDays > 30 + effEmbargo) folds = 1;
   return { devDays, holdoutDays, folds };
 }
 
@@ -84,13 +91,24 @@ export function CreateOptimizerModal({
     [meta]
   );
 
+  const supportedTimeframes = useMemo<Array<"1h" | "4h">>(() => {
+    const raw = meta?.supportedTimeframes;
+    if (Array.isArray(raw) && raw.length > 0) {
+      const valid = raw.filter((tf): tf is "1h" | "4h" => tf === "1h" || tf === "4h");
+      if (valid.length > 0) return valid;
+    }
+    return ["1h", "4h"];
+  }, [meta]);
+
   const [symbols, setSymbols] = useState<string[]>([]);
+  const [timeframe, setTimeframe] = useState<"1h" | "4h">("1h");
   const [lookbackMonths, setLookbackMonths] = useState("12");
   const [initialUsdt, setInitialUsdt] = useState("500");
   const [maxRounds, setMaxRounds] = useState("3");
   const [trialsPerRound, setTrialsPerRound] = useState("20");
   const [isDays, setIsDays] = useState("90");
   const [oosDays, setOosDays] = useState("30");
+  const [embargoDays, setEmbargoDays] = useState("0");
   const [minOosTrades, setMinOosTrades] = useState("80");
   const [useAi, setUseAi] = useState(true);
   const [enableShort, setEnableShort] = useState(true);
@@ -109,12 +127,14 @@ export function CreateOptimizerModal({
           ? meta.defaultPool
           : ["ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "SUIUSDT"];
     setSymbols(Array.from(new Set(basePool.map((s) => s.toUpperCase()))));
+    setTimeframe(draft?.timeframe === "4h" ? "4h" : "1h");
     setLookbackMonths(String(draft?.lookbackMonths ?? 12));
     setInitialUsdt(String(draft?.initialUsdt ?? 500));
     setMaxRounds(String(draft?.maxRounds ?? 3));
     setTrialsPerRound(String(draft?.trialsPerRound ?? 20));
     setIsDays(String(draft?.isDays ?? 90));
     setOosDays(String(draft?.oosDays ?? 30));
+    setEmbargoDays(String(draft?.embargoDays ?? 0));
     setMinOosTrades(String(draft?.minOosTrades ?? 80));
     setUseAi(draft?.useAi ?? true);
     setEnableShort(draft?.enableShort ?? true);
@@ -130,8 +150,9 @@ export function CreateOptimizerModal({
     setRangeInputs(nextRanges);
     setAdvancedOpen(
       Boolean(
-        draft?.searchSpaceOverride &&
-          Object.keys(draft.searchSpaceOverride).length > 0
+        (draft?.embargoDays && draft.embargoDays > 0) ||
+          (draft?.searchSpaceOverride &&
+            Object.keys(draft.searchSpaceOverride).length > 0)
       )
     );
   }, [open, draft, meta, specs]);
@@ -173,6 +194,7 @@ export function CreateOptimizerModal({
     const numTrials = parseRange("trialsPerRound", trialsPerRound, "每轮试验数", 8, 60, true);
     const numIsDays = parseRange("isDays", isDays, "IS 窗口", 30, 180, true);
     const numOosDays = parseRange("oosDays", oosDays, "OOS 窗口", 14, 60, true);
+    const numEmbargo = parseRange("embargoDays", embargoDays, "IS/OOS 隔离期", 0, 14, true);
     const numMinTrades = parseRange("minOosTrades", minOosTrades, "最小 OOS 笔数", 20, 200, true);
 
     return {
@@ -184,23 +206,32 @@ export function CreateOptimizerModal({
         trialsPerRound: numTrials,
         isDays: numIsDays,
         oosDays: numOosDays,
+        embargoDays: numEmbargo,
         minOosTrades: numMinTrades,
       },
     };
-  }, [lookbackMonths, initialUsdt, maxRounds, trialsPerRound, isDays, oosDays, minOosTrades]);
+  }, [lookbackMonths, initialUsdt, maxRounds, trialsPerRound, isDays, oosDays, embargoDays, minOosTrades]);
 
   const fieldErrors = baseValidation.errors;
-  const advancedErrorKeys = ["maxRounds", "trialsPerRound", "isDays", "oosDays", "minOosTrades"];
+  const advancedErrorKeys = ["maxRounds", "trialsPerRound", "isDays", "oosDays", "embargoDays", "minOosTrades"];
   const hasFieldError = Object.keys(fieldErrors).length > 0;
   const previewLookback = baseValidation.values.lookbackMonths ?? 12;
   const previewIsDays = baseValidation.values.isDays ?? 90;
   const previewOosDays = baseValidation.values.oosDays ?? 30;
+  const previewEmbargoDays = baseValidation.values.embargoDays ?? 0;
   const estimatedTrials =
     (baseValidation.values.maxRounds ?? 3) * (baseValidation.values.trialsPerRound ?? 20) + 1;
 
   const preview = useMemo(
-    () => estimateWfaFolds(previewLookback, previewIsDays, previewOosDays),
-    [previewLookback, previewIsDays, previewOosDays]
+    () =>
+      estimateWfaFolds(
+        previewLookback,
+        previewIsDays,
+        previewOosDays,
+        timeframe,
+        previewEmbargoDays
+      ),
+    [previewLookback, previewIsDays, previewOosDays, timeframe, previewEmbargoDays]
   );
 
   const rangeValidation = useMemo(() => {
@@ -275,6 +306,7 @@ export function CreateOptimizerModal({
       v.trialsPerRound === null ||
       v.isDays === null ||
       v.oosDays === null ||
+      v.embargoDays === null ||
       v.minOosTrades === null ||
       v.initialUsdt === null
     ) {
@@ -284,13 +316,14 @@ export function CreateOptimizerModal({
     try {
       const res = await startOptimizerSession({
         strategy: "s1_donchian",
-        timeframe: "1h",
+        timeframe,
         symbols,
         lookbackMonths: v.lookbackMonths,
         maxRounds: v.maxRounds,
         trialsPerRound: v.trialsPerRound,
         isDays: v.isDays,
         oosDays: v.oosDays,
+        embargoDays: v.embargoDays,
         minOosTrades: v.minOosTrades,
         useAi,
         enableShort,
@@ -332,7 +365,9 @@ export function CreateOptimizerModal({
             </div>
             <div className="min-w-0 flex-1 space-y-0.5">
               <DialogTitle className="truncate text-[15px]">
-                {draft?.title ? `微调并启动：${draft.title}` : "新建 S1 防过拟合优化任务"}
+                {draft?.title
+                  ? `微调并启动：${draft.title}`
+                  : `新建「${StrategyName.S1_TREND_BREAKOUT}」优化任务`}
               </DialogTitle>
               <DialogDescription className="text-xs">
                 80% Dev / 20% Holdout 物理隔离 · 次根开盘成交 · 硬风控锁定
@@ -353,6 +388,27 @@ export function CreateOptimizerModal({
 
           {/* 2. 基础周期与策略开关卡片 */}
           <div className="space-y-3 rounded-lg border border-line bg-control/45 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/60 pb-3">
+              <div className="flex items-center gap-2.5">
+                <span className="text-xs font-medium text-muted">K 线周期</span>
+                <SegmentedControl<"1h" | "4h">
+                  size="sm"
+                  aria-label="选择优化 K 线周期"
+                  value={timeframe}
+                  onValueChange={setTimeframe}
+                  options={supportedTimeframes.map((tf) => ({
+                    value: tf,
+                    label: tf,
+                  }))}
+                />
+              </div>
+              <span className="text-[10.5px] text-muted">
+                {timeframe === "4h"
+                  ? "预热 35 天 · 信号约降为 1h 的 1/4，建议回溯 ≥18 个月"
+                  : "预热约 9 天 · 标准高频趋势扫描"}
+              </span>
+            </div>
+
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1">
                 <label className="text-xs font-medium text-muted">
@@ -558,6 +614,21 @@ export function CreateOptimizerModal({
                       <p className="text-[10.5px] text-down">{fieldErrors.oosDays}</p>
                     ) : null}
                   </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted">IS/OOS 隔离期（0~14 天）</label>
+                    <NumberInput
+                      size="sm"
+                      integer
+                      min={0}
+                      max={14}
+                      invalid={Boolean(fieldErrors.embargoDays)}
+                      value={embargoDays}
+                      onValueChange={setEmbargoDays}
+                    />
+                    {fieldErrors.embargoDays ? (
+                      <p className="text-[10.5px] text-down">{fieldErrors.embargoDays}</p>
+                    ) : null}
+                  </div>
                 </div>
 
                 {Object.keys(specs).length > 0 ? (
@@ -607,7 +678,7 @@ export function CreateOptimizerModal({
                           <div
                             key={key}
                             className={cn(
-                              "rounded-md border p-2.5 text-xs transition-colors",
+                              "min-w-0 rounded-md border p-2.5 text-xs transition-colors",
                               err
                                 ? "border-down/60 bg-down/5"
                                 : isOverridden
@@ -623,7 +694,7 @@ export function CreateOptimizerModal({
                                 [{spec.hardMin}, {spec.hardMax}] · 步 {spec.step}
                               </span>
                             </div>
-                            <div className="flex items-center gap-2">
+                            <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">
                               <NumberInput
                                 size="sm"
                                 integer={spec.isInt}

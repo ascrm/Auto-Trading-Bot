@@ -721,6 +721,19 @@ export async function cancelOptimizerSession(sessionId: string): Promise<{ cance
   );
 }
 
+export async function deleteOptimizerSession(
+  sessionId: string
+): Promise<{ deleted: boolean; sessionId: string }> {
+  if (isMock()) {
+    const mock = await loadMockOptimizer();
+    return mock.deleteMockOptimizerSession(sessionId);
+  }
+  return apiFetch<{ deleted: boolean; sessionId: string }>(
+    `/api/v1/optimizer/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" }
+  );
+}
+
 export async function unsealOptimizerHoldout(sessionId: string): Promise<UnsealHoldoutResponse> {
   if (isMock()) {
     const mock = await loadMockOptimizer();
@@ -973,6 +986,7 @@ export async function streamAgentChatMessage(
         trialsPerRound: 20,
         isDays: 90,
         oosDays: 30,
+        embargoDays: 0,
         minOosTrades: 80,
         useAi: true,
         enableShort: true,
@@ -983,7 +997,7 @@ export async function streamAgentChatMessage(
         },
         spaceDiffs: [
           { param: "adx_threshold", label: "ADX 过滤阈值", defaultMin: 14, defaultMax: 32, min: 18, max: 30, step: 2, hardMin: 14, hardMax: 32 },
-          { param: "dc_entry_period", label: "唐奇安入场周期", defaultMin: 12, defaultMax: 48, min: 16, max: 36, step: 2, hardMin: 12, hardMax: 48 },
+          { param: "dc_entry_period", label: "突破入场周期", defaultMin: 12, defaultMax: 48, min: 16, max: 36, step: 2, hardMin: 12, hardMax: 48 },
         ],
         estimatedFolds: 6,
         devDays: 288,

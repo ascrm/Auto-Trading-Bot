@@ -13,6 +13,7 @@ from binance_bot.config.schemas import (
     CancelOptimizerSessionResponse,
     CreateOptimizerSessionRequest,
     CreateOptimizerSessionResponse,
+    DeleteOptimizerSessionResponse,
     DriftStatusDTO,
     OptimizerMetaResponseDTO,
     OptimizerSessionDetailDTO,
@@ -70,7 +71,10 @@ async def get_optimizer_session_detail(session_id: str, request: Request) -> dic
     active_params, _ = await mgr.resolve_active_s1_params(cfg)
     detail["liveProgress"] = mgr.get_live_progress(session_id)
     detail["activeS1Params"] = active_params
-    detail["lockedRiskInvariants"] = RiskInvariantGuard.locked_dict()
+    sess_locked = (detail.get("config") or {}).get("lockedRisk")
+    detail["lockedRiskInvariants"] = (
+        sess_locked if isinstance(sess_locked, dict) and sess_locked else RiskInvariantGuard.locked_dict(cfg)
+    )
     return detail
 
 
@@ -80,6 +84,19 @@ async def get_optimizer_session_detail(session_id: str, request: Request) -> dic
 async def cancel_optimizer_session(session_id: str, request: Request) -> dict[str, Any]:
     ok = await state_of(request).optimizer_manager.cancel_session(session_id)
     return {"canceled": ok, "sessionId": session_id}
+
+
+@optimizer_router.delete(
+    "/sessions/{session_id}", response_model=DeleteOptimizerSessionResponse
+)
+async def delete_optimizer_session(session_id: str, request: Request) -> dict[str, Any]:
+    try:
+        deleted = await state_of(request).optimizer_manager.delete_session(session_id)
+    except ValueError as exc:
+        raise ApiError(400, "SESSION_DELETE_FORBIDDEN", str(exc)) from exc
+    if not deleted:
+        raise ApiError(404, "SESSION_NOT_FOUND", f"未找到优化会话: {session_id}")
+    return {"deleted": True, "sessionId": session_id}
 
 
 @optimizer_router.post(

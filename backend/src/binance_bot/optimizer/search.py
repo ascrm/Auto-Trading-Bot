@@ -9,10 +9,31 @@ from typing import Any
 
 from binance_bot.core.strategy import S1Params
 
+# 首期 s1_donchian 开放的周期白名单
+SUPPORTED_S1_TIMEFRAMES: tuple[str, ...] = ("1h", "4h")
+
+
+def build_optimizer_capabilities(min_oos_t_stat: float = 1.50) -> dict[str, Any]:
+    """返回优化器能力与计算口径（供前端元信息接口与对话 Agent 共享同一事实源）。"""
+    return {
+        "supportedStrategies": ["s1_donchian"],
+        "supportedTimeframes": list(SUPPORTED_S1_TIMEFRAMES),
+        "s2SwitchesAffectOptimizer": False,
+        "enableShortFalseMeansLongOnly": True,
+        "defaultEmbargoDays": 0,
+        "embargoDaysRange": [0, 14],
+        "minOosTStat": float(min_oos_t_stat),
+        "warmupBars": 210,
+        "capitalAllocationModel": "多币种共享保证金池 + 以损定仓(2%风险/笔, 上限80%净值名义, 最多3并发仓, 同K线按ADX14降序排队)",
+        "samplingDeterminism": "优先 Optuna TPE，无则确定性网格/LHS；每轮与邻域种子固定可复现",
+        "plateauFormula": "J = 0.30*center + 0.45*neighborMean + 0.25*neighborQ20 - 0.50*max(0, center - neighborMean)",
+    }
+
+
 # 首期 s1_donchian 严格限定 4 个可调核心参数，其余参数与风控红线全部锁死
 S1_PARAM_SPECS: dict[str, dict[str, Any]] = {
     "dc_entry_period": {
-        "label": "唐奇安入场周期",
+        "label": "突破入场周期",
         "isInt": True,
         "default": 20,
         "hardMin": 12,

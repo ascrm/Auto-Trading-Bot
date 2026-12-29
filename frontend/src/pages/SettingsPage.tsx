@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { z } from "zod";
+import { StrategyName } from "@/constants/strategies";
 import {
   fetchHealth,
   fetchSettings,
@@ -1208,13 +1209,13 @@ export function SettingsPage() {
                     </span>
                   </div>
                   <div className="divide-y divide-line-subtle">
-                    {switchRow("enable_s1_donchian", "顺势突破追踪")}
+                    {switchRow("enable_s1_donchian", StrategyName.S1_TREND_BREAKOUT)}
                     {switchRow("s1_enable_short", "允许顺势做空", {
                       indent: true,
                       disabled: !watchEnableS1,
                     })}
-                    {switchRow("enable_s2a_squeeze_long", "主力轧空（做多）")}
-                    {switchRow("enable_s2b_exhaustion_short", "高位撤退（做空）")}
+                    {switchRow("enable_s2a_squeeze_long", StrategyName.S2A_SQUEEZE_LONG)}
+                    {switchRow("enable_s2b_exhaustion_short", StrategyName.S2B_EXHAUSTION_SHORT)}
                     {switchRow("include_watchlist_in_scan", "将自选币纳入扫描范围")}
                   </div>
                 </section>

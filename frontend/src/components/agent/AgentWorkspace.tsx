@@ -556,7 +556,7 @@ export function AgentWorkspace({
           <nav
             aria-label="本次对话提问历史导航"
             onMouseLeave={() => setHoveredTurn(null)}
-            className="chat-turn-rail scrollbar-none absolute left-2.5 top-1/2 z-20 flex max-h-[56%] -translate-y-1/2 flex-col items-center gap-1 overflow-y-auto rounded-full border border-transparent px-1 py-1.5 transition-colors hover:border-line/70 hover:bg-panel/85 hover:shadow-lg hover:backdrop-blur-sm"
+            className="chat-turn-rail scrollbar-none absolute left-2.5 top-1/2 z-20 flex max-h-[56%] -translate-y-1/2 flex-col items-center gap-1 overflow-y-auto rounded-full border border-transparent px-1 py-1.5 transition-colors hover:border-line hover:bg-panel hover:shadow-lg"
           >
             {userTurns.map((turn, idx) => {
               const isActive = activeTurnId === turn.id;
@@ -587,8 +587,8 @@ export function AgentWorkspace({
                     className={cn(
                       "rounded-full transition-all",
                       isActive
-                        ? "h-2 w-2 bg-accent ring-2 ring-accent/30"
-                        : "h-1.5 w-1.5 bg-muted/45 group-hover/dot:scale-125 group-hover/dot:bg-ink"
+                        ? "h-2 w-2 bg-accent shadow-[0_0_0_3px_rgba(41,98,255,0.3)]"
+                        : "h-1.5 w-1.5 bg-muted opacity-75 group-hover/dot:scale-125 group-hover/dot:bg-ink group-hover/dot:opacity-100"
                     )}
                   />
                 </button>

@@ -1,3 +1,4 @@
+import { StrategyId, StrategyName, getStrategyDisplayName } from "@/constants/strategies";
 import type { S1BacktestParams, S2BacktestParams } from "@/types/backtest";
 
 export type BacktestStrategyId = "s1_donchian" | "s2_oi_funding";
@@ -96,13 +97,13 @@ export interface BacktestStrategyDisplayMeta {
 
 export const BACKTEST_STRATEGY_META: Record<BacktestStrategyId, BacktestStrategyDisplayMeta> = {
   s1_donchian: {
-    name: "顺势突破追踪",
-    shortName: "顺势突破",
+    name: StrategyName.S1_TREND_BREAKOUT,
+    shortName: StrategyName.S1_TREND_BREAKOUT,
     subtitle: "放量突破前高/低，移动止盈吃单边趋势",
   },
   s2_oi_funding: {
-    name: "主力资金异动",
-    shortName: "资金异动",
+    name: StrategyName.S2_CAPITAL_FLOW,
+    shortName: StrategyName.S2_CAPITAL_FLOW,
     subtitle: "持仓量与资金费率共振，抓轧空与撤退",
   },
 };
@@ -141,17 +142,15 @@ export function resolveS2SubFlags(
 }
 
 export function getBacktestStrategyName(id: string, fallback?: string): string {
-  switch (id) {
-    case "s1_donchian":
-      return BACKTEST_STRATEGY_META.s1_donchian.name;
-    case "s2_oi_funding":
-    case "s2_both":
-      return BACKTEST_STRATEGY_META.s2_oi_funding.name;
-    case "s2a_squeeze_long":
-      return "主力资金异动 · 轧空做多";
-    case "s2b_exhaustion_short":
-      return "主力资金异动 · 撤退做空";
-    default:
-      return fallback || id || "未知策略";
+  if (!id) return fallback || "未知策略";
+  if (
+    id === StrategyId.S1_TREND_BREAKOUT ||
+    id === StrategyId.S2_CAPITAL_FLOW ||
+    id === StrategyId.S2_BOTH ||
+    id === StrategyId.S2A_SQUEEZE_LONG ||
+    id === StrategyId.S2B_EXHAUSTION_SHORT
+  ) {
+    return getStrategyDisplayName(id, fallback);
   }
+  return fallback || id;
 }

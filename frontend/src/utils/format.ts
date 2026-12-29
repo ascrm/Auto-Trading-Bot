@@ -1,4 +1,5 @@
 import Decimal from "decimal.js";
+import { StrategyName, getStrategyDisplayName } from "@/constants/strategies";
 import type { TradingMode } from "@/types/trading";
 import { toDec } from "./math";
 
@@ -128,23 +129,7 @@ export function normalizeBinanceSymbol(raw: string): string {
 }
 
 export function formatStrategyName(strategy: string | null | undefined): string {
-  switch (strategy) {
-    case "s1_donchian":
-      return "顺势突破追踪";
-    case "s2a_squeeze_long":
-      return "主力轧空";
-    case "s2b_exhaustion_short":
-      return "高位撤退";
-    case "s2_both":
-    case "s2_oi_funding":
-      return "主力资金异动";
-    case "manual":
-      return "手动交易";
-    case "exchange":
-      return "交易所成交";
-    default:
-      return strategy || "手动交易";
-  }
+  return getStrategyDisplayName(strategy, StrategyName.MANUAL);
 }
 
 export function formatOrderSide(side: string | null | undefined): {

@@ -154,7 +154,7 @@ export const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
     return (
       <div
         className={cn(
-          "flex w-full items-center gap-1.5 rounded-md border bg-control text-ink transition-colors",
+          "flex min-w-0 w-full items-center gap-1.5 rounded-md border bg-control text-ink transition-colors",
           size === "sm" ? "h-8 text-[13px]" : "h-9 text-[13px]",
           stepper ? "px-1" : size === "sm" ? "px-2.5" : "px-3",
           isInvalid
@@ -182,6 +182,7 @@ export const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
         <input
           ref={ref}
           type="text"
+          size={1}
           inputMode={integer ? "numeric" : "decimal"}
           disabled={disabled}
           value={strValue}
@@ -191,7 +192,7 @@ export const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
           onPaste={handlePaste}
           aria-invalid={isInvalid || undefined}
           className={cn(
-            "num min-w-0 flex-1 bg-transparent py-0 text-inherit outline-none placeholder:text-muted/65 disabled:cursor-not-allowed",
+            "num min-w-0 w-full flex-1 bg-transparent py-0 text-inherit outline-none placeholder:text-muted/65 disabled:cursor-not-allowed",
             stepper && "text-center",
             inputClassName
           )}
